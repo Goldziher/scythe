@@ -24,6 +24,95 @@ enum class UserStatus(val value: String) {
 }
 
 
+data class UserAddress(
+    val street: String?,
+    val city: String?,
+    val zip: String?,
+) {
+    fun toPgText(): String = listOf(street, city, zip).joinToString(",", "(", ")") { encodeCompositeField(it) }
+
+    companion object {
+        private fun encodeCompositeField(value: Any?): String {
+            if (value == null) return ""
+            val raw = value.toString()
+            val quote = raw.isEmpty() || raw.any { it in charArrayOf('(', ')', ',', '"', '\\') } || raw != raw.trim()
+            if (!quote) return raw
+            return "\"" + raw.replace("\\", "\\\\").replace("\"", "\"\"") + "\""
+        }
+
+        /**
+         * ~keep board #196: pgjdbc registers no `getObject(col, UserAddress::class.java)`
+         * type map for this composite -- it throws `PSQLException: conversion to
+         * class UserAddress` at runtime. Parse the driver's composite text form instead.
+         */
+        fun fromText(text: String?): UserAddress? {
+            if (text == null) {
+                return null
+            }
+            val f = parseCompositeFields(text)
+            return UserAddress(
+                f[0]?.let { value -> value },
+                f[1]?.let { value -> value },
+                f[2]?.let { value -> value },
+            )
+        }
+
+        /**
+         * ~keep Splits a PostgreSQL composite's text form ("(a,b,c)") into its raw field tokens,
+         * honoring its escaping rules: an empty unquoted field is SQL NULL (returned as `null`);
+         * a field needing quoting (containing a comma, paren, quote, backslash, or
+         * leading/trailing space, or the empty string) is wrapped in double quotes with `"` and
+         * `\` backslash-escaped inside; every other field is unquoted and taken literally. A
+         * nested composite's own "(x,y)" text form always contains parens, so it always comes
+         * back quoted here, ready for that type's own `fromText` to parse recursively.
+         */
+        private fun parseCompositeFields(text: String): List<String?> {
+            val fields = mutableListOf<String?>()
+            val inner = text.substring(1, text.length - 1)
+            var i = 0
+            val n = inner.length
+            while (true) {
+                val field = StringBuilder()
+                var isNull = false
+                if (i < n && inner[i] == '"') {
+                    i++
+                    while (i < n) {
+                        val c = inner[i]
+                        if (c == '\\' && i + 1 < n) {
+                            field.append(inner[i + 1])
+                            i += 2
+                        } else if (c == '"' && i + 1 < n && inner[i + 1] == '"') {
+                            field.append('"')
+                            i += 2
+                        } else if (c == '"') {
+                            i++
+                            break
+                        } else {
+                            field.append(c)
+                            i++
+                        }
+                    }
+                } else {
+                    val start = i
+                    while (i < n && inner[i] != ',') {
+                        i++
+                    }
+                    field.append(inner, start, i)
+                    isNull = field.isEmpty()
+                }
+                fields.add(if (isNull) null else field.toString())
+                if (i < n && inner[i] == ',') {
+                    i++
+                    continue
+                }
+                break
+            }
+            return fields
+        }
+    }
+}
+
+
 private fun <T> toPgArray(values: List<T>?, text: (T & Any) -> Any): String? =
     values?.joinToString(",", "{", "}") { value ->
         if (value == null) {
@@ -608,95 +697,6 @@ fun Connection.searchUsers(
             result
         }
     }
-
-
-data class UserAddress(
-    val street: String?,
-    val city: String?,
-    val zip: String?,
-) {
-    fun toPgText(): String = listOf(street, city, zip).joinToString(",", "(", ")") { encodeCompositeField(it) }
-
-    companion object {
-        private fun encodeCompositeField(value: Any?): String {
-            if (value == null) return ""
-            val raw = value.toString()
-            val quote = raw.isEmpty() || raw.any { it in charArrayOf('(', ')', ',', '"', '\\') } || raw != raw.trim()
-            if (!quote) return raw
-            return "\"" + raw.replace("\\", "\\\\").replace("\"", "\"\"") + "\""
-        }
-
-        /**
-         * ~keep board #196: pgjdbc registers no `getObject(col, UserAddress::class.java)`
-         * type map for this composite -- it throws `PSQLException: conversion to
-         * class UserAddress` at runtime. Parse the driver's composite text form instead.
-         */
-        fun fromText(text: String?): UserAddress? {
-            if (text == null) {
-                return null
-            }
-            val f = parseCompositeFields(text)
-            return UserAddress(
-                f[0]?.let { value -> value },
-                f[1]?.let { value -> value },
-                f[2]?.let { value -> value },
-            )
-        }
-
-        /**
-         * ~keep Splits a PostgreSQL composite's text form ("(a,b,c)") into its raw field tokens,
-         * honoring its escaping rules: an empty unquoted field is SQL NULL (returned as `null`);
-         * a field needing quoting (containing a comma, paren, quote, backslash, or
-         * leading/trailing space, or the empty string) is wrapped in double quotes with `"` and
-         * `\` backslash-escaped inside; every other field is unquoted and taken literally. A
-         * nested composite's own "(x,y)" text form always contains parens, so it always comes
-         * back quoted here, ready for that type's own `fromText` to parse recursively.
-         */
-        private fun parseCompositeFields(text: String): List<String?> {
-            val fields = mutableListOf<String?>()
-            val inner = text.substring(1, text.length - 1)
-            var i = 0
-            val n = inner.length
-            while (true) {
-                val field = StringBuilder()
-                var isNull = false
-                if (i < n && inner[i] == '"') {
-                    i++
-                    while (i < n) {
-                        val c = inner[i]
-                        if (c == '\\' && i + 1 < n) {
-                            field.append(inner[i + 1])
-                            i += 2
-                        } else if (c == '"' && i + 1 < n && inner[i + 1] == '"') {
-                            field.append('"')
-                            i += 2
-                        } else if (c == '"') {
-                            i++
-                            break
-                        } else {
-                            field.append(c)
-                            i++
-                        }
-                    }
-                } else {
-                    val start = i
-                    while (i < n && inner[i] != ',') {
-                        i++
-                    }
-                    field.append(inner, start, i)
-                    isNull = field.isEmpty()
-                }
-                fields.add(if (isNull) null else field.toString())
-                if (i < n && inner[i] == ',') {
-                    i++
-                    continue
-                }
-                break
-            }
-            return fields
-        }
-    }
-}
 
 
 data class GetUserProfileRow(

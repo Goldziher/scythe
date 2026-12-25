@@ -14,6 +14,32 @@ defmodule UserStatus do
   def values, do: ["active", "inactive", "banned"]
 end
 
+defmodule UserAddress do
+  @moduledoc "Composite type for user_address."
+
+  @type t :: %__MODULE__{
+    street: term(),
+    city: term(),
+    zip: term()
+  }
+
+  defstruct [:street, :city, :zip]
+
+  def from_tuple(nil), do: nil
+
+  def from_tuple({street, city, zip}) do
+    %__MODULE__{
+      street: street,
+      city: city,
+      zip: zip,
+    }
+  end
+
+  def to_tuple(%__MODULE__{} = value) do
+    {value.street, value.city, value.zip}
+  end
+end
+
 defmodule ListUserIdsByIdsRow do
   @moduledoc "Row type for ListUserIdsByIds queries."
 
@@ -217,32 +243,6 @@ defmodule SearchUsersRow do
     email: String.t() | nil
   }
   defstruct [:id, :name, :email]
-end
-
-defmodule UserAddress do
-  @moduledoc "Composite type for user_address."
-
-  @type t :: %__MODULE__{
-    street: term(),
-    city: term(),
-    zip: term()
-  }
-
-  defstruct [:street, :city, :zip]
-
-  def from_tuple(nil), do: nil
-
-  def from_tuple({street, city, zip}) do
-    %__MODULE__{
-      street: street,
-      city: city,
-      zip: zip,
-    }
-  end
-
-  def to_tuple(%__MODULE__{} = value) do
-    {value.street, value.city, value.zip}
-  end
 end
 
 defmodule GetUserProfileRow do

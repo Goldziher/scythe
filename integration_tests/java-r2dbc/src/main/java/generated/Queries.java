@@ -54,6 +54,175 @@ public enum RtMood {
     }
 }
 
+public record UserAddress(@Nullable String street, @Nullable String city, @Nullable String zip) {
+
+    /**
+     * ~keep board #196: r2dbc-postgresql has no codec for this composite -- an unregistered
+     * `row.get(col, UserAddress.class)` is driver-codec-dependent and throws at runtime, the
+     * same problem an enum column has. Parse the driver's text form instead.
+     */
+    public static UserAddress fromText(String text) {
+        if (text == null) {
+            return null;
+        }
+        java.util.List<String> f = parseCompositeFields(text);
+        return new UserAddress(
+            f.get(0) == null ? null : f.get(0),
+            f.get(1) == null ? null : f.get(1),
+            f.get(2) == null ? null : f.get(2)
+        );
+    }
+
+    public String toPgText() {
+        return java.util.stream.Stream.of(street, city, zip).map(UserAddress::encodeCompositeField).collect(java.util.stream.Collectors.joining(",", "(", ")"));
+    }
+
+    private static String encodeCompositeField(Object value) {
+        if (value == null) return "";
+        String raw = String.valueOf(value);
+        boolean quote = raw.isEmpty() || raw.indexOf('(') >= 0 || raw.indexOf(')') >= 0 || raw.indexOf(',') >= 0 || raw.indexOf('"') >= 0 || raw.indexOf('\\') >= 0 || !raw.equals(raw.strip());
+        if (!quote) return raw;
+        return "\"" + raw.replace("\\", "\\\\").replace("\"", "\"\"") + "\"";
+    }
+
+    /**
+     * ~keep Splits a PostgreSQL composite's text form ("(a,b,c)") into its raw field tokens,
+     * honoring its escaping rules: an empty unquoted field is SQL NULL (returned as `null`); a
+     * field needing quoting (containing a comma, paren, quote, backslash, or leading/trailing
+     * space, or the empty string) is wrapped in double quotes with `"` and `\` backslash-escaped
+     * inside; every other field is unquoted and taken literally. A nested composite's own
+     * "(x,y)" text form always contains parens, so it always comes back quoted here, ready for
+     * that type's own `fromText` to parse recursively.
+     */
+    private static java.util.List<String> parseCompositeFields(String text) {
+        java.util.List<String> fields = new java.util.ArrayList<>();
+        String inner = text.substring(1, text.length() - 1);
+        int i = 0;
+        int n = inner.length();
+        while (true) {
+            StringBuilder field = new StringBuilder();
+            boolean isNull = false;
+            if (i < n && inner.charAt(i) == '"') {
+                i++;
+                while (i < n) {
+                    char c = inner.charAt(i);
+                    if (c == '\\' && i + 1 < n) {
+                        field.append(inner.charAt(i + 1));
+                        i += 2;
+                    } else if (c == '"' && i + 1 < n && inner.charAt(i + 1) == '"') {
+                        field.append('"');
+                        i += 2;
+                    } else if (c == '"') {
+                        i++;
+                        break;
+                    } else {
+                        field.append(c);
+                        i++;
+                    }
+                }
+            } else {
+                int start = i;
+                while (i < n && inner.charAt(i) != ',') {
+                    i++;
+                }
+                field.append(inner, start, i);
+                isNull = field.length() == 0;
+            }
+            fields.add(isNull ? null : field.toString());
+            if (i < n && inner.charAt(i) == ',') {
+                i++;
+                continue;
+            }
+            break;
+        }
+        return fields;
+    }
+}
+
+public record RtPoint(@Nullable Integer x, @Nullable String label) {
+
+    /**
+     * ~keep board #196: r2dbc-postgresql has no codec for this composite -- an unregistered
+     * `row.get(col, RtPoint.class)` is driver-codec-dependent and throws at runtime, the
+     * same problem an enum column has. Parse the driver's text form instead.
+     */
+    public static RtPoint fromText(String text) {
+        if (text == null) {
+            return null;
+        }
+        java.util.List<String> f = parseCompositeFields(text);
+        return new RtPoint(
+            f.get(0) == null ? null : Integer.parseInt(f.get(0)),
+            f.get(1) == null ? null : f.get(1)
+        );
+    }
+
+    public String toPgText() {
+        return java.util.stream.Stream.of(x, label).map(RtPoint::encodeCompositeField).collect(java.util.stream.Collectors.joining(",", "(", ")"));
+    }
+
+    private static String encodeCompositeField(Object value) {
+        if (value == null) return "";
+        String raw = String.valueOf(value);
+        boolean quote = raw.isEmpty() || raw.indexOf('(') >= 0 || raw.indexOf(')') >= 0 || raw.indexOf(',') >= 0 || raw.indexOf('"') >= 0 || raw.indexOf('\\') >= 0 || !raw.equals(raw.strip());
+        if (!quote) return raw;
+        return "\"" + raw.replace("\\", "\\\\").replace("\"", "\"\"") + "\"";
+    }
+
+    /**
+     * ~keep Splits a PostgreSQL composite's text form ("(a,b,c)") into its raw field tokens,
+     * honoring its escaping rules: an empty unquoted field is SQL NULL (returned as `null`); a
+     * field needing quoting (containing a comma, paren, quote, backslash, or leading/trailing
+     * space, or the empty string) is wrapped in double quotes with `"` and `\` backslash-escaped
+     * inside; every other field is unquoted and taken literally. A nested composite's own
+     * "(x,y)" text form always contains parens, so it always comes back quoted here, ready for
+     * that type's own `fromText` to parse recursively.
+     */
+    private static java.util.List<String> parseCompositeFields(String text) {
+        java.util.List<String> fields = new java.util.ArrayList<>();
+        String inner = text.substring(1, text.length() - 1);
+        int i = 0;
+        int n = inner.length();
+        while (true) {
+            StringBuilder field = new StringBuilder();
+            boolean isNull = false;
+            if (i < n && inner.charAt(i) == '"') {
+                i++;
+                while (i < n) {
+                    char c = inner.charAt(i);
+                    if (c == '\\' && i + 1 < n) {
+                        field.append(inner.charAt(i + 1));
+                        i += 2;
+                    } else if (c == '"' && i + 1 < n && inner.charAt(i + 1) == '"') {
+                        field.append('"');
+                        i += 2;
+                    } else if (c == '"') {
+                        i++;
+                        break;
+                    } else {
+                        field.append(c);
+                        i++;
+                    }
+                }
+            } else {
+                int start = i;
+                while (i < n && inner.charAt(i) != ',') {
+                    i++;
+                }
+                field.append(inner, start, i);
+                isNull = field.length() == 0;
+            }
+            fields.add(isNull ? null : field.toString());
+            if (i < n && inner.charAt(i) == ',') {
+                i++;
+                continue;
+            }
+            break;
+        }
+        return fields;
+    }
+}
+
 public record ListUserIdsByIdsRow(
     int id
 ) {}
@@ -159,91 +328,6 @@ public record SearchUsersRow(
     @Nullable String email
 ) {}
 
-public record UserAddress(@Nullable String street, @Nullable String city, @Nullable String zip) {
-
-    /**
-     * ~keep board #196: r2dbc-postgresql has no codec for this composite -- an unregistered
-     * `row.get(col, UserAddress.class)` is driver-codec-dependent and throws at runtime, the
-     * same problem an enum column has. Parse the driver's text form instead.
-     */
-    public static UserAddress fromText(String text) {
-        if (text == null) {
-            return null;
-        }
-        java.util.List<String> f = parseCompositeFields(text);
-        return new UserAddress(
-            f.get(0) == null ? null : f.get(0),
-            f.get(1) == null ? null : f.get(1),
-            f.get(2) == null ? null : f.get(2)
-        );
-    }
-
-    public String toPgText() {
-        return java.util.stream.Stream.of(street, city, zip).map(UserAddress::encodeCompositeField).collect(java.util.stream.Collectors.joining(",", "(", ")"));
-    }
-
-    private static String encodeCompositeField(Object value) {
-        if (value == null) return "";
-        String raw = String.valueOf(value);
-        boolean quote = raw.isEmpty() || raw.indexOf('(') >= 0 || raw.indexOf(')') >= 0 || raw.indexOf(',') >= 0 || raw.indexOf('"') >= 0 || raw.indexOf('\\') >= 0 || !raw.equals(raw.strip());
-        if (!quote) return raw;
-        return "\"" + raw.replace("\\", "\\\\").replace("\"", "\"\"") + "\"";
-    }
-
-    /**
-     * ~keep Splits a PostgreSQL composite's text form ("(a,b,c)") into its raw field tokens,
-     * honoring its escaping rules: an empty unquoted field is SQL NULL (returned as `null`); a
-     * field needing quoting (containing a comma, paren, quote, backslash, or leading/trailing
-     * space, or the empty string) is wrapped in double quotes with `"` and `\` backslash-escaped
-     * inside; every other field is unquoted and taken literally. A nested composite's own
-     * "(x,y)" text form always contains parens, so it always comes back quoted here, ready for
-     * that type's own `fromText` to parse recursively.
-     */
-    private static java.util.List<String> parseCompositeFields(String text) {
-        java.util.List<String> fields = new java.util.ArrayList<>();
-        String inner = text.substring(1, text.length() - 1);
-        int i = 0;
-        int n = inner.length();
-        while (true) {
-            StringBuilder field = new StringBuilder();
-            boolean isNull = false;
-            if (i < n && inner.charAt(i) == '"') {
-                i++;
-                while (i < n) {
-                    char c = inner.charAt(i);
-                    if (c == '\\' && i + 1 < n) {
-                        field.append(inner.charAt(i + 1));
-                        i += 2;
-                    } else if (c == '"' && i + 1 < n && inner.charAt(i + 1) == '"') {
-                        field.append('"');
-                        i += 2;
-                    } else if (c == '"') {
-                        i++;
-                        break;
-                    } else {
-                        field.append(c);
-                        i++;
-                    }
-                }
-            } else {
-                int start = i;
-                while (i < n && inner.charAt(i) != ',') {
-                    i++;
-                }
-                field.append(inner, start, i);
-                isNull = field.length() == 0;
-            }
-            fields.add(isNull ? null : field.toString());
-            if (i < n && inner.charAt(i) == ',') {
-                i++;
-                continue;
-            }
-            break;
-        }
-        return fields;
-    }
-}
-
 public record GetUserProfileRow(
     int id,
     @Nullable UserStatus secondary_status,
@@ -284,90 +368,6 @@ public record CountDocsNamedRow(
 public record EncodeJsonbListRow(
     @Nullable String encoded
 ) {}
-
-public record RtPoint(@Nullable int x, @Nullable String label) {
-
-    /**
-     * ~keep board #196: r2dbc-postgresql has no codec for this composite -- an unregistered
-     * `row.get(col, RtPoint.class)` is driver-codec-dependent and throws at runtime, the
-     * same problem an enum column has. Parse the driver's text form instead.
-     */
-    public static RtPoint fromText(String text) {
-        if (text == null) {
-            return null;
-        }
-        java.util.List<String> f = parseCompositeFields(text);
-        return new RtPoint(
-            f.get(0) == null ? null : Integer.parseInt(f.get(0)),
-            f.get(1) == null ? null : f.get(1)
-        );
-    }
-
-    public String toPgText() {
-        return java.util.stream.Stream.of(x, label).map(RtPoint::encodeCompositeField).collect(java.util.stream.Collectors.joining(",", "(", ")"));
-    }
-
-    private static String encodeCompositeField(Object value) {
-        if (value == null) return "";
-        String raw = String.valueOf(value);
-        boolean quote = raw.isEmpty() || raw.indexOf('(') >= 0 || raw.indexOf(')') >= 0 || raw.indexOf(',') >= 0 || raw.indexOf('"') >= 0 || raw.indexOf('\\') >= 0 || !raw.equals(raw.strip());
-        if (!quote) return raw;
-        return "\"" + raw.replace("\\", "\\\\").replace("\"", "\"\"") + "\"";
-    }
-
-    /**
-     * ~keep Splits a PostgreSQL composite's text form ("(a,b,c)") into its raw field tokens,
-     * honoring its escaping rules: an empty unquoted field is SQL NULL (returned as `null`); a
-     * field needing quoting (containing a comma, paren, quote, backslash, or leading/trailing
-     * space, or the empty string) is wrapped in double quotes with `"` and `\` backslash-escaped
-     * inside; every other field is unquoted and taken literally. A nested composite's own
-     * "(x,y)" text form always contains parens, so it always comes back quoted here, ready for
-     * that type's own `fromText` to parse recursively.
-     */
-    private static java.util.List<String> parseCompositeFields(String text) {
-        java.util.List<String> fields = new java.util.ArrayList<>();
-        String inner = text.substring(1, text.length() - 1);
-        int i = 0;
-        int n = inner.length();
-        while (true) {
-            StringBuilder field = new StringBuilder();
-            boolean isNull = false;
-            if (i < n && inner.charAt(i) == '"') {
-                i++;
-                while (i < n) {
-                    char c = inner.charAt(i);
-                    if (c == '\\' && i + 1 < n) {
-                        field.append(inner.charAt(i + 1));
-                        i += 2;
-                    } else if (c == '"' && i + 1 < n && inner.charAt(i + 1) == '"') {
-                        field.append('"');
-                        i += 2;
-                    } else if (c == '"') {
-                        i++;
-                        break;
-                    } else {
-                        field.append(c);
-                        i++;
-                    }
-                }
-            } else {
-                int start = i;
-                while (i < n && inner.charAt(i) != ',') {
-                    i++;
-                }
-                field.append(inner, start, i);
-                isNull = field.length() == 0;
-            }
-            fields.add(isNull ? null : field.toString());
-            if (i < n && inner.charAt(i) == ',') {
-                i++;
-                continue;
-            }
-            break;
-        }
-        return fields;
-    }
-}
 
 public record EncodePointListRow(
     @Nullable String encoded
@@ -999,7 +999,7 @@ public static Mono<CountDocsNamedRow> countDocsNamed(ConnectionFactory cf, @Null
     return Mono.usingWhen(
         Mono.from(cf.create()),
         conn -> {
-            var stmt = conn.createStatement("SELECT COUNT(*) AS total FROM rt_docs WHERE ($1 IS NULL OR name = $1) AND ($2 IS NULL OR score = $2) AND ($3::rt_mood IS NULL OR mood = $3::rt_mood)");
+            var stmt = conn.createStatement("SELECT COUNT(*) AS total FROM rt_docs WHERE ($1::text IS NULL OR name = $1) AND ($2::integer IS NULL OR score = $2) AND ($3::rt_mood IS NULL OR mood = $3::rt_mood)");
             bindNullable(stmt, 0, name, String.class);
             bindNullable(stmt, 1, score, Integer.class);
             if (mood == null) {

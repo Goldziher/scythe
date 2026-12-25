@@ -30,6 +30,96 @@ public enum UserStatus {
     }
 }
 
+public record UserAddress(@Nullable String street, @Nullable String city, @Nullable String zip) {
+
+    /**
+     * ~keep board #196: pgjdbc registers no `getObject(col, UserAddress.class)` type map for
+     * this composite -- it throws `PSQLException: conversion to class UserAddress` at runtime.
+     * Parse the driver's composite text form instead.
+     */
+    public static UserAddress fromText(String text) {
+        if (text == null) {
+            return null;
+        }
+        java.util.List<String> f = parseCompositeFields(text);
+        return new UserAddress(
+            f.get(0) == null ? null : f.get(0),
+            f.get(1) == null ? null : f.get(1),
+            f.get(2) == null ? null : f.get(2)
+        );
+    }
+
+    public String toPgText() {
+        return java.util.stream.Stream.of(street, city, zip).map(UserAddress::encodeCompositeField).collect(java.util.stream.Collectors.joining(",", "(", ")"));
+    }
+
+    private static String encodeCompositeField(Object value) {
+        if (value == null) return "";
+        String raw = String.valueOf(value);
+        boolean quote = raw.isEmpty() || raw.indexOf('(') >= 0 || raw.indexOf(')') >= 0 || raw.indexOf(',') >= 0 || raw.indexOf('"') >= 0 || raw.indexOf('\\') >= 0 || !raw.equals(raw.strip());
+        if (!quote) return raw;
+        return "\"" + raw.replace("\\", "\\\\").replace("\"", "\"\"") + "\"";
+    }
+
+    /**
+     * ~keep Splits a PostgreSQL composite's text form ("(a,b,c)") into its raw field tokens,
+     * honoring its escaping rules: an empty unquoted field is SQL NULL (returned as `null`); a
+     * field needing quoting (containing a comma, paren, quote, backslash, or leading/trailing
+     * space, or the empty string) is wrapped in double quotes; every other field is unquoted and
+     * taken literally. A nested composite's own "(x,y)" text form always contains parens, so it
+     * always comes back quoted here, ready for that type's own `fromText` to parse recursively.
+     *
+     * Inside a quoted field `record_out` writes a literal `"` as `""` and a literal `\` as `\\`.
+     * Both spellings must be accepted: reading `""` as "closing quote, then a new field" both
+     * truncates the value and desynchronizes every field after it. Verified against
+     * PostgreSQL 16 -- ROW('he said "hi"', 'back\slash', NULL) renders as
+     * ("he said ""hi""","back\\slash",).
+     */
+    private static java.util.List<String> parseCompositeFields(String text) {
+        java.util.List<String> fields = new java.util.ArrayList<>();
+        String inner = text.substring(1, text.length() - 1);
+        int i = 0;
+        int n = inner.length();
+        while (true) {
+            StringBuilder field = new StringBuilder();
+            boolean isNull = false;
+            if (i < n && inner.charAt(i) == '"') {
+                i++;
+                while (i < n) {
+                    char c = inner.charAt(i);
+                    if (c == '\\' && i + 1 < n) {
+                        field.append(inner.charAt(i + 1));
+                        i += 2;
+                    } else if (c == '"' && i + 1 < n && inner.charAt(i + 1) == '"') {
+                        field.append('"');
+                        i += 2;
+                    } else if (c == '"') {
+                        i++;
+                        break;
+                    } else {
+                        field.append(c);
+                        i++;
+                    }
+                }
+            } else {
+                int start = i;
+                while (i < n && inner.charAt(i) != ',') {
+                    i++;
+                }
+                field.append(inner, start, i);
+                isNull = field.length() == 0;
+            }
+            fields.add(isNull ? null : field.toString());
+            if (i < n && inner.charAt(i) == ',') {
+                i++;
+                continue;
+            }
+            break;
+        }
+        return fields;
+    }
+}
+
 private static <T> String toPgArray(
         java.util.List<T> values, java.util.function.Function<? super T, ?> text) {
     if (values == null) {
@@ -572,96 +662,6 @@ public static List<SearchUsersRow> searchUsers(Connection conn, @Nonnull String 
             }
             return result;
         }
-    }
-}
-
-public record UserAddress(@Nullable String street, @Nullable String city, @Nullable String zip) {
-
-    /**
-     * ~keep board #196: pgjdbc registers no `getObject(col, UserAddress.class)` type map for
-     * this composite -- it throws `PSQLException: conversion to class UserAddress` at runtime.
-     * Parse the driver's composite text form instead.
-     */
-    public static UserAddress fromText(String text) {
-        if (text == null) {
-            return null;
-        }
-        java.util.List<String> f = parseCompositeFields(text);
-        return new UserAddress(
-            f.get(0) == null ? null : f.get(0),
-            f.get(1) == null ? null : f.get(1),
-            f.get(2) == null ? null : f.get(2)
-        );
-    }
-
-    public String toPgText() {
-        return java.util.stream.Stream.of(street, city, zip).map(UserAddress::encodeCompositeField).collect(java.util.stream.Collectors.joining(",", "(", ")"));
-    }
-
-    private static String encodeCompositeField(Object value) {
-        if (value == null) return "";
-        String raw = String.valueOf(value);
-        boolean quote = raw.isEmpty() || raw.indexOf('(') >= 0 || raw.indexOf(')') >= 0 || raw.indexOf(',') >= 0 || raw.indexOf('"') >= 0 || raw.indexOf('\\') >= 0 || !raw.equals(raw.strip());
-        if (!quote) return raw;
-        return "\"" + raw.replace("\\", "\\\\").replace("\"", "\"\"") + "\"";
-    }
-
-    /**
-     * ~keep Splits a PostgreSQL composite's text form ("(a,b,c)") into its raw field tokens,
-     * honoring its escaping rules: an empty unquoted field is SQL NULL (returned as `null`); a
-     * field needing quoting (containing a comma, paren, quote, backslash, or leading/trailing
-     * space, or the empty string) is wrapped in double quotes; every other field is unquoted and
-     * taken literally. A nested composite's own "(x,y)" text form always contains parens, so it
-     * always comes back quoted here, ready for that type's own `fromText` to parse recursively.
-     *
-     * Inside a quoted field `record_out` writes a literal `"` as `""` and a literal `\` as `\\`.
-     * Both spellings must be accepted: reading `""` as "closing quote, then a new field" both
-     * truncates the value and desynchronizes every field after it. Verified against
-     * PostgreSQL 16 -- ROW('he said "hi"', 'back\slash', NULL) renders as
-     * ("he said ""hi""","back\\slash",).
-     */
-    private static java.util.List<String> parseCompositeFields(String text) {
-        java.util.List<String> fields = new java.util.ArrayList<>();
-        String inner = text.substring(1, text.length() - 1);
-        int i = 0;
-        int n = inner.length();
-        while (true) {
-            StringBuilder field = new StringBuilder();
-            boolean isNull = false;
-            if (i < n && inner.charAt(i) == '"') {
-                i++;
-                while (i < n) {
-                    char c = inner.charAt(i);
-                    if (c == '\\' && i + 1 < n) {
-                        field.append(inner.charAt(i + 1));
-                        i += 2;
-                    } else if (c == '"' && i + 1 < n && inner.charAt(i + 1) == '"') {
-                        field.append('"');
-                        i += 2;
-                    } else if (c == '"') {
-                        i++;
-                        break;
-                    } else {
-                        field.append(c);
-                        i++;
-                    }
-                }
-            } else {
-                int start = i;
-                while (i < n && inner.charAt(i) != ',') {
-                    i++;
-                }
-                field.append(inner, start, i);
-                isNull = field.length() == 0;
-            }
-            fields.add(isNull ? null : field.toString());
-            if (i < n && inner.charAt(i) == ',') {
-                i++;
-                continue;
-            }
-            break;
-        }
-        return fields;
     }
 }
 

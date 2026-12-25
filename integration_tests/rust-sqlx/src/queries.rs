@@ -12,6 +12,14 @@ pub enum UserStatus {
     Banned,
 }
 
+#[derive(Debug, Clone, sqlx::Type, serde::Serialize, serde::Deserialize)]
+#[sqlx(type_name = "user_address")]
+pub struct UserAddress {
+    pub street: Option<String>,
+    pub city: Option<String>,
+    pub zip: Option<String>,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct GetUserAsJsonRowPayload {
     pub id: i32,
@@ -167,14 +175,6 @@ pub struct SearchUsersRow {
     pub id: i32,
     pub name: String,
     pub email: Option<String>,
-}
-
-#[derive(Debug, Clone, sqlx::Type, serde::Serialize, serde::Deserialize)]
-#[sqlx(type_name = "user_address")]
-pub struct UserAddress {
-    pub street: Option<String>,
-    pub city: Option<String>,
-    pub zip: Option<String>,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]

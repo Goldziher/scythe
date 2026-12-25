@@ -14,6 +14,81 @@ module Queries
     ALL = [ACTIVE, INACTIVE, BANNED].freeze
   end
 
+  UserAddress = Data.define(:street, :city, :zip) do
+    # ~keep board #219: pg hands back a PostgreSQL composite as its raw text form,
+    # not this generated type; parse it here instead.
+    def self.from_text(text)
+      return nil if text.nil?
+
+      f = _parse_composite_fields(text)
+      new(
+        street: f[0].nil? ? nil : f[0],
+        city: f[1].nil? ? nil : f[1],
+        zip: f[2].nil? ? nil : f[2]
+      )
+    end
+
+    def to_pg_text
+      "(" + [self.class._encode_composite_field(street), self.class._encode_composite_field(city), self.class._encode_composite_field(zip)].join(",") + ")"
+    end
+
+    def self._encode_composite_field(value)
+      return "" if value.nil?
+      raw = if value.respond_to?(:to_pg_text)
+        value.to_pg_text
+      elsif value.respond_to?(:value)
+        value.value.to_s
+      else
+        value.to_s
+      end
+      return raw unless raw.empty? || raw.match?(/[(),\"\\]/) || raw != raw.strip
+      '"' + raw.gsub('\\') { '\\\\' }.gsub('"', '""') + '"'
+    end
+
+    def self._parse_composite_fields(text)
+      fields = []
+      inner = text[1..-2]
+      i = 0
+      n = inner.length
+      loop do
+        chars = []
+        is_null = false
+        if i < n && inner[i] == '"'
+          i += 1
+          while i < n
+            c = inner[i]
+            if c == "\\" && i + 1 < n
+              chars << inner[i + 1]
+              i += 2
+            elsif c == '"' && i + 1 < n && inner[i + 1] == '"'
+              chars << '"'
+              i += 2
+            elsif c == '"'
+              i += 1
+              break
+            else
+              chars << c
+              i += 1
+            end
+          end
+        else
+          start = i
+          i += 1 while i < n && inner[i] != ','
+          chars = inner[start...i].chars
+          is_null = chars.empty?
+        end
+        fields << (is_null ? nil : chars.join)
+        if i < n && inner[i] == ','
+          i += 1
+          next
+        end
+        break
+      end
+      fields
+    end
+  end
+
+
   ListUserIdsByIdsRow = Data.define(:id)
 
 
@@ -235,81 +310,6 @@ WHERE u.id = $1", [id])
       SearchUsersRow.new(id: row["id"].to_i, name: row["name"], email: row["email"]&.then { |v| v })
     end
   end
-
-  UserAddress = Data.define(:street, :city, :zip) do
-    # ~keep board #219: pg hands back a PostgreSQL composite as its raw text form,
-    # not this generated type; parse it here instead.
-    def self.from_text(text)
-      return nil if text.nil?
-
-      f = _parse_composite_fields(text)
-      new(
-        street: f[0].nil? ? nil : f[0],
-        city: f[1].nil? ? nil : f[1],
-        zip: f[2].nil? ? nil : f[2]
-      )
-    end
-
-    def to_pg_text
-      "(" + [self.class._encode_composite_field(street), self.class._encode_composite_field(city), self.class._encode_composite_field(zip)].join(",") + ")"
-    end
-
-    def self._encode_composite_field(value)
-      return "" if value.nil?
-      raw = if value.respond_to?(:to_pg_text)
-        value.to_pg_text
-      elsif value.respond_to?(:value)
-        value.value.to_s
-      else
-        value.to_s
-      end
-      return raw unless raw.empty? || raw.match?(/[(),\"\\]/) || raw != raw.strip
-      '"' + raw.gsub('\\') { '\\\\' }.gsub('"', '""') + '"'
-    end
-
-    def self._parse_composite_fields(text)
-      fields = []
-      inner = text[1..-2]
-      i = 0
-      n = inner.length
-      loop do
-        chars = []
-        is_null = false
-        if i < n && inner[i] == '"'
-          i += 1
-          while i < n
-            c = inner[i]
-            if c == "\\" && i + 1 < n
-              chars << inner[i + 1]
-              i += 2
-            elsif c == '"' && i + 1 < n && inner[i + 1] == '"'
-              chars << '"'
-              i += 2
-            elsif c == '"'
-              i += 1
-              break
-            else
-              chars << c
-              i += 1
-            end
-          end
-        else
-          start = i
-          i += 1 while i < n && inner[i] != ','
-          chars = inner[start...i].chars
-          is_null = chars.empty?
-        end
-        fields << (is_null ? nil : chars.join)
-        if i < n && inner[i] == ','
-          i += 1
-          next
-        end
-        break
-      end
-      fields
-    end
-  end
-
 
   GetUserProfileRow = Data.define(:id, :secondary_status, :address)
 

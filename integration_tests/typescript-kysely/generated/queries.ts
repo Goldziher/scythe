@@ -10,6 +10,99 @@ export const UserStatusValues = {
 
 export type UserStatus = typeof UserStatusValues[keyof typeof UserStatusValues];
 
+/** Composite type user_address. */
+export interface UserAddress {
+	street: string | null;
+	city: string | null;
+	zip: string | null;
+}
+
+// ~keep board #204: whatever driver this wraps has no adapter for a user-defined
+// composite -- it hands back the raw text form as a plain string.
+export function parseUserAddress(raw: unknown): UserAddress | null {
+	if (raw === null || raw === undefined) {
+		return null;
+	}
+	const f = parseUserAddressFields(raw as string);
+	return {
+		street: f[0] === null ? null : f[0] as string,
+		city: f[1] === null ? null : f[1] as string,
+		zip: f[2] === null ? null : f[2] as string,
+	};
+}
+
+function parseUserAddressFields(text: string): (string | null)[] {
+	// ~keep Splits a PostgreSQL composite's text form ("(a,b,c)") into its raw field
+	// tokens, honoring its escaping rules: an empty unquoted field is SQL NULL (returned as
+	// null); a field needing quoting (comma, paren, quote, backslash, leading/trailing
+	// space, or the empty string) is wrapped in double quotes; every other field is
+	// unquoted and taken literally. Inside a quoted field `record_out` writes a literal
+	// '"' as '""' and a literal '\\' as '\\\\' -- reading '""' as a closing quote both
+	// truncates the value and desynchronizes every field after it. Verified against
+	// PostgreSQL 16.
+	const fields: (string | null)[] = [];
+	const inner = text.slice(1, -1);
+	let i = 0;
+	const n = inner.length;
+	for (;;) {
+		let chars = "";
+		let isNull = false;
+		if (i < n && inner[i] === '"') {
+			i++;
+			while (i < n) {
+				const c = inner[i];
+				if (c === "\\" && i + 1 < n) {
+					chars += inner[i + 1];
+					i += 2;
+				} else if (c === '"' && i + 1 < n && inner[i + 1] === '"') {
+					chars += '"';
+					i += 2;
+				} else if (c === '"') {
+					i++;
+					break;
+				} else {
+					chars += c;
+					i++;
+				}
+			}
+		} else {
+			const start = i;
+			while (i < n && inner[i] !== ",") {
+				i++;
+			}
+			chars = inner.slice(start, i);
+			isNull = chars.length === 0;
+		}
+		fields.push(isNull ? null : chars);
+		if (i < n && inner[i] === ",") {
+			i++;
+			continue;
+		}
+		break;
+	}
+	return fields;
+}
+
+export function encodeUserAddress(value: UserAddress | null): string | null {
+	if (value === null) return null;
+	const encode = (field: unknown): string => {
+		if (field === null || field === undefined) return "";
+		const text = String(field);
+		if (text === "" || /[(),\"\\\s]/.test(text)) {
+			return `"${text.replaceAll("\\", "\\\\").replaceAll('\"', '\"\"')}"`;
+		}
+		return text;
+	};
+	return `(${encode(value.street)},${encode(value.city)},${encode(value.zip)})`;
+}
+
+/** JSON representation of composite type user_address. */
+export interface UserAddressJson {
+	street: string | null;
+	city: string | null;
+	zip: string | null;
+}
+
 /** JSON object produced for get_user_as_json_row_payload. */
 export interface GetUserAsJsonRowPayload {
 	id: number;
@@ -434,99 +527,6 @@ export async function searchUsers(
 ): Promise<SearchUsersRow[]> {
 	const result = await sql<SearchUsersRow>`SELECT id, name, email FROM users WHERE name LIKE ${name}`.execute(db);
 	return result.rows;
-}
-
-/** Composite type user_address. */
-export interface UserAddress {
-	street: string | null;
-	city: string | null;
-	zip: string | null;
-}
-
-// ~keep board #204: whatever driver this wraps has no adapter for a user-defined
-// composite -- it hands back the raw text form as a plain string.
-export function parseUserAddress(raw: unknown): UserAddress | null {
-	if (raw === null || raw === undefined) {
-		return null;
-	}
-	const f = parseUserAddressFields(raw as string);
-	return {
-		street: f[0] === null ? null : f[0] as string,
-		city: f[1] === null ? null : f[1] as string,
-		zip: f[2] === null ? null : f[2] as string,
-	};
-}
-
-function parseUserAddressFields(text: string): (string | null)[] {
-	// ~keep Splits a PostgreSQL composite's text form ("(a,b,c)") into its raw field
-	// tokens, honoring its escaping rules: an empty unquoted field is SQL NULL (returned as
-	// null); a field needing quoting (comma, paren, quote, backslash, leading/trailing
-	// space, or the empty string) is wrapped in double quotes; every other field is
-	// unquoted and taken literally. Inside a quoted field `record_out` writes a literal
-	// '"' as '""' and a literal '\\' as '\\\\' -- reading '""' as a closing quote both
-	// truncates the value and desynchronizes every field after it. Verified against
-	// PostgreSQL 16.
-	const fields: (string | null)[] = [];
-	const inner = text.slice(1, -1);
-	let i = 0;
-	const n = inner.length;
-	for (;;) {
-		let chars = "";
-		let isNull = false;
-		if (i < n && inner[i] === '"') {
-			i++;
-			while (i < n) {
-				const c = inner[i];
-				if (c === "\\" && i + 1 < n) {
-					chars += inner[i + 1];
-					i += 2;
-				} else if (c === '"' && i + 1 < n && inner[i + 1] === '"') {
-					chars += '"';
-					i += 2;
-				} else if (c === '"') {
-					i++;
-					break;
-				} else {
-					chars += c;
-					i++;
-				}
-			}
-		} else {
-			const start = i;
-			while (i < n && inner[i] !== ",") {
-				i++;
-			}
-			chars = inner.slice(start, i);
-			isNull = chars.length === 0;
-		}
-		fields.push(isNull ? null : chars);
-		if (i < n && inner[i] === ",") {
-			i++;
-			continue;
-		}
-		break;
-	}
-	return fields;
-}
-
-export function encodeUserAddress(value: UserAddress | null): string | null {
-	if (value === null) return null;
-	const encode = (field: unknown): string => {
-		if (field === null || field === undefined) return "";
-		const text = String(field);
-		if (text === "" || /[(),\"\\\s]/.test(text)) {
-			return `"${text.replaceAll("\\", "\\\\").replaceAll('\"', '\"\"')}"`;
-		}
-		return text;
-	};
-	return `(${encode(value.street)},${encode(value.city)},${encode(value.zip)})`;
-}
-
-/** JSON representation of composite type user_address. */
-export interface UserAddressJson {
-	street: string | null;
-	city: string | null;
-	zip: string | null;
 }
 
 /** Row type for GetUserProfile queries. */

@@ -108,6 +108,85 @@ const (
 	RtMoodSad RtMood = "sad"
 )
 
+type UserAddress struct {
+	Street *string `json:"street"`
+	City *string `json:"city"`
+	Zip *string `json:"zip"`
+}
+
+func (v UserAddress) ToPgText() string {
+	return "(" + strings.Join([]string{encodeCompositeFieldPtr(v.Street), encodeCompositeFieldPtr(v.City), encodeCompositeFieldPtr(v.Zip)}, ",") + ")"
+}
+
+// ~keep pgx registers no CompositeCodec for UserAddress without a runtime type-map
+// registration this generated code has no connection to perform (see board #221).
+// Parse the driver's composite text form instead.
+func UserAddressFromText(text string) (UserAddress, error) {
+	var zero UserAddress
+	f := parseCompositeFields(text)
+	if len(f) < 3 {
+		return zero, fmt.Errorf("UserAddress: expected 3 fields, got %d", len(f))
+	}
+	var v UserAddress
+	if f[0] != nil {
+		raw := *f[0]
+		var fieldValue string
+		fieldValue = raw
+		v.Street = &fieldValue
+	}
+	if f[1] != nil {
+		raw := *f[1]
+		var fieldValue string
+		fieldValue = raw
+		v.City = &fieldValue
+	}
+	if f[2] != nil {
+		raw := *f[2]
+		var fieldValue string
+		fieldValue = raw
+		v.Zip = &fieldValue
+	}
+	return v, nil
+}
+
+type RtPoint struct {
+	X *int32 `json:"x"`
+	Label *string `json:"label"`
+}
+
+func (v RtPoint) ToPgText() string {
+	return "(" + strings.Join([]string{encodeCompositeFieldPtr(v.X), encodeCompositeFieldPtr(v.Label)}, ",") + ")"
+}
+
+// ~keep pgx registers no CompositeCodec for RtPoint without a runtime type-map
+// registration this generated code has no connection to perform (see board #221).
+// Parse the driver's composite text form instead.
+func RtPointFromText(text string) (RtPoint, error) {
+	var zero RtPoint
+	f := parseCompositeFields(text)
+	if len(f) < 2 {
+		return zero, fmt.Errorf("RtPoint: expected 2 fields, got %d", len(f))
+	}
+	var v RtPoint
+	if f[0] != nil {
+		raw := *f[0]
+		var fieldValue int32
+		parsed, err := strconv.ParseInt(raw, 10, 32)
+		if err != nil {
+			return zero, fmt.Errorf("RtPoint: field 0 (x): %w", err)
+		}
+		fieldValue = int32(parsed)
+		v.X = &fieldValue
+	}
+	if f[1] != nil {
+		raw := *f[1]
+		var fieldValue string
+		fieldValue = raw
+		v.Label = &fieldValue
+	}
+	return v, nil
+}
+
 type GetUserAsJsonRowPayload struct {
 	Id int32 `json:"id"`
 	Name string `json:"name"`
@@ -470,47 +549,6 @@ func SearchUsers(ctx context.Context, db *pgxpool.Pool, Name string) ([]SearchUs
 	return result, rows.Err()
 }
 
-type UserAddress struct {
-	Street *string `json:"street"`
-	City *string `json:"city"`
-	Zip *string `json:"zip"`
-}
-
-func (v UserAddress) ToPgText() string {
-	return "(" + strings.Join([]string{encodeCompositeFieldPtr(v.Street), encodeCompositeFieldPtr(v.City), encodeCompositeFieldPtr(v.Zip)}, ",") + ")"
-}
-
-// ~keep pgx registers no CompositeCodec for UserAddress without a runtime type-map
-// registration this generated code has no connection to perform (see board #221).
-// Parse the driver's composite text form instead.
-func UserAddressFromText(text string) (UserAddress, error) {
-	var zero UserAddress
-	f := parseCompositeFields(text)
-	if len(f) < 3 {
-		return zero, fmt.Errorf("UserAddress: expected 3 fields, got %d", len(f))
-	}
-	var v UserAddress
-	if f[0] != nil {
-		raw := *f[0]
-		var fieldValue string
-		fieldValue = raw
-		v.Street = &fieldValue
-	}
-	if f[1] != nil {
-		raw := *f[1]
-		var fieldValue string
-		fieldValue = raw
-		v.City = &fieldValue
-	}
-	if f[2] != nil {
-		raw := *f[2]
-		var fieldValue string
-		fieldValue = raw
-		v.Zip = &fieldValue
-	}
-	return v, nil
-}
-
 type GetUserProfileRow struct {
 	Id int32 `json:"id"`
 	SecondaryStatus *UserStatus `json:"secondary_status"`
@@ -679,44 +717,6 @@ func EncodeJsonbList(ctx context.Context, db *pgxpool.Pool, P1 []json.RawMessage
 	var r EncodeJsonbListRow
 	err := row.Scan(&r.Encoded)
 	return r, err
-}
-
-type RtPoint struct {
-	X *int32 `json:"x"`
-	Label *string `json:"label"`
-}
-
-func (v RtPoint) ToPgText() string {
-	return "(" + strings.Join([]string{encodeCompositeFieldPtr(v.X), encodeCompositeFieldPtr(v.Label)}, ",") + ")"
-}
-
-// ~keep pgx registers no CompositeCodec for RtPoint without a runtime type-map
-// registration this generated code has no connection to perform (see board #221).
-// Parse the driver's composite text form instead.
-func RtPointFromText(text string) (RtPoint, error) {
-	var zero RtPoint
-	f := parseCompositeFields(text)
-	if len(f) < 2 {
-		return zero, fmt.Errorf("RtPoint: expected 2 fields, got %d", len(f))
-	}
-	var v RtPoint
-	if f[0] != nil {
-		raw := *f[0]
-		var fieldValue int32
-		parsed, err := strconv.ParseInt(raw, 10, 32)
-		if err != nil {
-			return zero, fmt.Errorf("RtPoint: field 0 (x): %w", err)
-		}
-		fieldValue = int32(parsed)
-		v.X = &fieldValue
-	}
-	if f[1] != nil {
-		raw := *f[1]
-		var fieldValue string
-		fieldValue = raw
-		v.Label = &fieldValue
-	}
-	return v, nil
 }
 
 type EncodePointListRow struct {

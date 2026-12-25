@@ -76,6 +76,57 @@ enum UserStatus: string {
     case BANNED = "banned";
 }
 
+readonly class UserAddress {
+    public function __construct(
+        public ?string $street,
+        public ?string $city,
+        public ?string $zip,
+    ) {}
+
+    public static function fromText(?string $text): ?self {
+        if ($text === null) {
+            return null;
+        }
+        $f = ScytheCompositeText::parseCompositeFields($text);
+        return new self(
+            $f[0] === null ? null : (string) $f[0],
+            $f[1] === null ? null : (string) $f[1],
+            $f[2] === null ? null : (string) $f[2],
+        );
+    }
+
+    public function toPgText(): string {
+        return '(' . implode(',', [self::encodeCompositeField($this->street), self::encodeCompositeField($this->city), self::encodeCompositeField($this->zip)]) . ')';
+    }
+
+    private static function encodeCompositeField(mixed $value): string {
+        if ($value === null) {
+            return '';
+        }
+        if (is_object($value) && method_exists($value, 'toPgText')) {
+            $raw = $value->toPgText();
+        } elseif ($value instanceof \BackedEnum) {
+            $raw = (string) $value->value;
+        } elseif ($value instanceof \DateTimeInterface) {
+            $raw = $value->format('Y-m-d H:i:sP');
+        } else {
+            $raw = (string) $value;
+        }
+        if ($raw !== '' && strpbrk($raw, ',()"\\') === false && $raw === trim($raw)) {
+            return $raw;
+        }
+        return '"' . str_replace(['\\', '"'], ['\\\\', '""'], $raw) . '"';
+    }
+
+    public static function fromJson(array $value): self {
+        return new self(
+            $value['street'],
+            $value['city'],
+            $value['zip'],
+        );
+    }
+}
+
 readonly class GetUserAsJsonRowPayload {
     public function __construct(
         public int $id,
@@ -432,57 +483,6 @@ readonly class SearchUsersRow {
             id: (int) $row['id'],
             name: (string) $row['name'],
             email: $row['email'] !== null ? (string) $row['email'] : null,
-        );
-    }
-}
-
-readonly class UserAddress {
-    public function __construct(
-        public ?string $street,
-        public ?string $city,
-        public ?string $zip,
-    ) {}
-
-    public static function fromText(?string $text): ?self {
-        if ($text === null) {
-            return null;
-        }
-        $f = ScytheCompositeText::parseCompositeFields($text);
-        return new self(
-            $f[0] === null ? null : (string) $f[0],
-            $f[1] === null ? null : (string) $f[1],
-            $f[2] === null ? null : (string) $f[2],
-        );
-    }
-
-    public function toPgText(): string {
-        return '(' . implode(',', [self::encodeCompositeField($this->street), self::encodeCompositeField($this->city), self::encodeCompositeField($this->zip)]) . ')';
-    }
-
-    private static function encodeCompositeField(mixed $value): string {
-        if ($value === null) {
-            return '';
-        }
-        if (is_object($value) && method_exists($value, 'toPgText')) {
-            $raw = $value->toPgText();
-        } elseif ($value instanceof \BackedEnum) {
-            $raw = (string) $value->value;
-        } elseif ($value instanceof \DateTimeInterface) {
-            $raw = $value->format('Y-m-d H:i:sP');
-        } else {
-            $raw = (string) $value;
-        }
-        if ($raw !== '' && strpbrk($raw, ',()"\\') === false && $raw === trim($raw)) {
-            return $raw;
-        }
-        return '"' . str_replace(['\\', '"'], ['\\\\', '""'], $raw) . '"';
-    }
-
-    public static function fromJson(array $value): self {
-        return new self(
-            $value['street'],
-            $value['city'],
-            $value['zip'],
         );
     }
 }

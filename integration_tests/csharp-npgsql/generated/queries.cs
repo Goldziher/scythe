@@ -16,6 +16,234 @@ public enum RtMood {
     Sad,
 }
 
+public record UserAddress(
+    string? Street,
+    string? City,
+    string? Zip
+) {
+    /// <summary>
+    /// ~keep board #220: Npgsql has no binary decoder for this composite unless the
+    /// caller registers one with NpgsqlDataSourceBuilder.MapComposite&lt;UserAddress&gt;() --
+    /// this generated code cannot do that on the caller's behalf, so it parses the
+    /// driver's composite text form instead.
+    /// </summary>
+    public static UserAddress? FromText(string? text)
+    {
+        if (text is null)
+        {
+            return null;
+        }
+        var f = ParseCompositeFields(text);
+        return new UserAddress(
+            f[0] is null ? null : f[0],
+            f[1] is null ? null : f[1],
+            f[2] is null ? null : f[2]
+        );
+    }
+
+    public string ToPgText()
+    {
+        return "(" + string.Join(",", new[] { EncodeCompositeField(Street), EncodeCompositeField(City), EncodeCompositeField(Zip) }) + ")";
+    }
+
+    private static string EncodeCompositeField(object? value)
+    {
+        if (value is null) return string.Empty;
+        var raw = value is IFormattable formattable
+            ? formattable.ToString(null, System.Globalization.CultureInfo.InvariantCulture)
+            : value.ToString()!;
+        if (raw.Length > 0 && raw.IndexOfAny([',', '(', ')', '"', '\\']) < 0 && raw == raw.Trim()) return raw;
+        return "\"" + raw.Replace("\\", "\\\\").Replace("\"", "\"\"") + "\"";
+    }
+
+    /// <summary>
+    /// ~keep Splits a PostgreSQL composite's text form ("(a,b,c)") into its raw field tokens,
+    /// honoring its escaping rules: an empty unquoted field is SQL NULL (returned as null); a
+    /// field needing quoting (containing a comma, paren, quote, backslash, or leading/trailing
+    /// space, or the empty string) is wrapped in double quotes; every other field is unquoted
+    /// and taken literally. A nested composite's own "(x,y)" text form always contains parens,
+    /// so it always comes back quoted here, ready for that type's own FromText to parse
+    /// recursively.
+    ///
+    /// Inside a quoted field record_out writes a literal '"' as '""' and a literal '\' as '\\'.
+    /// Both spellings must be accepted: reading '""' as "closing quote, then a new field" both
+    /// truncates the value and desynchronizes every field after it. Verified against
+    /// PostgreSQL 16 -- ROW('he said "hi"', 'back\slash', NULL) renders as
+    /// ("he said ""hi""","back\\slash",).
+    /// </summary>
+    private static List<string?> ParseCompositeFields(string text)
+    {
+        var fields = new List<string?>();
+        var inner = text.Substring(1, text.Length - 2);
+        int i = 0;
+        int n = inner.Length;
+        while (true)
+        {
+            var field = new System.Text.StringBuilder();
+            bool isNull = false;
+            if (i < n && inner[i] == '"')
+            {
+                i++;
+                while (i < n)
+                {
+                    char c = inner[i];
+                    if (c == '\\' && i + 1 < n)
+                    {
+                        field.Append(inner[i + 1]);
+                        i += 2;
+                    }
+                    else if (c == '"' && i + 1 < n && inner[i + 1] == '"')
+                    {
+                        field.Append('"');
+                        i += 2;
+                    }
+                    else if (c == '"')
+                    {
+                        i++;
+                        break;
+                    }
+                    else
+                    {
+                        field.Append(c);
+                        i++;
+                    }
+                }
+            }
+            else
+            {
+                int start = i;
+                while (i < n && inner[i] != ',')
+                {
+                    i++;
+                }
+                field.Append(inner, start, i - start);
+                isNull = field.Length == 0;
+            }
+            fields.Add(isNull ? null : field.ToString());
+            if (i < n && inner[i] == ',')
+            {
+                i++;
+                continue;
+            }
+            break;
+        }
+        return fields;
+    }
+}
+
+public record RtPoint(
+    int? X,
+    string? Label
+) {
+    /// <summary>
+    /// ~keep board #220: Npgsql has no binary decoder for this composite unless the
+    /// caller registers one with NpgsqlDataSourceBuilder.MapComposite&lt;RtPoint&gt;() --
+    /// this generated code cannot do that on the caller's behalf, so it parses the
+    /// driver's composite text form instead.
+    /// </summary>
+    public static RtPoint? FromText(string? text)
+    {
+        if (text is null)
+        {
+            return null;
+        }
+        var f = ParseCompositeFields(text);
+        return new RtPoint(
+            f[0] is null ? null : int.Parse(f[0], System.Globalization.CultureInfo.InvariantCulture),
+            f[1] is null ? null : f[1]
+        );
+    }
+
+    public string ToPgText()
+    {
+        return "(" + string.Join(",", new[] { EncodeCompositeField(X), EncodeCompositeField(Label) }) + ")";
+    }
+
+    private static string EncodeCompositeField(object? value)
+    {
+        if (value is null) return string.Empty;
+        var raw = value is IFormattable formattable
+            ? formattable.ToString(null, System.Globalization.CultureInfo.InvariantCulture)
+            : value.ToString()!;
+        if (raw.Length > 0 && raw.IndexOfAny([',', '(', ')', '"', '\\']) < 0 && raw == raw.Trim()) return raw;
+        return "\"" + raw.Replace("\\", "\\\\").Replace("\"", "\"\"") + "\"";
+    }
+
+    /// <summary>
+    /// ~keep Splits a PostgreSQL composite's text form ("(a,b,c)") into its raw field tokens,
+    /// honoring its escaping rules: an empty unquoted field is SQL NULL (returned as null); a
+    /// field needing quoting (containing a comma, paren, quote, backslash, or leading/trailing
+    /// space, or the empty string) is wrapped in double quotes; every other field is unquoted
+    /// and taken literally. A nested composite's own "(x,y)" text form always contains parens,
+    /// so it always comes back quoted here, ready for that type's own FromText to parse
+    /// recursively.
+    ///
+    /// Inside a quoted field record_out writes a literal '"' as '""' and a literal '\' as '\\'.
+    /// Both spellings must be accepted: reading '""' as "closing quote, then a new field" both
+    /// truncates the value and desynchronizes every field after it. Verified against
+    /// PostgreSQL 16 -- ROW('he said "hi"', 'back\slash', NULL) renders as
+    /// ("he said ""hi""","back\\slash",).
+    /// </summary>
+    private static List<string?> ParseCompositeFields(string text)
+    {
+        var fields = new List<string?>();
+        var inner = text.Substring(1, text.Length - 2);
+        int i = 0;
+        int n = inner.Length;
+        while (true)
+        {
+            var field = new System.Text.StringBuilder();
+            bool isNull = false;
+            if (i < n && inner[i] == '"')
+            {
+                i++;
+                while (i < n)
+                {
+                    char c = inner[i];
+                    if (c == '\\' && i + 1 < n)
+                    {
+                        field.Append(inner[i + 1]);
+                        i += 2;
+                    }
+                    else if (c == '"' && i + 1 < n && inner[i + 1] == '"')
+                    {
+                        field.Append('"');
+                        i += 2;
+                    }
+                    else if (c == '"')
+                    {
+                        i++;
+                        break;
+                    }
+                    else
+                    {
+                        field.Append(c);
+                        i++;
+                    }
+                }
+            }
+            else
+            {
+                int start = i;
+                while (i < n && inner[i] != ',')
+                {
+                    i++;
+                }
+                field.Append(inner, start, i - start);
+                isNull = field.Length == 0;
+            }
+            fields.Add(isNull ? null : field.ToString());
+            if (i < n && inner[i] == ',')
+            {
+                i++;
+                continue;
+            }
+            break;
+        }
+        return fields;
+    }
+}
+
 public record ListUserIdsByIdsRow(
     int Id
 );
@@ -390,121 +618,6 @@ public static async Task<List<SearchUsersRow>> SearchUsers(NpgsqlConnection conn
     return results;
 }
 
-public record UserAddress(
-    string? Street,
-    string? City,
-    string? Zip
-) {
-    /// <summary>
-    /// ~keep board #220: Npgsql has no binary decoder for this composite unless the
-    /// caller registers one with NpgsqlDataSourceBuilder.MapComposite&lt;UserAddress&gt;() --
-    /// this generated code cannot do that on the caller's behalf, so it parses the
-    /// driver's composite text form instead.
-    /// </summary>
-    public static UserAddress? FromText(string? text)
-    {
-        if (text is null)
-        {
-            return null;
-        }
-        var f = ParseCompositeFields(text);
-        return new UserAddress(
-            f[0] is null ? null : f[0],
-            f[1] is null ? null : f[1],
-            f[2] is null ? null : f[2]
-        );
-    }
-
-    public string ToPgText()
-    {
-        return "(" + string.Join(",", new[] { EncodeCompositeField(Street), EncodeCompositeField(City), EncodeCompositeField(Zip) }) + ")";
-    }
-
-    private static string EncodeCompositeField(object? value)
-    {
-        if (value is null) return string.Empty;
-        var raw = value is IFormattable formattable
-            ? formattable.ToString(null, System.Globalization.CultureInfo.InvariantCulture)
-            : value.ToString()!;
-        if (raw.Length > 0 && raw.IndexOfAny([',', '(', ')', '"', '\\']) < 0 && raw == raw.Trim()) return raw;
-        return "\"" + raw.Replace("\\", "\\\\").Replace("\"", "\"\"") + "\"";
-    }
-
-    /// <summary>
-    /// ~keep Splits a PostgreSQL composite's text form ("(a,b,c)") into its raw field tokens,
-    /// honoring its escaping rules: an empty unquoted field is SQL NULL (returned as null); a
-    /// field needing quoting (containing a comma, paren, quote, backslash, or leading/trailing
-    /// space, or the empty string) is wrapped in double quotes; every other field is unquoted
-    /// and taken literally. A nested composite's own "(x,y)" text form always contains parens,
-    /// so it always comes back quoted here, ready for that type's own FromText to parse
-    /// recursively.
-    ///
-    /// Inside a quoted field record_out writes a literal '"' as '""' and a literal '\' as '\\'.
-    /// Both spellings must be accepted: reading '""' as "closing quote, then a new field" both
-    /// truncates the value and desynchronizes every field after it. Verified against
-    /// PostgreSQL 16 -- ROW('he said "hi"', 'back\slash', NULL) renders as
-    /// ("he said ""hi""","back\\slash",).
-    /// </summary>
-    private static List<string?> ParseCompositeFields(string text)
-    {
-        var fields = new List<string?>();
-        var inner = text.Substring(1, text.Length - 2);
-        int i = 0;
-        int n = inner.Length;
-        while (true)
-        {
-            var field = new System.Text.StringBuilder();
-            bool isNull = false;
-            if (i < n && inner[i] == '"')
-            {
-                i++;
-                while (i < n)
-                {
-                    char c = inner[i];
-                    if (c == '\\' && i + 1 < n)
-                    {
-                        field.Append(inner[i + 1]);
-                        i += 2;
-                    }
-                    else if (c == '"' && i + 1 < n && inner[i + 1] == '"')
-                    {
-                        field.Append('"');
-                        i += 2;
-                    }
-                    else if (c == '"')
-                    {
-                        i++;
-                        break;
-                    }
-                    else
-                    {
-                        field.Append(c);
-                        i++;
-                    }
-                }
-            }
-            else
-            {
-                int start = i;
-                while (i < n && inner[i] != ',')
-                {
-                    i++;
-                }
-                field.Append(inner, start, i - start);
-                isNull = field.Length == 0;
-            }
-            fields.Add(isNull ? null : field.ToString());
-            if (i < n && inner[i] == ',')
-            {
-                i++;
-                continue;
-            }
-            break;
-        }
-        return fields;
-    }
-}
-
 public record GetUserProfileRow(
     int Id,
     UserStatus? SecondaryStatus,
@@ -696,119 +809,6 @@ public static async Task<EncodeJsonbListRow> EncodeJsonbList(NpgsqlConnection co
     return new EncodeJsonbListRow(
         reader.IsDBNull(0) ? null : reader.GetString(0)
     );
-}
-
-public record RtPoint(
-    int? X,
-    string? Label
-) {
-    /// <summary>
-    /// ~keep board #220: Npgsql has no binary decoder for this composite unless the
-    /// caller registers one with NpgsqlDataSourceBuilder.MapComposite&lt;RtPoint&gt;() --
-    /// this generated code cannot do that on the caller's behalf, so it parses the
-    /// driver's composite text form instead.
-    /// </summary>
-    public static RtPoint? FromText(string? text)
-    {
-        if (text is null)
-        {
-            return null;
-        }
-        var f = ParseCompositeFields(text);
-        return new RtPoint(
-            f[0] is null ? null : int.Parse(f[0], System.Globalization.CultureInfo.InvariantCulture),
-            f[1] is null ? null : f[1]
-        );
-    }
-
-    public string ToPgText()
-    {
-        return "(" + string.Join(",", new[] { EncodeCompositeField(X), EncodeCompositeField(Label) }) + ")";
-    }
-
-    private static string EncodeCompositeField(object? value)
-    {
-        if (value is null) return string.Empty;
-        var raw = value is IFormattable formattable
-            ? formattable.ToString(null, System.Globalization.CultureInfo.InvariantCulture)
-            : value.ToString()!;
-        if (raw.Length > 0 && raw.IndexOfAny([',', '(', ')', '"', '\\']) < 0 && raw == raw.Trim()) return raw;
-        return "\"" + raw.Replace("\\", "\\\\").Replace("\"", "\"\"") + "\"";
-    }
-
-    /// <summary>
-    /// ~keep Splits a PostgreSQL composite's text form ("(a,b,c)") into its raw field tokens,
-    /// honoring its escaping rules: an empty unquoted field is SQL NULL (returned as null); a
-    /// field needing quoting (containing a comma, paren, quote, backslash, or leading/trailing
-    /// space, or the empty string) is wrapped in double quotes; every other field is unquoted
-    /// and taken literally. A nested composite's own "(x,y)" text form always contains parens,
-    /// so it always comes back quoted here, ready for that type's own FromText to parse
-    /// recursively.
-    ///
-    /// Inside a quoted field record_out writes a literal '"' as '""' and a literal '\' as '\\'.
-    /// Both spellings must be accepted: reading '""' as "closing quote, then a new field" both
-    /// truncates the value and desynchronizes every field after it. Verified against
-    /// PostgreSQL 16 -- ROW('he said "hi"', 'back\slash', NULL) renders as
-    /// ("he said ""hi""","back\\slash",).
-    /// </summary>
-    private static List<string?> ParseCompositeFields(string text)
-    {
-        var fields = new List<string?>();
-        var inner = text.Substring(1, text.Length - 2);
-        int i = 0;
-        int n = inner.Length;
-        while (true)
-        {
-            var field = new System.Text.StringBuilder();
-            bool isNull = false;
-            if (i < n && inner[i] == '"')
-            {
-                i++;
-                while (i < n)
-                {
-                    char c = inner[i];
-                    if (c == '\\' && i + 1 < n)
-                    {
-                        field.Append(inner[i + 1]);
-                        i += 2;
-                    }
-                    else if (c == '"' && i + 1 < n && inner[i + 1] == '"')
-                    {
-                        field.Append('"');
-                        i += 2;
-                    }
-                    else if (c == '"')
-                    {
-                        i++;
-                        break;
-                    }
-                    else
-                    {
-                        field.Append(c);
-                        i++;
-                    }
-                }
-            }
-            else
-            {
-                int start = i;
-                while (i < n && inner[i] != ',')
-                {
-                    i++;
-                }
-                field.Append(inner, start, i - start);
-                isNull = field.Length == 0;
-            }
-            fields.Add(isNull ? null : field.ToString());
-            if (i < n && inner[i] == ',')
-            {
-                i++;
-                continue;
-            }
-            break;
-        }
-        return fields;
-    }
 }
 
 public record EncodePointListRow(

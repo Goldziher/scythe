@@ -43,6 +43,182 @@ enum class RtMood(val value: String) {
 }
 
 
+data class UserAddress(
+    val street: String?,
+    val city: String?,
+    val zip: String?,
+) {
+    fun toPgText(): String = listOf(street, city, zip).joinToString(",", "(", ")") { encodeCompositeField(it) }
+
+    companion object {
+        private fun encodeCompositeField(value: Any?): String {
+            if (value == null) return ""
+            val raw = value.toString()
+            val quote = raw.isEmpty() || raw.any { it in charArrayOf('(', ')', ',', '"', '\\') } || raw != raw.trim()
+            if (!quote) return raw
+            return "\"" + raw.replace("\\", "\\\\").replace("\"", "\"\"") + "\""
+        }
+
+        /**
+         * ~keep board #196: r2dbc-postgresql has no codec for this composite -- an
+         * unregistered `row.get(col, UserAddress::class.java)` is driver-codec-dependent and
+         * throws at runtime. Parse the driver's composite text form instead.
+         */
+        fun fromText(text: String?): UserAddress? {
+            if (text == null) {
+                return null
+            }
+            val f = parseCompositeFields(text)
+            return UserAddress(
+                f[0]?.let { value -> value },
+                f[1]?.let { value -> value },
+                f[2]?.let { value -> value },
+            )
+        }
+
+        /**
+         * ~keep Splits a PostgreSQL composite's text form ("(a,b,c)") into its raw field tokens,
+         * honoring its escaping rules: an empty unquoted field is SQL NULL (returned as `null`);
+         * a field needing quoting (containing a comma, paren, quote, backslash, or
+         * leading/trailing space, or the empty string) is wrapped in double quotes with `"` and
+         * `\` backslash-escaped inside; every other field is unquoted and taken literally. A
+         * nested composite's own "(x,y)" text form always contains parens, so it always comes
+         * back quoted here, ready for that type's own `fromText` to parse recursively.
+         */
+        private fun parseCompositeFields(text: String): List<String?> {
+            val fields = mutableListOf<String?>()
+            val inner = text.substring(1, text.length - 1)
+            var i = 0
+            val n = inner.length
+            while (true) {
+                val field = StringBuilder()
+                var isNull = false
+                if (i < n && inner[i] == '"') {
+                    i++
+                    while (i < n) {
+                        val c = inner[i]
+                        if (c == '\\' && i + 1 < n) {
+                            field.append(inner[i + 1])
+                            i += 2
+                        } else if (c == '"' && i + 1 < n && inner[i + 1] == '"') {
+                            field.append('"')
+                            i += 2
+                        } else if (c == '"') {
+                            i++
+                            break
+                        } else {
+                            field.append(c)
+                            i++
+                        }
+                    }
+                } else {
+                    val start = i
+                    while (i < n && inner[i] != ',') {
+                        i++
+                    }
+                    field.append(inner, start, i)
+                    isNull = field.isEmpty()
+                }
+                fields.add(if (isNull) null else field.toString())
+                if (i < n && inner[i] == ',') {
+                    i++
+                    continue
+                }
+                break
+            }
+            return fields
+        }
+    }
+}
+
+
+data class RtPoint(
+    val x: Int?,
+    val label: String?,
+) {
+    fun toPgText(): String = listOf(x, label).joinToString(",", "(", ")") { encodeCompositeField(it) }
+
+    companion object {
+        private fun encodeCompositeField(value: Any?): String {
+            if (value == null) return ""
+            val raw = value.toString()
+            val quote = raw.isEmpty() || raw.any { it in charArrayOf('(', ')', ',', '"', '\\') } || raw != raw.trim()
+            if (!quote) return raw
+            return "\"" + raw.replace("\\", "\\\\").replace("\"", "\"\"") + "\""
+        }
+
+        /**
+         * ~keep board #196: r2dbc-postgresql has no codec for this composite -- an
+         * unregistered `row.get(col, RtPoint::class.java)` is driver-codec-dependent and
+         * throws at runtime. Parse the driver's composite text form instead.
+         */
+        fun fromText(text: String?): RtPoint? {
+            if (text == null) {
+                return null
+            }
+            val f = parseCompositeFields(text)
+            return RtPoint(
+                f[0]?.let { value -> value.toInt() },
+                f[1]?.let { value -> value },
+            )
+        }
+
+        /**
+         * ~keep Splits a PostgreSQL composite's text form ("(a,b,c)") into its raw field tokens,
+         * honoring its escaping rules: an empty unquoted field is SQL NULL (returned as `null`);
+         * a field needing quoting (containing a comma, paren, quote, backslash, or
+         * leading/trailing space, or the empty string) is wrapped in double quotes with `"` and
+         * `\` backslash-escaped inside; every other field is unquoted and taken literally. A
+         * nested composite's own "(x,y)" text form always contains parens, so it always comes
+         * back quoted here, ready for that type's own `fromText` to parse recursively.
+         */
+        private fun parseCompositeFields(text: String): List<String?> {
+            val fields = mutableListOf<String?>()
+            val inner = text.substring(1, text.length - 1)
+            var i = 0
+            val n = inner.length
+            while (true) {
+                val field = StringBuilder()
+                var isNull = false
+                if (i < n && inner[i] == '"') {
+                    i++
+                    while (i < n) {
+                        val c = inner[i]
+                        if (c == '\\' && i + 1 < n) {
+                            field.append(inner[i + 1])
+                            i += 2
+                        } else if (c == '"' && i + 1 < n && inner[i + 1] == '"') {
+                            field.append('"')
+                            i += 2
+                        } else if (c == '"') {
+                            i++
+                            break
+                        } else {
+                            field.append(c)
+                            i++
+                        }
+                    }
+                } else {
+                    val start = i
+                    while (i < n && inner[i] != ',') {
+                        i++
+                    }
+                    field.append(inner, start, i)
+                    isNull = field.isEmpty()
+                }
+                fields.add(if (isNull) null else field.toString())
+                if (i < n && inner[i] == ',') {
+                    i++
+                    continue
+                }
+                break
+            }
+            return fields
+        }
+    }
+}
+
+
 data class ListUserIdsByIdsRow(
     val id: Int,
 )
@@ -168,95 +344,6 @@ data class SearchUsersRow(
 )
 
 
-data class UserAddress(
-    val street: String?,
-    val city: String?,
-    val zip: String?,
-) {
-    fun toPgText(): String = listOf(street, city, zip).joinToString(",", "(", ")") { encodeCompositeField(it) }
-
-    companion object {
-        private fun encodeCompositeField(value: Any?): String {
-            if (value == null) return ""
-            val raw = value.toString()
-            val quote = raw.isEmpty() || raw.any { it in charArrayOf('(', ')', ',', '"', '\\') } || raw != raw.trim()
-            if (!quote) return raw
-            return "\"" + raw.replace("\\", "\\\\").replace("\"", "\"\"") + "\""
-        }
-
-        /**
-         * ~keep board #196: r2dbc-postgresql has no codec for this composite -- an
-         * unregistered `row.get(col, UserAddress::class.java)` is driver-codec-dependent and
-         * throws at runtime. Parse the driver's composite text form instead.
-         */
-        fun fromText(text: String?): UserAddress? {
-            if (text == null) {
-                return null
-            }
-            val f = parseCompositeFields(text)
-            return UserAddress(
-                f[0]?.let { value -> value },
-                f[1]?.let { value -> value },
-                f[2]?.let { value -> value },
-            )
-        }
-
-        /**
-         * ~keep Splits a PostgreSQL composite's text form ("(a,b,c)") into its raw field tokens,
-         * honoring its escaping rules: an empty unquoted field is SQL NULL (returned as `null`);
-         * a field needing quoting (containing a comma, paren, quote, backslash, or
-         * leading/trailing space, or the empty string) is wrapped in double quotes with `"` and
-         * `\` backslash-escaped inside; every other field is unquoted and taken literally. A
-         * nested composite's own "(x,y)" text form always contains parens, so it always comes
-         * back quoted here, ready for that type's own `fromText` to parse recursively.
-         */
-        private fun parseCompositeFields(text: String): List<String?> {
-            val fields = mutableListOf<String?>()
-            val inner = text.substring(1, text.length - 1)
-            var i = 0
-            val n = inner.length
-            while (true) {
-                val field = StringBuilder()
-                var isNull = false
-                if (i < n && inner[i] == '"') {
-                    i++
-                    while (i < n) {
-                        val c = inner[i]
-                        if (c == '\\' && i + 1 < n) {
-                            field.append(inner[i + 1])
-                            i += 2
-                        } else if (c == '"' && i + 1 < n && inner[i + 1] == '"') {
-                            field.append('"')
-                            i += 2
-                        } else if (c == '"') {
-                            i++
-                            break
-                        } else {
-                            field.append(c)
-                            i++
-                        }
-                    }
-                } else {
-                    val start = i
-                    while (i < n && inner[i] != ',') {
-                        i++
-                    }
-                    field.append(inner, start, i)
-                    isNull = field.isEmpty()
-                }
-                fields.add(if (isNull) null else field.toString())
-                if (i < n && inner[i] == ',') {
-                    i++
-                    continue
-                }
-                break
-            }
-            return fields
-        }
-    }
-}
-
-
 data class GetUserProfileRow(
     val id: Int,
     val secondary_status: UserStatus?,
@@ -304,93 +391,6 @@ data class CountDocsNamedRow(
 data class EncodeJsonbListRow(
     val encoded: String?,
 )
-
-
-data class RtPoint(
-    val x: Int?,
-    val label: String?,
-) {
-    fun toPgText(): String = listOf(x, label).joinToString(",", "(", ")") { encodeCompositeField(it) }
-
-    companion object {
-        private fun encodeCompositeField(value: Any?): String {
-            if (value == null) return ""
-            val raw = value.toString()
-            val quote = raw.isEmpty() || raw.any { it in charArrayOf('(', ')', ',', '"', '\\') } || raw != raw.trim()
-            if (!quote) return raw
-            return "\"" + raw.replace("\\", "\\\\").replace("\"", "\"\"") + "\""
-        }
-
-        /**
-         * ~keep board #196: r2dbc-postgresql has no codec for this composite -- an
-         * unregistered `row.get(col, RtPoint::class.java)` is driver-codec-dependent and
-         * throws at runtime. Parse the driver's composite text form instead.
-         */
-        fun fromText(text: String?): RtPoint? {
-            if (text == null) {
-                return null
-            }
-            val f = parseCompositeFields(text)
-            return RtPoint(
-                f[0]?.let { value -> value.toInt() },
-                f[1]?.let { value -> value },
-            )
-        }
-
-        /**
-         * ~keep Splits a PostgreSQL composite's text form ("(a,b,c)") into its raw field tokens,
-         * honoring its escaping rules: an empty unquoted field is SQL NULL (returned as `null`);
-         * a field needing quoting (containing a comma, paren, quote, backslash, or
-         * leading/trailing space, or the empty string) is wrapped in double quotes with `"` and
-         * `\` backslash-escaped inside; every other field is unquoted and taken literally. A
-         * nested composite's own "(x,y)" text form always contains parens, so it always comes
-         * back quoted here, ready for that type's own `fromText` to parse recursively.
-         */
-        private fun parseCompositeFields(text: String): List<String?> {
-            val fields = mutableListOf<String?>()
-            val inner = text.substring(1, text.length - 1)
-            var i = 0
-            val n = inner.length
-            while (true) {
-                val field = StringBuilder()
-                var isNull = false
-                if (i < n && inner[i] == '"') {
-                    i++
-                    while (i < n) {
-                        val c = inner[i]
-                        if (c == '\\' && i + 1 < n) {
-                            field.append(inner[i + 1])
-                            i += 2
-                        } else if (c == '"' && i + 1 < n && inner[i + 1] == '"') {
-                            field.append('"')
-                            i += 2
-                        } else if (c == '"') {
-                            i++
-                            break
-                        } else {
-                            field.append(c)
-                            i++
-                        }
-                    }
-                } else {
-                    val start = i
-                    while (i < n && inner[i] != ',') {
-                        i++
-                    }
-                    field.append(inner, start, i)
-                    isNull = field.isEmpty()
-                }
-                fields.add(if (isNull) null else field.toString())
-                if (i < n && inner[i] == ',') {
-                    i++
-                    continue
-                }
-                break
-            }
-            return fields
-        }
-    }
-}
 
 
 data class EncodePointListRow(
@@ -1308,7 +1308,7 @@ suspend fun countDocsNamed(
 ): CountDocsNamedRow {
     val conn = Mono.from(cf.create()).awaitFirst()
     try {
-        val stmt = conn.createStatement("SELECT COUNT(*) AS total FROM rt_docs WHERE (\$1 IS NULL OR name = \$1) AND (\$2 IS NULL OR score = \$2) AND (\$3::rt_mood IS NULL OR mood = \$3::rt_mood)")
+        val stmt = conn.createStatement("SELECT COUNT(*) AS total FROM rt_docs WHERE (\$1::text IS NULL OR name = \$1) AND (\$2::integer IS NULL OR score = \$2) AND (\$3::rt_mood IS NULL OR mood = \$3::rt_mood)")
         bindNullable(stmt, 0, name, String::class.java)
         bindNullable(stmt, 1, score, Int::class.javaObjectType)
         if (mood == null) {

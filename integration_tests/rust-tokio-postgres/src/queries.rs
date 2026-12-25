@@ -63,6 +63,14 @@ impl tokio_postgres::types::ToSql for UserStatus {
     tokio_postgres::types::to_sql_checked!();
 }
 
+#[derive(Debug, Clone, postgres_types::ToSql, postgres_types::FromSql, serde::Serialize, serde::Deserialize)]
+#[postgres(name = "user_address")]
+pub struct UserAddress {
+    pub street: Option<String>,
+    pub city: Option<String>,
+    pub zip: Option<String>,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct GetUserAsJsonRowPayload {
     pub id: i32,
@@ -659,14 +667,6 @@ pub async fn search_users(
         .query(r#"SELECT id, name, email FROM users WHERE name LIKE $1"#, &[&name])
         .await?;
     Ok(rows.iter().map(SearchUsersRow::from_row).collect())
-}
-
-#[derive(Debug, Clone, postgres_types::ToSql, postgres_types::FromSql, serde::Serialize, serde::Deserialize)]
-#[postgres(name = "user_address")]
-pub struct UserAddress {
-    pub street: Option<String>,
-    pub city: Option<String>,
-    pub zip: Option<String>,
 }
 
 #[derive(Debug, Clone)]
