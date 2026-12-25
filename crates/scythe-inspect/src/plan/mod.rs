@@ -11,9 +11,11 @@ mod diff;
 mod emit;
 mod format;
 mod order;
+mod roundtrip;
 mod shadow;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::error::InspectError;
 use crate::objects::{IntrospectOptions, ObjectCatalog, introspect_side};
@@ -44,6 +46,20 @@ pub struct CompareOptions {
     pub shadow: Option<ShadowServer>,
 }
 
+impl CompareOptions {
+    // How the catalogs compare under these options, for the comparison and for
+    // the plan made from it.
+    fn diff_options(&self) -> DiffOptions {
+        DiffOptions {
+            ownership: self.ownership,
+            grants: self.grants,
+            schemas: self.schemas.clone(),
+            history_tables: self.history_tables.clone(),
+            ignore_objects: self.ignore_objects.clone(),
+        }
+    }
+}
+
 /// The server the schema files run on, which has to have the target's major
 /// version.
 ///
@@ -53,7 +69,9 @@ pub struct CompareOptions {
 pub enum ShadowServer {
     /// A disposable server of its own, refused when it may be the target's. The
     /// URL's role needs `CREATEDB`, and `CREATEROLE` when the live database
-    /// names roles the server lacks, which are then created `NOLOGIN`.
+    /// names roles the server lacks, which are then created `NOLOGIN`. A role
+    /// that is no superuser is granted those roles, so that the files can give
+    /// them objects.
     Separate(String),
     /// The target's own server: the URL logs in as a dedicated role, which the
     /// files run as and which owns the shadow database. Refused when that role
@@ -69,7 +87,8 @@ pub enum ShadowServer {
 pub struct Comparison {
     /// The target database as it is.
     pub live: ObjectCatalog,
-    /// The state the schema files declare.
+    /// The state the schema files declare. A definition that says the same as
+    /// the live one in other words carries the live text.
     pub desired: ObjectCatalog,
     /// What turns `live` into `desired`.
     pub diff: Diff,
@@ -79,14 +98,16 @@ pub struct Comparison {
 /// compare it with the database at `live_url`.
 ///
 /// The live database is only read. The files run in a shadow database on
-/// `options.shadow`, created from `template0` and dropped before this returns, and also when the returned
-/// future is dropped, as long as the tokio runtime keeps running; a killed
-/// process leaves a `scythe_shadow_*` database behind.
+/// `options.shadow`, created from `template0` and dropped before this returns.
+/// Dropping the returned future stops the files and drops the database, as long
+/// as the tokio runtime keeps running; a killed process leaves a
+/// `scythe_shadow_*` database behind.
 ///
 /// A shadow database is not a sandbox: the files are trusted input that runs
 /// with the rights of the connecting role. Statements that change the whole
 /// cluster (roles, databases, tablespaces) are refused, but code inside a `DO`
-/// block or a function is not inspected.
+/// block or a function is not inspected, and it can reach any server, the live
+/// one included, for example through `dblink`.
 ///
 /// # Errors
 ///
@@ -119,22 +140,16 @@ pub async fn compare_with_schema_files(
         return Err(InspectError::ShadowOwnershipUnsupported);
     }
     let client = shadow::connect(live_url).await?;
-    let live = introspect_side(&client, &read).await?;
+    let live = Arc::new(introspect_side(&client, &read).await?);
     let target = shadow::Target {
         url: live_url.to_string(),
         identity: shadow::identity(&client).await?,
         roles: shadow::named_roles(&live),
     };
-    let desired = shadow::materialise(shadow_server, target, scripts, read).await?;
+    let desired = shadow::materialise(shadow_server, target, Arc::clone(&live), scripts, read).await?;
     check_schemas(&options.schemas, &live, &desired)?;
-    let diff_options = DiffOptions {
-        ownership: options.ownership,
-        grants: options.grants,
-        schemas: options.schemas.clone(),
-        history_tables: options.history_tables.clone(),
-        ignore_objects: options.ignore_objects.clone(),
-    };
-    let diff = diff(&live, &desired, &diff_options)?;
+    let diff = diff(&live, &desired, &options.diff_options())?;
+    let live = Arc::unwrap_or_clone(live);
     Ok(Comparison { live, desired, diff })
 }
 

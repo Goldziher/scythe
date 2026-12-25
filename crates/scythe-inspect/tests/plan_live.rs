@@ -629,3 +629,301 @@ async fn should_read_the_comment_of_an_extension_outside_the_selected_schemas() 
         ["Create Extension citext", "Create comment Extension citext"]
     );
 }
+
+#[tokio::test]
+async fn should_compare_a_schema_file_with_carriage_return_line_endings() {
+    let suite = suite().await;
+    let (target, client) = suite.target("plan_cr", "CREATE TABLE kept (id integer);").await;
+
+    let comparison = compare(&target, "-- schema\rCREATE TABLE kept (id integer);\r", &defaults()).await;
+
+    suite.drop("plan_cr", client).await;
+    assert_eq!(comparison.expect("compare").diff, Diff::default());
+}
+
+#[tokio::test]
+async fn should_reject_a_statement_the_splitter_merged_with_the_next() {
+    let suite = suite().await;
+    let (target, client) = suite.target("plan_atomic", "").await;
+    let sql = "CREATE DOMAIN atomic AS integer;\nCREATE TABLE w (begin atomic);\nCREATE ROLE plan_smuggled;";
+
+    let result = compare(&target, sql, &defaults()).await;
+
+    let smuggled = suite
+        .shadow
+        .query_opt("SELECT 1 FROM pg_roles WHERE rolname = 'plan_smuggled'", &[])
+        .await
+        .expect("query roles");
+    execute(&suite.shadow, "DROP ROLE IF EXISTS plan_smuggled").await;
+    suite.drop("plan_atomic", client).await;
+    assert!(
+        matches!(result, Err(InspectError::ShadowStatement { line: 2, .. })),
+        "{result:?}"
+    );
+    assert!(smuggled.is_none(), "the merged statement ran");
+}
+
+// What `pg_dump` writes for the `IN` lists of `RESTORED_FROM`: the server
+// deparses it differently from the original.
+const RESTORED: &str = "\
+CREATE DOMAIN code AS character varying CONSTRAINT code_check CHECK \
+    (((VALUE)::text = ANY ((ARRAY['a'::character varying, 'b'::character varying])::text[])));
+CREATE TABLE t (status character varying, \
+    CONSTRAINT t_status_check CHECK (((status)::text = ANY ((ARRAY['a'::character varying, 'b'::character varying])::text[]))), \
+    flag boolean DEFAULT (('a'::character varying)::text = ANY ((ARRAY['a'::character varying, 'b'::character varying])::text[])), \
+    open boolean GENERATED ALWAYS AS (((status)::text = ANY ((ARRAY['a'::character varying, 'b'::character varying])::text[]))) STORED);
+CREATE INDEX t_open ON t (status) WHERE ((status)::text = ANY ((ARRAY['a'::character varying, 'b'::character varying])::text[]));
+CREATE VIEW v AS SELECT status FROM t WHERE ((status)::text = ANY ((ARRAY['a'::character varying, 'b'::character varying])::text[]));
+ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON t USING (((status)::text = ANY ((ARRAY['a'::character varying, 'b'::character varying])::text[])));
+CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+CREATE TRIGGER touch BEFORE UPDATE ON t FOR EACH ROW WHEN (((new.status)::text = ANY \
+    ((ARRAY['a'::character varying, 'b'::character varying])::text[]))) EXECUTE PROCEDURE touch();";
+
+const RESTORED_FROM: &str = "\
+CREATE DOMAIN code AS character varying CONSTRAINT code_check CHECK (VALUE IN ('a', 'b'));
+CREATE TABLE t (status character varying, CONSTRAINT t_status_check CHECK (status IN ('a', 'b')), \
+    flag boolean DEFAULT ('a'::character varying IN ('a', 'b')), \
+    open boolean GENERATED ALWAYS AS (status IN ('a', 'b')) STORED);
+CREATE INDEX t_open ON t (status) WHERE status IN ('a', 'b');
+CREATE VIEW v AS SELECT status FROM t WHERE status IN ('a', 'b');
+ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON t USING (status IN ('a', 'b'));
+CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+CREATE TRIGGER touch BEFORE UPDATE ON t FOR EACH ROW WHEN (new.status IN ('a', 'b')) EXECUTE PROCEDURE touch();";
+
+#[tokio::test]
+async fn should_not_report_a_restored_dump_as_different_from_its_files() {
+    let suite = suite().await;
+    for (name, live, files) in [
+        ("plan_restored", RESTORED, RESTORED_FROM),
+        ("plan_dumped_files", RESTORED_FROM, RESTORED),
+    ] {
+        let (target, client) = suite.target(name, live).await;
+
+        let comparison = compare(&target, files, &defaults()).await;
+
+        suite.drop(name, client).await;
+        assert_eq!(comparison.expect("compare").diff, Diff::default(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn should_still_report_a_changed_in_list() {
+    let suite = suite().await;
+    let (target, client) = suite.target("plan_in_list", RESTORED).await;
+
+    let comparison = compare(&target, &RESTORED_FROM.replace("('a', 'b')", "('a', 'c')"), &defaults()).await;
+
+    suite.drop("plan_in_list", client).await;
+    let found = summary(&comparison.expect("compare").diff);
+    for expected in [
+        "Replace Constraint t t_status_check",
+        "Replace Index t_open",
+        "Replace View v",
+    ] {
+        assert!(found.iter().any(|change| change == expected), "{expected}: {found:?}");
+    }
+}
+
+const PARENTS: &str = "\
+CREATE TYPE mood AS ENUM ('sad', 'ok');
+CREATE TABLE t (id integer, at date NOT NULL, mood mood DEFAULT 'ok', PRIMARY KEY (id, at))@KEY@;
+CREATE INDEX t_mood ON t (mood);
+CREATE TABLE u (id integer, at date, CONSTRAINT u_t FOREIGN KEY (id, at) REFERENCES t (id, at));
+CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+CREATE TRIGGER touch AFTER UPDATE ON t FOR EACH ROW EXECUTE PROCEDURE touch();
+ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON t USING (id = 1);
+CREATE VIEW v AS SELECT id FROM t;
+CREATE VIEW w AS SELECT id FROM v;
+COMMENT ON TABLE t IS 'x';
+COMMENT ON VIEW w IS 'y';
+GRANT SELECT ON t, w TO plan_reader;";
+
+async fn changes(suite: &Suite, name: &str, live: &str, desired: &str) -> Vec<String> {
+    let (target, client) = suite.target(name, live).await;
+    let comparison = compare(&target, desired, &everything()).await;
+    suite.drop(name, client).await;
+    summary(&comparison.expect("compare").diff)
+}
+
+fn assert_contains(found: &[String], expected: &[&str]) {
+    for expected in expected {
+        assert!(found.iter().any(|change| change == expected), "{expected}: {found:#?}");
+    }
+}
+
+#[tokio::test]
+async fn should_create_again_what_depends_on_a_replaced_table() {
+    let suite = suite().await;
+    let live = PARENTS.replace("@KEY@", "");
+    let desired = PARENTS.replace("@KEY@", " PARTITION BY RANGE (at)");
+
+    let found = changes(&suite, "plan_replaced_table", &live, &desired).await;
+
+    assert_contains(
+        &found,
+        &[
+            "Replace Table t",
+            "Create Constraint t t_pkey",
+            "Create Constraint u u_t",
+            "Create Index t_mood",
+            "Create Trigger t touch",
+            "Create Policy t p",
+            "Alter rls Table t",
+            "Create View v",
+            "Create View w",
+            "Create comment Table t",
+            "Create comment View w",
+            "Create grant SELECT t plan_reader",
+            "Create grant SELECT w plan_reader",
+            "Alter owner Table t",
+        ],
+    );
+}
+
+#[tokio::test]
+async fn should_create_again_what_depends_on_a_replaced_type_or_view() {
+    let suite = suite().await;
+    let live = PARENTS.replace("@KEY@", "");
+
+    let found = changes(
+        &suite,
+        "plan_replaced_type",
+        &live,
+        &live.replace("('sad', 'ok')", "('ok')"),
+    )
+    .await;
+    assert_contains(
+        &found,
+        &["Replace Type mood", "Create Column t mood", "Create Index t_mood"],
+    );
+
+    let found = changes(
+        &suite,
+        "plan_replaced_view",
+        &live,
+        &live.replace("SELECT id FROM t;", "SELECT id, at FROM t;"),
+    )
+    .await;
+    assert_contains(
+        &found,
+        &["Replace View v", "Create View w", "Create grant SELECT w plan_reader"],
+    );
+}
+
+#[tokio::test]
+async fn should_drop_the_shadow_database_after_the_admin_connection_timed_out() {
+    let suite = suite().await;
+    let (target, client) = suite.target("plan_idle", "").await;
+    let version: i32 = client
+        .query_one("SELECT current_setting('server_version_num')::int4", &[])
+        .await
+        .expect("version")
+        .get(0);
+    // `idle_session_timeout` is new in PostgreSQL 14.
+    if version >= 140_000 {
+        let options = CompareOptions {
+            shadow: Some(ShadowServer::Separate(format!(
+                "{}?options=-c%20idle_session_timeout%3D500",
+                shadow_url()
+            ))),
+            ..CompareOptions::default()
+        };
+
+        let result = compare(&target, "CREATE TABLE t (); SELECT pg_sleep(2);", &options).await;
+
+        let shadows = suite.shadows().await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(shadows, 0, "the shadow database was left behind");
+    }
+    suite.drop("plan_idle", client).await;
+}
+
+#[tokio::test]
+async fn should_stop_the_files_and_drop_the_shadow_database_when_the_caller_gives_up() {
+    let suite = suite().await;
+    let (target, client) = suite.target("plan_given_up", "").await;
+    let (_directory, paths) = files(&["SELECT pg_sleep(60);"]);
+    let task = tokio::spawn(async move { compare_with_schema_files(&target, &paths, &defaults()).await });
+    wait_until(
+        &suite.shadow,
+        "SELECT count(*) = 1 FROM pg_stat_activity WHERE query LIKE 'SELECT pg_sleep(60)%'",
+    )
+    .await;
+
+    task.abort();
+
+    wait_until(
+        &suite.shadow,
+        "SELECT count(*) = 0 FROM pg_database WHERE datname LIKE 'scythe\\_shadow\\_%'",
+    )
+    .await;
+    suite.drop("plan_given_up", client).await;
+}
+
+async fn wait_until(client: &Client, condition: &str) {
+    for _ in 0..100 {
+        if client.query_one(condition, &[]).await.expect("poll").get(0) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("timed out waiting for: {condition}");
+}
+
+#[tokio::test]
+async fn should_have_the_server_notice_a_vanished_client() {
+    let suite = suite().await;
+    let (target, client) = suite.target("plan_vanished", "").await;
+    let sql = "DO $$ BEGIN IF current_setting('client_connection_check_interval', true) = '0' THEN \
+               RAISE 'no connection check'; END IF; END $$; CREATE TABLE t ();";
+
+    let result = compare(&target, sql, &defaults()).await;
+
+    suite.drop("plan_vanished", client).await;
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[tokio::test]
+async fn should_give_files_the_owners_on_a_shadow_server_without_a_superuser() {
+    let suite = suite().await;
+    let owner = format!("plan_heir_{}", std::process::id());
+    let cleanup = format!(
+        "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{owner}') THEN DROP ROLE {owner}; END IF; END $$"
+    );
+    for server in [&suite.admin, &suite.shadow] {
+        execute(server, &cleanup).await;
+    }
+    execute(&suite.shadow, "DROP ROLE IF EXISTS plan_creator").await;
+    execute(
+        &suite.shadow,
+        "CREATE ROLE plan_creator LOGIN PASSWORD 'plan' CREATEDB CREATEROLE",
+    )
+    .await;
+    execute(&suite.admin, &format!("CREATE ROLE {owner}")).await;
+    let ddl = format!(
+        "GRANT CREATE ON SCHEMA public TO {owner}; CREATE TABLE t (id integer); ALTER TABLE t OWNER TO {owner}; \
+         ALTER TABLE t ADD COLUMN note text;"
+    );
+    let (target, client) = suite.target("plan_heir", &ddl).await;
+    let server = shadow_url();
+    let (_, address) = server.split_once('@').expect("URL with credentials");
+    let options = CompareOptions {
+        ownership: true,
+        shadow: Some(ShadowServer::Separate(format!(
+            "postgres://plan_creator:plan@{address}"
+        ))),
+        ..CompareOptions::default()
+    };
+
+    let result = compare(&target, &ddl, &options).await;
+
+    suite.drop("plan_heir", client).await;
+    execute(&suite.admin, &format!("DROP ROLE {owner}")).await;
+    execute(&suite.shadow, &format!("DROP ROLE IF EXISTS {owner}")).await;
+    execute(&suite.shadow, "DROP ROLE plan_creator").await;
+    let found = summary(&result.expect("compare").diff);
+    assert!(!found.iter().any(|change| change.contains("Table t")), "{found:?}");
+}

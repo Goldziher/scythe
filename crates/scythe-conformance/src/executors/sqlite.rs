@@ -50,7 +50,7 @@ impl Executor for SqliteExecutor {
         let mut statement = self.connection.prepare(query_sql)?;
         // ~keep Column names must be read before `.query()` borrows `statement`
         // mutably for the lifetime of the row iterator.
-        let column_names: Vec<String> = statement.column_names().into_iter().map(str::to_string).collect();
+        let column_names: Vec<String> = statement.column_names().map(str::to_string).collect();
 
         let mut rows = statement.query([])?;
         let mut observed = Vec::new();

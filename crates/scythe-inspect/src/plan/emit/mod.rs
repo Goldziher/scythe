@@ -16,7 +16,7 @@ use crate::objects::{ObjectCatalog, ObjectKind, ObjectRef, UnsupportedObject};
 use crate::schema_diff::IgnoreObjects;
 
 use super::change::{Change, ChangeDetail, Operation};
-use super::diff::object_ref;
+use super::diff::{DiffOptions, in_place, object_ref};
 use super::format::{Phase, PlanOptions, Step};
 use super::{Comparison, order};
 
@@ -258,18 +258,22 @@ impl Emitter<'_> {
 pub(super) fn steps(
     comparison: &Comparison,
     options: &PlanOptions,
-    ignore: &IgnoreObjects,
+    compared: &DiffOptions,
 ) -> (Vec<Step>, Vec<UnsupportedObject>) {
     let Comparison { live, desired, diff } = comparison;
     if !diff.unsupported.is_empty() {
         return (Vec::new(), diff.unsupported.clone());
     }
+    // `diff` lists as created all that depends on a replaced object. What of it
+    // really is dropped is found below, and gets its live owner and privileges
+    // back.
+    let changes = in_place(live, desired, compared).changes;
     let mut emitter = Emitter {
         live,
         desired,
         options,
-        ignore,
-        changes: &diff.changes,
+        ignore: &compared.ignore_objects,
+        changes: &changes,
         rebuild: rebuild::Rebuild::default(),
         fresh: BTreeSet::new(),
         drafts: Vec::new(),

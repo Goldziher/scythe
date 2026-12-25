@@ -18,7 +18,7 @@ use super::{ExtensionObject, IntrospectOptions, ObjectCatalog, SchemaObject, Sco
 
 // Deparsed constants are written with these settings, which a role or database
 // may override; `pg_dump` pins them for the same reason.
-const FORMATTING: &str = "SET LOCAL lc_monetary = 'C'; SET LOCAL datestyle = 'ISO, YMD'; SET LOCAL intervalstyle = 'postgres'; \
+pub(crate) const FORMATTING: &str = "SET LOCAL lc_monetary = 'C'; SET LOCAL datestyle = 'ISO, YMD'; SET LOCAL intervalstyle = 'postgres'; \
      SET LOCAL timezone = 'UTC'; SET LOCAL extra_float_digits = 1; SET LOCAL bytea_output = 'hex'; \
      SET LOCAL standard_conforming_strings = on; SET LOCAL quote_all_identifiers = off";
 

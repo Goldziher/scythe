@@ -4,6 +4,7 @@ pub(crate) mod access;
 pub(crate) mod annotations;
 mod behaviour;
 pub(crate) mod deparse;
+mod dependents;
 mod relations;
 #[cfg(test)]
 mod tests;
@@ -46,6 +47,10 @@ pub struct DiffOptions {
 /// privileges `options` leaves uncompared. Objects are matched by name,
 /// functions by name and input argument types; nothing is detected as renamed.
 ///
+/// Replacing or recreating a table, view, type, function or column drops what
+/// depends on it. Each dependent the desired state keeps is then reported as
+/// created, with its row-level-security flags, comments, owner and privileges.
+///
 /// # Errors
 ///
 /// [`InspectError::ServerMajorMismatch`] when the catalogs come from different
@@ -57,19 +62,41 @@ pub fn diff(live: &ObjectCatalog, desired: &ObjectCatalog, options: &DiffOptions
             desired: desired.server_major,
         });
     }
+    let mut out = in_place(live, desired, options);
+    if let Some(remaining) = dependents::remaining(live, desired, &out.changes) {
+        out.changes.clear();
+        objects(&remaining, desired, options, &mut out);
+        sort(&mut out);
+    }
+    Ok(out)
+}
+
+/// The differences from the live catalog as it is, as if no change took
+/// anything else with it. A plan starts from these, because it decides itself
+/// what to drop: much is replaced in place and keeps its dependents, with their
+/// owners, privileges and comments.
+pub(crate) fn in_place(live: &ObjectCatalog, desired: &ObjectCatalog, options: &DiffOptions) -> Diff {
     let mut out = Diff::default();
     annotations::unsupported(live, desired, options, &mut out);
-    relations::compare(live, desired, options, &mut out);
-    behaviour::compare(live, desired, &mut out);
-    access::compare(live, desired, options, &mut out);
-    annotations::comments(live, desired, &mut out);
-    keep_migration_history(live, desired, &options.history_tables, &mut out);
-    out.changes
-        .retain(|change| !ignored(live, desired, &options.ignore_objects, &change.object));
+    objects(live, desired, options, &mut out);
+    sort(&mut out);
+    out
+}
+
+fn sort(out: &mut Diff) {
     out.changes.sort();
     out.unsupported.sort();
     out.unsupported.dedup();
-    Ok(out)
+}
+
+fn objects(live: &ObjectCatalog, desired: &ObjectCatalog, options: &DiffOptions, out: &mut Diff) {
+    relations::compare(live, desired, options, out);
+    behaviour::compare(live, desired, out);
+    access::compare(live, desired, options, out);
+    annotations::comments(live, desired, out);
+    keep_migration_history(live, desired, &options.history_tables, out);
+    out.changes
+        .retain(|change| !ignored(live, desired, &options.ignore_objects, &change.object));
 }
 
 // The history table of `scythe migrate` unless `--table` names another; the

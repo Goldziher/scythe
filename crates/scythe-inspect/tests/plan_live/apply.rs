@@ -844,3 +844,136 @@ async fn should_drop_a_function_after_the_domain_that_calls_it_is_no_longer_used
 
     suite.drop("plan_apply_domain_function", client).await;
 }
+
+fn owners_and_grants(
+    catalog: &scythe_inspect::ObjectCatalog,
+) -> (Vec<String>, Vec<scythe_inspect::objects::GrantObject>) {
+    let views = catalog
+        .views
+        .iter()
+        .map(|v| format!("{} {}", v.name, v.owner))
+        .collect();
+    (views, catalog.grants.clone())
+}
+
+// Plan `old` towards `new` after `live_only` set owners and privileges the
+// plan does not manage; they and the comments have to survive.
+async fn keeps_unmanaged_access(name: &str, old: &str, new: &str, live_only: &str) -> Plan {
+    let suite = suite().await;
+    let (target, client) = suite.target(name, old).await;
+    execute(&client, live_only).await;
+    let before = compare(&target, old, &defaults()).await.expect("compare").live;
+
+    let plan = converge(&target, &client, new, &defaults()).await;
+    let after = compare(&target, new, &defaults()).await.expect("compare").live;
+
+    suite.drop(name, client).await;
+    assert_eq!(owners_and_grants(&after), owners_and_grants(&before), "{plan}");
+    assert_eq!(after.comments, before.comments, "{plan}");
+    plan
+}
+
+#[tokio::test]
+async fn should_keep_the_access_of_what_depends_on_a_function_replaced_in_place() {
+    const OLD: &str = r#"
+CREATE FUNCTION f(a integer) RETURNS integer IMMUTABLE LANGUAGE sql AS 'SELECT a';
+CREATE TABLE t (id integer, size integer DEFAULT f(1), CHECK (f(id) > 0));
+CREATE INDEX t_f ON t (f(id));
+CREATE VIEW v AS SELECT f(id) AS d FROM t;
+CREATE MATERIALIZED VIEW m AS SELECT d FROM v;
+CREATE INDEX m_d ON m (d);
+COMMENT ON VIEW v IS 'seen';
+COMMENT ON INDEX m_d IS 'by d';
+"#;
+    let new = OLD.replace("AS 'SELECT a'", "AS 'SELECT a + 1'");
+
+    let plan = keeps_unmanaged_access(
+        "plan_apply_dependent_function",
+        OLD,
+        &new,
+        "ALTER VIEW v OWNER TO plan_owner; ALTER MATERIALIZED VIEW m OWNER TO plan_owner; \
+         GRANT SELECT ON t TO plan_owner; GRANT SELECT ON v TO plan_reader; GRANT SELECT ON m TO plan_reader;",
+    )
+    .await;
+
+    assert!(plan.steps.iter().all(|step| !step.destructive), "{plan}");
+}
+
+#[tokio::test]
+async fn should_keep_the_access_of_what_depends_on_a_view_replaced_in_place() {
+    const OLD: &str = r#"
+CREATE TABLE t (id integer, body text);
+CREATE VIEW v AS SELECT id FROM t;
+CREATE VIEW w AS SELECT id FROM v;
+COMMENT ON VIEW v IS 'inner';
+COMMENT ON VIEW w IS 'outer';
+"#;
+    let new = OLD.replace("SELECT id FROM t;", "SELECT id, body FROM t;");
+
+    keeps_unmanaged_access(
+        "plan_apply_dependent_view",
+        OLD,
+        &new,
+        "ALTER VIEW v OWNER TO plan_owner; ALTER VIEW w OWNER TO plan_owner; \
+         GRANT SELECT ON t TO plan_owner; GRANT SELECT ON v TO plan_owner; GRANT SELECT ON w TO plan_reader;",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn should_keep_the_access_of_what_depends_on_a_recreated_view() {
+    const OLD: &str = r#"
+CREATE TABLE t (id integer, body text);
+CREATE VIEW v AS SELECT id, body FROM t;
+CREATE VIEW w AS SELECT id FROM v;
+CREATE MATERIALIZED VIEW m AS SELECT id FROM w;
+CREATE INDEX m_id ON m (id);
+CREATE FUNCTION ins() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+CREATE TRIGGER u INSTEAD OF INSERT ON w FOR EACH ROW EXECUTE PROCEDURE ins();
+COMMENT ON VIEW w IS 'outer';
+COMMENT ON COLUMN w.id IS 'key';
+COMMENT ON INDEX m_id IS 'by id';
+COMMENT ON TRIGGER u ON w IS 'writes';
+"#;
+    // A view cannot lose a column in place.
+    let new = OLD.replace("SELECT id, body FROM t;", "SELECT id FROM t;");
+
+    keeps_unmanaged_access(
+        "plan_apply_dependent_recreate",
+        OLD,
+        &new,
+        "ALTER VIEW w OWNER TO plan_owner; ALTER MATERIALIZED VIEW m OWNER TO plan_owner; \
+         GRANT SELECT ON v TO plan_owner; GRANT SELECT ON w TO plan_reader; GRANT SELECT ON m TO plan_reader;",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn should_not_set_again_what_a_replacement_in_place_keeps() {
+    const OLD: &str = r#"
+CREATE FUNCTION f() RETURNS integer LANGUAGE sql AS 'SELECT 1';
+CREATE TABLE t (id integer, body text);
+CREATE VIEW v AS SELECT id FROM t;
+ALTER VIEW v OWNER TO plan_owner;
+GRANT SELECT ON v TO plan_reader;
+GRANT EXECUTE ON FUNCTION f() TO plan_reader;
+REVOKE DELETE ON v FROM plan_owner;
+COMMENT ON VIEW v IS 'seen';
+COMMENT ON FUNCTION f() IS 'one';
+"#;
+    let new = OLD
+        .replace("SELECT id FROM t;", "SELECT id, body FROM t;")
+        .replace("'SELECT 1'", "'SELECT 2'");
+    let suite = suite().await;
+    let (target, client) = suite.target("plan_apply_in_place", OLD).await;
+
+    let plan = converge(&target, &client, &new, &everything()).await;
+
+    suite.drop("plan_apply_in_place", client).await;
+    let again: Vec<_> = plan
+        .steps
+        .iter()
+        .filter(|step| matches!(step.phase, Phase::Ownership | Phase::Grants | Phase::Comments))
+        .collect();
+    assert!(again.is_empty(), "{plan}");
+}

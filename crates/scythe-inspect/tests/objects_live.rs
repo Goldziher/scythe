@@ -37,10 +37,18 @@ const SUITE_LOCK: i64 = 0x5C17_4E02;
 // Held for the life of the test: the connection owns the advisory lock.
 async fn suite_lock() -> Client {
     let client = connect().await;
-    client
-        .batch_execute(&format!("SELECT pg_advisory_lock({SUITE_LOCK})"))
+    // Polled, not `pg_advisory_lock`: a statement waiting for the lock holds a
+    // snapshot, and `DETACH PARTITION ... CONCURRENTLY` in the test that has the
+    // lock waits for every such snapshot.
+    let attempt = format!("SELECT pg_try_advisory_lock({SUITE_LOCK})");
+    while !client
+        .query_one(&attempt, &[])
         .await
-        .expect("test setup: suite lock");
+        .expect("test setup: suite lock")
+        .get::<_, bool>(0)
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     client
 }
 
@@ -1420,6 +1428,27 @@ async fn should_read_comments_on_every_kind_of_object() {
         unsupported_in(&catalog, "obj_com"),
         vec![("comment", "obj_com.t"), ("comment", "obj_com.t_pkey")]
     );
+}
+
+// A partitioned table depends internally on itself, through its partition key.
+#[tokio::test]
+async fn should_read_the_comment_of_a_partitioned_table() {
+    let _lock = suite_lock().await;
+    fixture(
+        "obj_pcom",
+        "CREATE TABLE log (at date) PARTITION BY RANGE (at);
+         COMMENT ON TABLE log IS 'partitioned';",
+    )
+    .await;
+    let catalog = read(&["obj_pcom"], false).await;
+    drop_schemas(&["obj_pcom"]).await;
+
+    let found: Vec<_> = catalog
+        .comments
+        .iter()
+        .map(|c| (c.object.kind, c.object.name.as_str(), c.text.as_str()))
+        .collect();
+    assert_eq!(found, vec![(ObjectKind::Table, "log", "partitioned")]);
 }
 
 #[tokio::test]

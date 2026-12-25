@@ -104,17 +104,24 @@ Schema files can hold statements that act on the whole server, not one database:
 role grants, `ALTER SYSTEM`, `GRANT ... ON DATABASE`. A scratch database does not contain them.
 
 - By default the shadow database is on a separate, disposable server of the target's major version, given by its own
-  connection string. The planner refuses when it is the target server (same `pg_control_system()` identifier or, where
-  that is not readable, same address and port). Roles the live catalog names and the server lacks are created
-  `NOLOGIN` there.
+  connection string. The planner refuses when it is the target server: before anything is created by the same
+  `pg_control_system()` identifier or, where that is not readable, the same address and port, and after the shadow
+  database is created by looking for it in the target's `pg_database`, which also catches a forwarder or a socket.
+  Roles the live catalog names and the server lacks are created `NOLOGIN` there. A connecting role that is no
+  superuser is granted them (`WITH INHERIT TRUE, SET TRUE` from PostgreSQL 16), so that the files can give them
+  objects; as on any server, a new owner also needs `CREATE` on the schema.
 - Running on the target server is an explicit opt-in. The files then run as a dedicated role, not through `SET ROLE`,
   that is not a superuser, has none of `CREATEROLE`, `CREATEDB`, `REPLICATION` and `BYPASSRLS`, is a member of no
   role and holds no `ADMIN OPTION`. The planner checks this and refuses otherwise. A file that needs more fails.
   Ownership cannot be managed in this mode.
 
 The plan itself never contains a statement that acts on the whole server. A schema file that manages roles, role
-memberships, databases or tablespaces, or runs `ALTER SYSTEM`, is therefore refused before it runs; code inside a
-`DO` block or a function is not inspected.
+memberships, databases or tablespaces, grants on a database, tablespace or parameter, runs `ALTER SYSTEM` or
+`COPY ... PROGRAM`, is therefore refused before it runs.
+
+**Schema files are trusted input.** The refusal guards against accidents and is no security boundary: code inside a
+`DO` block or a function is not inspected, runs with the rights of the connecting role, and can reach any server,
+the live database included, for example through `dblink`.
 
 The shadow database is created from `template0` and dropped afterwards. A plan refuses two catalogs whose
 `server_major` differs.
@@ -123,10 +130,13 @@ A file is cut at its first dbmate or goose `down` marker, and refused when its d
 from the schema. A migration history table the files do not declare is not dropped: `scythe_schema_migrations`, and
 those named with `--history-table`. Objects only the live database has that an `--ignore-object` glob
 matches are not planned either, nor is an undeclared schema
-that holds one. The files run in the order given, on one session, one statement at a time, as `psql` would run them; psql
-meta-commands are not understood. Files that hold no statement, or leave a transaction open, are an error rather than
-an empty desired state. The shadow database is dropped also after a failure; a killed process leaves a
-`scythe_shadow_*` database behind.
+that holds one.
+The files run in the order given, on one session, one statement at a time, as `psql` would run them; psql
+meta-commands are not understood. Each statement is sent with the extended protocol, so the server rejects a second
+command in it. Files that hold no statement, or leave a transaction open, are an error rather than an empty desired
+state. The shadow database is dropped also after a failure or when the caller gives up, which stops the files. A
+killed process leaves a `scythe_shadow_*` database behind; from PostgreSQL 14 the server notices that its client is
+gone and stops the statement that was running.
 
 `scythe_inspect::compare_with_schema_files` returns both catalogs with their difference, and `scythe_inspect::plan::diff`
 compares two catalogs without a database.
@@ -141,6 +151,15 @@ compares two catalogs without a database.
   `recreate`: the drop comes before the create.
 - An extension is read whichever schema it is in, and one the files do not name is dropped only from a selected
   schema. A selected schema may exist on one side only; one that exists on neither is an error.
+- The server does not always print its own text back unchanged: a restored `pg_dump` of `x IN (...)` on a `varchar`
+  column carries other casts than the original. A view query, check or exclusion constraint, index, domain check,
+  policy expression, trigger, column default or generation expression that differs is therefore created once more in
+  the shadow database from both sides, rolled back, and compared again. When they agree, the desired catalog carries
+  the live text. Function bodies are compared as printed.
+- Replacing or recreating a table, view, type, function or column drops what depends on it. Every dependent the
+  desired state keeps is reported as a create, with its row-level-security flags, comments, and, as far as they are
+  compared, owner and privileges. A dependent only the live database has is reported as a drop. Dependents are taken
+  from the dependency edges of both catalogs; for a replaced column they are found by name, which may include more.
 - A validated constraint satisfies a desired `NOT VALID` one, and a valid index a desired invalid one.
 - Row-level-security flags, owners, privileges and comments are changes of the object that carries them.
 - The `public` schema of the desired state is that of `template0` as the schema files leave it.
