@@ -328,7 +328,8 @@ fn pg_composite_bind_expr(
     };
     let type_name = sql_type.unwrap_or(sql_name);
     if info.fields.iter().any(|field| names_composite(&field.neutral_type)) {
-        let encode = scythe_backend::naming::to_pascal_case(&scythe_backend::naming::sanitize_for_identifier(sql_name));
+        let identifier = scythe_backend::naming::sanitize_for_identifier(sql_name);
+        let encode = scythe_backend::naming::to_pascal_case(&identifier);
         return format!("${{encode{encode}({access_expr})}}::{type_name}");
     }
     let fields: Vec<String> = info
