@@ -44,6 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`$1::text[]::mood[]`), except on `rust-sqlx`, which names the Rust type.
 - An enum or composite used only inside an array is declared in the generated file; before, the code referred to a type
   it did not define.
+- `scythe migrate` on SQLite frees its lock file at once, even while another thread of the process is starting a child
+  process.
 
 
 ## [0.22.2] - 2026-12-18
