@@ -824,8 +824,8 @@ the globs matched; a count of zero means a glob matches nothing, usually a typo.
 See [Linting](/scythe/guide/linting/) for the full list of rules and categories.
 
 A `[lint.rules]` key that names no rule is reported once per run on stderr by `scythe check`,
-`scythe lint` and `scythe audit` (not by `audit --list-rules` or `--explain`), with the closest known id
-when one is near:
+`scythe lint` and `scythe audit` (not by `audit --list-rules`, `--explain`, `--explain-locks` or
+`--cluster-scope`, which return before the check), with the closest known id when one is near:
 
 ```text
 scythe lint: warning: [lint.rules] unknown rule id "SC-S1", did you mean "SC-S01"?
