@@ -14,8 +14,54 @@ use super::helpers::{
     unresolved_type_error, widen_neutral_type,
 };
 use super::implicit_columns::implicit_columns_of;
-use super::type_conversion::sql_type_to_neutral;
+use crate::catalog::Catalog;
+
+use super::type_conversion::{datatype_to_neutral, sql_type_to_neutral};
 use super::types::*;
+
+/// Built-in functions that return an anonymous `record`, whose columns the
+/// caller names in a column definition list. Each takes a JSON first argument.
+const RECORD_RETURNING_FUNCTIONS: &[&str] = &[
+    "json_to_record",
+    "jsonb_to_record",
+    "json_to_recordset",
+    "jsonb_to_recordset",
+];
+
+/// The built-in name of `function_name` when it is an unqualified or
+/// `pg_catalog`-qualified call; any other schema names a user function.
+fn builtin_name(function_name: &str) -> &str {
+    function_name.strip_prefix("pg_catalog.").unwrap_or(function_name)
+}
+
+/// Whether a table alias is a column definition list: every column carries a type.
+pub(super) fn is_definition_list(alias: &ast::TableAlias) -> bool {
+    !alias.columns.is_empty() && alias.columns.iter().all(|column| column.data_type.is_some())
+}
+
+/// The output columns a column definition list names, all nullable. `None` for a plain alias.
+fn definition_list_columns(alias: &ast::TableAlias, catalog: &Catalog) -> Option<Vec<ScopeColumn>> {
+    if !is_definition_list(alias) {
+        return None;
+    }
+    let columns = alias.columns.iter().filter_map(|column| {
+        let data_type = column.data_type.as_ref()?;
+        let quoted = column.name.quote_style.is_some();
+        let name = if quoted {
+            column.name.value.clone()
+        } else {
+            column.name.value.to_lowercase()
+        };
+        Some(ScopeColumn::from_catalog(
+            name,
+            data_type.to_string().to_lowercase(),
+            datatype_to_neutral(data_type, catalog),
+            true,
+            quoted,
+        ))
+    });
+    Some(columns.collect())
+}
 
 /// Remember a join's `ON` predicate with the sources it can see. `USING`,
 /// `NATURAL` and constraint-less joins carry no expression.
@@ -142,6 +188,19 @@ impl<'a> Analyzer<'a> {
         joins: &mut Vec<JoinOn<'q>>,
         nullable_from_join: bool,
     ) -> Result<(), ScytheError> {
+        if let TableFactor::Table {
+            with_ordinality, alias, ..
+        }
+        | TableFactor::Function {
+            with_ordinality, alias, ..
+        } = tf
+            && *with_ordinality
+            && alias.as_ref().is_some_and(is_definition_list)
+        {
+            return Err(ScytheError::type_mismatch(
+                "WITH ORDINALITY cannot be used with a column definition list",
+            ));
+        }
         match tf {
             TableFactor::Table { name, alias, args, .. } => {
                 let table_name = object_name_to_string(name).to_lowercase();
@@ -153,7 +212,12 @@ impl<'a> Analyzer<'a> {
                 });
 
                 let mut implicit_columns = Vec::new();
-                let scope_cols = if let Some(cte_cols) = self.ctes.get(&table_name) {
+                let scope_cols = if let Some(function_args) = args
+                    && let Some(columns) =
+                        self.column_definition_list_columns(&table_name, alias.as_ref(), &function_args.args, &*scope)
+                {
+                    columns
+                } else if let Some(cte_cols) = self.ctes.get(&table_name) {
                     cte_cols.clone()
                 } else if let Some(table) = self.catalog.get_table(&table_name) {
                     implicit_columns = implicit_columns_of(self.catalog, &table_name);
@@ -414,41 +478,47 @@ impl<'a> Analyzer<'a> {
 
                 let func_name = object_name_to_string(name).to_lowercase();
                 let is_catalog_function = self.catalog.get_functions(&func_name).is_some();
-                let cols = match func_name.as_str() {
-                    "generate_series" => {
-                        let result_type = self.generate_series_result_type(args, &*scope);
-                        vec![ScopeColumn::new("generate_series", result_type, false)]
+                let column_definitions = self.column_definition_list_columns(&func_name, alias.as_ref(), args, &*scope);
+                let cols = if let Some(columns) = column_definitions.clone() {
+                    columns
+                } else {
+                    match func_name.as_str() {
+                        "generate_series" => {
+                            let result_type = self.generate_series_result_type(args, &*scope);
+                            vec![ScopeColumn::new("generate_series", result_type, false)]
+                        }
+                        // The element type isn't inspected here (unlike the
+                        // select-list `unnest(...)` arm in `expressions.rs`, which
+                        // does), so there is no type to give this column -- mark
+                        // it rather than leave a bare "unknown" that could reach
+                        // codegen unexplained if it's ever selected (#223).
+                        "unnest" => vec![ScopeColumn::new("unnest", UNRESOLVED_EXPR_MARKER, true)],
+                        "jsonb_array_elements" | "json_array_elements" => vec![ScopeColumn::new("value", "json", true)],
+                        "jsonb_array_elements_text" | "json_array_elements_text" => {
+                            vec![ScopeColumn::new("value", "string", true)]
+                        }
+                        "jsonb_path_query" | "jsonb_path_query_first" => {
+                            vec![ScopeColumn::new("jsonb_path_query", "json", true)]
+                        }
+                        "jsonb_path_exists" => vec![ScopeColumn::new("jsonb_path_exists", "bool", false)],
+                        "jsonb_each" | "json_each" => vec![
+                            ScopeColumn::new("key", "string", false),
+                            ScopeColumn::new("value", "json", true),
+                        ],
+                        "jsonb_each_text" | "json_each_text" => vec![
+                            ScopeColumn::new("key", "string", false),
+                            ScopeColumn::new("value", "string", true),
+                        ],
+                        "jsonb_object_keys" | "json_object_keys" => {
+                            vec![ScopeColumn::new("jsonb_object_keys", "string", false)]
+                        }
+                        _ => self.catalog_function_columns(&func_name, args, scope, alias.as_ref())?,
                     }
-                    // The element type isn't inspected here (unlike the
-                    // select-list `unnest(...)` arm in `expressions.rs`, which
-                    // does), so there is no type to give this column -- mark
-                    // it rather than leave a bare "unknown" that could reach
-                    // codegen unexplained if it's ever selected (#223).
-                    "unnest" => vec![ScopeColumn::new("unnest", UNRESOLVED_EXPR_MARKER, true)],
-                    "jsonb_array_elements" | "json_array_elements" => vec![ScopeColumn::new("value", "json", true)],
-                    "jsonb_array_elements_text" | "json_array_elements_text" => {
-                        vec![ScopeColumn::new("value", "string", true)]
-                    }
-                    "jsonb_path_query" | "jsonb_path_query_first" => {
-                        vec![ScopeColumn::new("jsonb_path_query", "json", true)]
-                    }
-                    "jsonb_path_exists" => vec![ScopeColumn::new("jsonb_path_exists", "bool", false)],
-                    "jsonb_each" | "json_each" => vec![
-                        ScopeColumn::new("key", "string", false),
-                        ScopeColumn::new("value", "json", true),
-                    ],
-                    "jsonb_each_text" | "json_each_text" => vec![
-                        ScopeColumn::new("key", "string", false),
-                        ScopeColumn::new("value", "string", true),
-                    ],
-                    "jsonb_object_keys" | "json_object_keys" => {
-                        vec![ScopeColumn::new("jsonb_object_keys", "string", false)]
-                    }
-                    _ => self.catalog_function_columns(&func_name, args, scope, alias.as_ref())?,
                 };
 
                 let cols = if let Some(a) = alias
                     && !is_catalog_function
+                    && column_definitions.is_none()
                 {
                     if !a.columns.is_empty() {
                         // An explicit column-alias list on a table function
@@ -574,6 +644,48 @@ impl<'a> Analyzer<'a> {
         false
     }
 
+    /// Output columns of a set-returning function called with a column
+    /// definition list (`jsonb_to_recordset(x) AS r(id BIGINT, name TEXT)`).
+    /// The function returns an anonymous `record`, so the list is the only
+    /// source of its columns. PostgreSQL fills a missing JSON key with NULL,
+    /// hence every column is nullable. `None` unless every alias column
+    /// carries a type, which keeps plain column-rename lists untouched. Only the
+    /// built-in JSON record functions qualify: a function declared in the
+    /// schema keeps the catalog path and its declared columns and types.
+    ///
+    /// The call's placeholder arguments are bound here: `FROM` is not walked
+    /// by parameter collection, so an unbound `$1::jsonb` would be rejected.
+    fn column_definition_list_columns(
+        &mut self,
+        function_name: &str,
+        alias: Option<&ast::TableAlias>,
+        args: &[ast::FunctionArg],
+        scope: &Scope,
+    ) -> Option<Vec<ScopeColumn>> {
+        let alias = alias?;
+        // A schema-declared function of the same name shadows the built-in.
+        let builtin = RECORD_RETURNING_FUNCTIONS.contains(&builtin_name(function_name))
+            && self.catalog.get_functions(function_name).is_none();
+        if !builtin {
+            return None;
+        }
+        // Each takes exactly one argument; anything else is not this function.
+        if !is_definition_list(alias) || args.len() != 1 {
+            return None;
+        }
+        for expr in function_arg_exprs(args) {
+            let inferred = self.infer_expr_type(&expr, scope).neutral_type;
+            let neutral = if inferred == "unknown" {
+                "json".to_string()
+            } else {
+                inferred
+            };
+            self.register_unnest_array_placeholder(&expr, &neutral);
+            self.collect_params_from_where(&expr, scope);
+        }
+        definition_list_columns(alias, self.catalog)
+    }
+
     fn catalog_function_columns(
         &mut self,
         function_name: &str,
@@ -607,6 +719,14 @@ impl<'a> Analyzer<'a> {
             return Err(ScytheError::ambiguous_function(function_name));
         }
         self.register_catalog_function_params(best, &call_arguments);
+
+        // An anonymous `record` has no columns of its own: the caller's list is the only source.
+        if let FunctionReturn::Scalar { sql_type } | FunctionReturn::SetOf { sql_type } = best.function.return_type()
+            && sql_type.eq_ignore_ascii_case("record")
+            && let Some(columns) = alias.and_then(|alias| definition_list_columns(alias, self.catalog))
+        {
+            return Ok(columns);
+        }
 
         let bare_name = function_name.rsplit('.').next().unwrap_or(function_name);
         let mut columns = match best.function.return_type() {
