@@ -1,0 +1,15 @@
+// Maven Central answers shared CI runners with 429; Google's mirror of it does not.
+// Repositories added here are searched before the ones a project declares.
+def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+
+beforeSettings { settings ->
+    settings.pluginManagement.repositories {
+        maven { url = mirror }
+        gradlePluginPortal()
+    }
+}
+
+allprojects {
+    buildscript.repositories { maven { url = mirror } }
+    repositories { maven { url = mirror } }
+}
