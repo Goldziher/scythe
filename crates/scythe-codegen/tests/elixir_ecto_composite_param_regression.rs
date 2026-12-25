@@ -32,6 +32,7 @@ fn elixir_ecto_binds_composites_as_postgrex_tuples() {
             nullable: true,
             position: 1,
             source_relation: None,
+            sql_type: None,
         }];
         query.composites = vec![address_composite()];
     });
