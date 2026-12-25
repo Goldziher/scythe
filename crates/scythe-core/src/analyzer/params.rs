@@ -336,6 +336,13 @@ impl<'a> Analyzer<'a> {
                 // a LIKE pattern agree on what gets registered.
                 let name = expr_name(col_expr);
                 self.collect_named_param(pattern, Some("string"), name.as_deref(), false);
+                // Only a placeholder that is itself the operand is text: one
+                // inside a function call (`substr(email, $1)`) is typed by the call.
+                if self.bare_placeholder_position(col_expr).is_some() {
+                    let name = column_name_of(pattern).unwrap_or_else(|| "subject".to_string());
+                    self.collect_param_from_expr_with_type(col_expr, "string", &name);
+                }
+                self.collect_params_from_where(col_expr, scope);
             }
             Expr::In {
                 expr: col_expr,

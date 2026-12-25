@@ -13,6 +13,7 @@ For the latest changes, see the [CHANGELOG.md](https://github.com/Goldziher/scyt
 
 - A parameter in the `ON CONFLICT (columns) WHERE ...` predicate is now part of the generated signature; an unknown column there is an error.
 - SC-SEC11 now reports `RESET SESSION AUTHORIZATION`.
+- A placeholder on the left of `LIKE` or `ILIKE` in a predicate is bound instead of reported as unbound.
 
 ## [0.22.2] - 2026-12-18
 

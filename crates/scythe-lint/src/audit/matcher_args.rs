@@ -124,7 +124,12 @@ const REQUIREMENTS: &[(&str, Requirement)] = &[
         "session_mutation",
         Requirement::AnyKeyIntersects {
             keys: &[("kinds", Shape::List)],
-            allowed: &["set_role", "set_session_authorization", "reset_role"],
+            allowed: &[
+                "set_role",
+                "set_session_authorization",
+                "reset_role",
+                "reset_session_authorization",
+            ],
             case_insensitive: true,
         },
     ),

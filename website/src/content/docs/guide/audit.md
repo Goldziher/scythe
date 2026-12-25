@@ -578,7 +578,7 @@ All 35 matchers scythe registers, with the `matcher_args` each one reads:
 | `role_password_literal` | -- |
 | `weak_hash_over_sensitive_column` | `functions = ["md5", "sha1"]`, `column_patterns = ["password", ...]` |
 | `select_star_over_pii_columns` | `column_patterns = ["password", "ssn", ...]` |
-| `session_mutation` | `kinds = ["set_role", "set_session_authorization", "reset_role"]` |
+| `session_mutation` | `kinds = ["set_role", "set_session_authorization", "reset_role", "reset_session_authorization"]` |
 | `function_search_path_mutable` | -- |
 | `policy_references_user_metadata` | -- |
 | `policy_always_permissive` | -- |

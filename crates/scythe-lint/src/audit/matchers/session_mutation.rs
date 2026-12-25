@@ -18,7 +18,7 @@
 //!
 //! CWE-269 (Improper Privilege Management).
 
-use sqlparser::ast::{Reset, Set, SetSessionAuthorizationParamKind, Statement};
+use sqlparser::ast::{ObjectName, Reset, Set, SetSessionAuthorizationParamKind, Statement};
 
 use crate::audit::registry::MatcherHit;
 use crate::types::LintContext;
@@ -53,11 +53,7 @@ fn match_set(set: &Set, kinds: &[String]) -> Vec<MatcherHit> {
             vec![make_hit("SET SESSION AUTHORIZATION", target)]
         }
         Set::SingleAssignment { variable, values, .. } => {
-            let parameter = variable
-                .0
-                .last()
-                .and_then(|p| p.as_ident().map(|i| i.value.as_str()))
-                .unwrap_or_default();
+            let parameter = unqualified_name(variable);
             let (kind, op) = if parameter.eq_ignore_ascii_case("role") {
                 ("set_role", "SET ROLE")
             } else if parameter.eq_ignore_ascii_case("session_authorization") {
@@ -78,11 +74,7 @@ fn match_set(set: &Set, kinds: &[String]) -> Vec<MatcherHit> {
 fn match_reset(reset: &Reset, kinds: &[String]) -> Vec<MatcherHit> {
     let parameter = match reset {
         Reset::SessionAuthorization => "session_authorization",
-        Reset::ConfigurationParameter(name) => name
-            .0
-            .last()
-            .and_then(|p| p.as_ident().map(|i| i.value.as_str()))
-            .unwrap_or_default(),
+        Reset::ConfigurationParameter(name) => unqualified_name(name),
         Reset::ALL => return Vec::new(),
     };
     let (kind, op) = if parameter.eq_ignore_ascii_case("role") {
@@ -96,6 +88,15 @@ fn match_reset(reset: &Reset, kinds: &[String]) -> Vec<MatcherHit> {
         vec![make_hit(op, "to default".to_string())]
     } else {
         Vec::new()
+    }
+}
+
+/// The parameter name, or `""` for a qualified one: `app.role` is a custom
+/// setting, not `role`.
+fn unqualified_name(name: &ObjectName) -> &str {
+    match name.0.as_slice() {
+        [part] => part.as_ident().map(|i| i.value.as_str()).unwrap_or_default(),
+        _ => "",
     }
 }
 
@@ -219,6 +220,26 @@ mod tests {
             let hits = match_session_mutation(&ctx, &args);
             assert_eq!(hits.len(), 1, "{sql}");
             assert_eq!(hits[0].bindings.get("op").map(String::as_str), Some(op), "{sql}");
+        }
+    }
+
+    #[test]
+    fn no_match_qualified_custom_settings() {
+        for sql in [
+            "SET app.role = 'admin'",
+            "SET app.session_authorization = 'bob'",
+            "RESET app.role",
+            "RESET app.session_authorization",
+        ] {
+            let (stmt, analyzed, catalog, annotations) = make_parts(sql);
+            let ctx = make_ctx(sql, &stmt, &analyzed, &catalog, &annotations);
+            let args = make_args(&[
+                "set_role",
+                "set_session_authorization",
+                "reset_role",
+                "reset_session_authorization",
+            ]);
+            assert!(match_session_mutation(&ctx, &args).is_empty(), "{sql}");
         }
     }
 

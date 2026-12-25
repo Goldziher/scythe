@@ -1402,6 +1402,55 @@ UPDATE users SET name = LOWER(CONCAT($1, '_suffix')) WHERE id = $2;",
     }
 
     #[test]
+    fn test_like_left_operand_parameters_are_bound() {
+        let catalog = make_catalog();
+        for predicate in ["CAST($3 AS TEXT) LIKE email", "$3 ILIKE email", "($3) NOT LIKE email"] {
+            let query = parse_query(&format!(
+                "-- @name Q\n-- @returns :exec\n\
+                 INSERT INTO users (id, name) VALUES ($1, $2) ON CONFLICT (id) WHERE {predicate} DO NOTHING;"
+            ))
+            .unwrap();
+            let result = analyze(&catalog, &query).unwrap();
+            let params: Vec<(&str, i64)> = result
+                .params
+                .iter()
+                .map(|p| (p.neutral_type.as_str(), p.position))
+                .collect();
+            assert_eq!(params, [("int32", 1), ("string", 2), ("string", 3)], "{predicate}");
+        }
+    }
+
+    #[test]
+    fn test_unknown_column_in_placeholder_free_on_conflict_target_predicate_is_rejected() {
+        let catalog = make_catalog();
+        for predicate in [
+            "nope IS NOT NULL",
+            "nope = 1",
+            "email IS NOT NULL AND lower(nope) = 'a'",
+        ] {
+            let query = parse_query(&format!(
+                "-- @name Q\n-- @returns :exec\n\
+                 INSERT INTO users (id, name) VALUES ($1, $2) ON CONFLICT (id) WHERE {predicate} DO NOTHING;"
+            ))
+            .unwrap();
+            let error = analyze(&catalog, &query).unwrap_err();
+            assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn, "{predicate}");
+        }
+    }
+
+    #[test]
+    fn test_known_columns_in_on_conflict_target_predicate_are_accepted() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name Q\n-- @returns :exec\n\
+             INSERT INTO users (id, name) VALUES ($1, $2) \
+             ON CONFLICT (id) WHERE users.email IS NOT NULL AND id > 0 AND users IS NOT NULL DO NOTHING;",
+        )
+        .unwrap();
+        analyze(&catalog, &query).unwrap();
+    }
+
+    #[test]
     fn test_optional_parameter_in_on_conflict_target_predicate_is_rejected() {
         let catalog = make_catalog();
         let query = parse_query(

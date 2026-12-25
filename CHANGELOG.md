@@ -38,6 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - SC-SEC11 now reports the assignment spellings `SET role = ...` and `SET session_authorization = ...`.
 - An `ON CONFLICT ... WHERE` predicate must now be parseable: `ISNULL` there is a syntax error, so write
   `IS NULL`.
+- A placeholder on the left of `LIKE` or `ILIKE` in a predicate (`$1 ILIKE email`) is bound instead of
+  reported as unbound.
 - A placeholder under nested casts inside `= ANY(...)` (`$1::bigint[]::oid[]`) is bound instead of reported as unbound.
 - The CLI now tells the analyzer which `engine` a schema is for, views in the schema included; before, every engine of
   the PostgreSQL dialect was analyzed as PostgreSQL itself. Redshift and DuckDB queries no longer resolve

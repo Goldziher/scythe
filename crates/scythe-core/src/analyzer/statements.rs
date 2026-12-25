@@ -1,4 +1,6 @@
-use sqlparser::ast::{self, Expr, ObjectName, SelectItem, SetExpr, Statement};
+use std::ops::ControlFlow;
+
+use sqlparser::ast::{self, Expr, ObjectName, Query, SelectItem, SetExpr, Statement, Visit, Visitor};
 
 use crate::dialect::SqlDialect;
 use crate::errors::{ErrorCode, ScytheError};
@@ -22,6 +24,35 @@ fn union_internal_type(left: &AnalyzedColumn, right: &AnalyzedColumn) -> Option<
         TypeInfo::new(column.neutral_type.clone(), column.nullable).with_sql_type(Some(column.sql_type.clone()))
     });
     shared_internal_type(&arms)
+}
+
+/// The column references of an expression. A subquery's own references resolve
+/// against its own `FROM`, so they are left out.
+#[derive(Default)]
+struct ColumnReferences {
+    found: Vec<Expr>,
+    subquery_depth: usize,
+}
+
+impl Visitor for ColumnReferences {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+        self.subquery_depth += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+        self.subquery_depth -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if self.subquery_depth == 0 && matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+            self.found.push(expr.clone());
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 fn names_whole_row_source(expr: &Expr, scope: &Scope) -> bool {
@@ -673,6 +704,7 @@ impl<'a> Analyzer<'a> {
         // The partial-index predicate sees the target table only, not `excluded`.
         if let (Some(predicate), Some(scope)) = (index_predicate, &scope) {
             self.collect_params_from_where(predicate, scope);
+            self.reject_unknown_predicate_columns(predicate, scope)?;
         }
 
         if let (Some(do_update), Some(scope)) = (do_update, &scope) {
@@ -907,20 +939,34 @@ impl<'a> Analyzer<'a> {
                 Expr::Identifier(_) | Expr::CompoundIdentifier(_) => scope,
                 _ => continue,
             };
-            let value_type = self.infer_expr_type(&assign.value, value_scope);
-            let Some(error) = column_resolution_error(&value_type.neutral_type) else {
-                continue;
-            };
-            // A column wins over a relation name, so the whole-row reading
-            // applies only to a name that is no column at all.
-            let whole_row = error.code == ErrorCode::UnknownColumn
-                && self.catalog.dialect() == SqlDialect::PostgreSQL
-                && names_whole_row_source(&assign.value, value_scope);
-            if !whole_row {
-                return Err(error);
-            }
+            self.reject_unresolved_column(&assign.value, value_scope)?;
         }
         Ok(())
+    }
+
+    /// Reject a column reference of a predicate that does not resolve. Binding
+    /// parameters does not surface it: `nope IS NOT NULL` is a `bool` whatever
+    /// `nope` is.
+    fn reject_unknown_predicate_columns(&mut self, predicate: &Expr, scope: &Scope) -> Result<(), ScytheError> {
+        let mut columns = ColumnReferences::default();
+        let _ = predicate.visit(&mut columns);
+        columns
+            .found
+            .iter()
+            .try_for_each(|column| self.reject_unresolved_column(column, scope))
+    }
+
+    fn reject_unresolved_column(&mut self, column: &Expr, scope: &Scope) -> Result<(), ScytheError> {
+        let column_type = self.infer_expr_type(column, scope);
+        let Some(error) = column_resolution_error(&column_type.neutral_type) else {
+            return Ok(());
+        };
+        // A column wins over a relation name, so the whole-row reading
+        // applies only to a name that is no column at all.
+        let whole_row = error.code == ErrorCode::UnknownColumn
+            && self.catalog.dialect() == SqlDialect::PostgreSQL
+            && names_whole_row_source(column, scope);
+        if whole_row { Ok(()) } else { Err(error) }
     }
 
     pub(super) fn analyze_delete(
