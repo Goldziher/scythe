@@ -12,7 +12,7 @@ use crate::parser::JSON_TYPED_PREFIX;
 use super::expressions::{MYSQL_ANY_WIDTH, MYSQL_INTEGER_DECIMAL};
 use super::helpers::*;
 use super::literal_input::input_error;
-use super::type_conversion::{citext_type_of, datatype_to_neutral, is_internal_param_type};
+use super::type_conversion::{citext_type_of, datatype_to_neutral, is_recorded_param_type};
 use super::types::*;
 
 // The sources a join predicate can see: the first `base` sources of `scope`
@@ -90,7 +90,7 @@ impl<'a> Analyzer<'a> {
         };
         let carried = if self.catalog.has_postgresql_system_catalog() {
             citext_type_of(&sql_type, self.catalog)
-                .or_else(|| is_internal_param_type(&sql_type).then(|| sql_type.clone()))
+                .or_else(|| is_recorded_param_type(&sql_type).then(|| sql_type.clone()))
         } else {
             (self.catalog.dialect() == SqlDialect::MySQL
                 && (sql_type == "bigint unsigned" || sql_type == MYSQL_INTEGER_DECIMAL))

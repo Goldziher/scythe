@@ -295,6 +295,13 @@ pub(super) fn is_internal_param_type(sql_type: &str) -> bool {
     element == "\"char\"" || is_object_identifier_type(element)
 }
 
+/// Whether a parameter keeps `sql_type` as [`AnalyzedParam::sql_type`](super::AnalyzedParam): an
+/// internal type, or an array whose neutral type also covers another PostgreSQL array type, so that
+/// a cast built from the neutral type alone would name the wrong one.
+pub(super) fn is_recorded_param_type(sql_type: &str) -> bool {
+    matches!(sql_type, "json[]" | "cidr[]" | "macaddr[]") || is_internal_param_type(sql_type)
+}
+
 /// Resolve a width-bearing `BIT(n)` string (as produced by `normalize_data_type`,
 /// which preserves the width precisely because `strip_precision` cannot: the
 /// parens in a stringified `"bigint(20) unsigned"`-style suffix are not trailing,

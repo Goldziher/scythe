@@ -87,6 +87,13 @@ impl SqlxBackend {
             } else {
                 format!("&{value}[..] as {slice}")
             }
+        } else if let Some(name) = param.neutral_type.strip_prefix("enum::") {
+            let ty = enum_type_name(name, &self.manifest.naming);
+            if param.nullable {
+                format!("{value} as Option<&{ty}>")
+            } else {
+                format!("{value} as &{ty}")
+            }
         } else if param.neutral_type.contains("enum::") || param.neutral_type.contains("composite::") {
             // sqlx has no type for these, so `as _` leaves the check to the value's own `Encode`.
             format!("{value} as _")
@@ -104,11 +111,18 @@ impl SqlxBackend {
     }
 
     /// [`Self::macro_argument`] for a `:batch` item, which owns its values: an
-    /// optional list is a `Vec` there, and the macros expect a slice.
-    fn batch_argument(&self, value: &str, param: &ResolvedParam) -> String {
+    /// optional list is a `Vec` there and the macros expect a slice, and an
+    /// enum has to be borrowed. `borrowed` is whether `value` already is a
+    /// reference, as the item of a single-parameter batch is.
+    fn batch_argument(&self, value: &str, param: &ResolvedParam, borrowed: bool) -> String {
         let is_list = list_params::element_type(&param.neutral_type).is_some();
+        let is_enum = param.neutral_type.starts_with("enum::");
         if is_list && param.nullable && !Self::needs_list_cast(param) {
             format!("{value}.as_deref()")
+        } else if is_enum && param.nullable {
+            self.macro_argument(&format!("{value}.as_ref()"), param)
+        } else if is_enum && !borrowed {
+            self.macro_argument(&format!("&{value}"), param)
         } else {
             self.macro_argument(value, param)
         }
@@ -471,7 +485,7 @@ impl CodegenBackend for SqlxBackend {
                     .iter()
                     .map(|p| {
                         let value = format!("item.{}", p.field_name);
-                        format!(", {}", self.batch_argument(&value, p))
+                        format!(", {}", self.batch_argument(&value, p, false))
                     })
                     .collect();
 
@@ -493,7 +507,7 @@ impl CodegenBackend for SqlxBackend {
                     let _ = writeln!(out, "{declaration}");
                 }
                 let _ = writeln!(out, "    for item in items {{");
-                let argument = self.batch_argument("item", param);
+                let argument = self.batch_argument("item", param, true);
                 let _ = writeln!(out, "        sqlx::query!(\"{}\", {})", sql, argument);
                 let _ = writeln!(out, "            .{run}(&mut *tx)");
                 let _ = writeln!(out, "            .await?;");

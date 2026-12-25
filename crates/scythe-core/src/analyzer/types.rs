@@ -374,10 +374,12 @@ pub struct AnalyzedParam {
     pub source_relation: Option<String>,
     /// The PostgreSQL type the server gives this parameter when it is one no driver binds as
     /// `neutral_type` (`oid`, `regclass`, `"char"`, their arrays, ...), so codegen can ask for a
-    /// cast. For an enum or composite declared with a quoted name, it is that name as a cast has
-    /// to spell it. For a parameter compared with or stored into `citext` it is that type, through
-    /// any domain, which codegen casts to. For a MySQL or `MariaDB` parameter whose values a signed
-    /// 64-bit integer does not cover, `bigint unsigned` or [`MYSQL_INTEGER_DECIMAL`](super::MYSQL_INTEGER_DECIMAL).
+    /// cast. Also `json[]`, `cidr[]` and `macaddr[]`, whose neutral types cover `jsonb[]` and
+    /// `inet[]` too. For an enum or composite declared with a quoted name, it is that name as a cast
+    /// has to spell it. For a parameter compared with or stored into `citext` it is that type,
+    /// through any domain, which codegen casts to. For a MySQL or `MariaDB` parameter whose values a
+    /// signed 64-bit integer does not cover, `bigint unsigned` or
+    /// [`MYSQL_INTEGER_DECIMAL`](super::MYSQL_INTEGER_DECIMAL).
     /// `None` otherwise, and omitted from the serialized form then, which leaves
     /// existing content hashes unchanged.
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]

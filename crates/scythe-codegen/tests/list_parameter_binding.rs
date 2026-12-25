@@ -145,8 +145,10 @@ fn null_accepting_element_keeps_its_annotation_out_of_the_r2dbc_array_class() {
 fn r2dbc_casts_lists_it_can_only_send_as_text() {
     for (column, cast) in [
         ("JSONB", "jsonb"),
-        ("JSON", "jsonb"),
+        ("JSON", "json"),
         ("INET", "inet"),
+        ("CIDR", "cidr"),
+        ("MACADDR", "macaddr"),
         ("INTERVAL", "interval"),
     ] {
         let schema = format!("CREATE TABLE t (id INT PRIMARY KEY, v {column} NOT NULL);");
@@ -216,5 +218,100 @@ fn two_dimensional_java_array_boxes_the_inner_element() {
         let code = generated_from(schema, query, backend);
         assert!(!code.contains("List<int>"), "{backend}:\n{code}");
         assert!(!code.contains(">[].class"), "{backend}:\n{code}");
+    }
+}
+
+#[test]
+fn r2dbc_casts_to_the_declared_array_element_type() {
+    for (column, element) in [
+        ("JSON", "json"),
+        ("JSONB", "jsonb"),
+        ("MACADDR", "macaddr"),
+        ("CIDR", "cidr"),
+    ] {
+        let schema = format!("CREATE TABLE t (id INT PRIMARY KEY, v {column}[] NOT NULL);");
+        for query in [
+            "-- @name Put\n-- @returns :exec\nUPDATE t SET v = $1;".to_string(),
+            "-- @name Put\n-- @returns :exec\nINSERT INTO t (id, v) VALUES (1, $1);".to_string(),
+            format!("-- @name Put\n-- @returns :exec\nDELETE FROM t WHERE v = $1::{column}[];"),
+        ] {
+            for backend in ["java-r2dbc", "kotlin-r2dbc"] {
+                let code = generated_from(&schema, &query, backend).replace('\\', "");
+                let expected = format!("$1::text[]::{element}[]");
+                assert!(code.contains(&expected), "{backend} {column} {query}:\n{code}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_declared_array_element_type_does_not_refuse_other_backends() {
+    let schema = "CREATE TABLE t (id INT PRIMARY KEY, j JSON[] NOT NULL, m MACADDR[] NOT NULL);";
+    let query = "-- @name Put\n-- @returns :exec\nUPDATE t SET j = $1, m = $2;";
+    for backend in ["rust-sqlx", "python-asyncpg", "go-pgx", "typescript-pg"] {
+        generated_from(schema, query, backend);
+    }
+}
+
+#[test]
+fn a_type_does_not_borrow_the_quoted_spelling_of_another_schema() {
+    let schema = "CREATE TYPE public.status AS ENUM ('a'); CREATE SCHEMA other; \
+        CREATE TYPE other.\"Status\" AS ENUM ('a'); CREATE TABLE t (v status);";
+    let query = "-- @name Put\n-- @returns :exec\nUPDATE t SET v = $1;";
+    let code = generated_from(schema, query, "csharp-npgsql");
+    assert!(code.contains("::status"), "{code}");
+    assert!(!code.contains("Status\\\""), "{code}");
+    assert!(!code.contains("\"\"Status\"\""), "{code}");
+}
+
+#[test]
+fn renaming_a_type_renames_its_quoted_spelling() {
+    let query = "-- @name Put\n-- @returns :exec\nUPDATE t SET v = $1;";
+    for (ddl, cast) in [
+        (
+            r#"CREATE TYPE "Color" AS ENUM ('a'); ALTER TYPE "Color" RENAME TO color;"#,
+            "::color",
+        ),
+        (
+            r#"CREATE TYPE color AS ENUM ('a'); ALTER TYPE color RENAME TO "Color";"#,
+            r#"::"Color""#,
+        ),
+        (
+            r#"CREATE TYPE "Old" AS ENUM ('a'); ALTER TYPE "Old" RENAME TO "Color";"#,
+            r#"::"Color""#,
+        ),
+    ] {
+        let schema = format!("{ddl} CREATE TABLE t (v {});", &cast[2..]);
+        let code = generated_from(&schema, query, "csharp-npgsql")
+            .replace('\\', "")
+            .replace("\"\"", "\"");
+        assert!(code.contains(cast), "{ddl}:\n{code}");
+    }
+}
+
+#[test]
+fn sqlx_enum_arguments_are_cast_from_the_type_they_have() {
+    let schema = "CREATE TYPE mood AS ENUM ('happy'); CREATE TABLE t (req mood NOT NULL, opt mood);";
+    for (query, expected) in [
+        (
+            "-- @name A\n-- @returns :exec\nUPDATE t SET opt = $1;",
+            "opt as Option<&Mood>)",
+        ),
+        ("-- @name B\n-- @returns :exec\nUPDATE t SET req = $1;", "req as &Mood)"),
+        (
+            "-- @name C\n-- @returns :batch\nINSERT INTO t (opt) VALUES ($1);",
+            "item.as_ref() as Option<&Mood>)",
+        ),
+        (
+            "-- @name D\n-- @returns :batch\nINSERT INTO t (req) VALUES ($1);",
+            ", item as &Mood)",
+        ),
+        (
+            "-- @name E\n-- @returns :batch\nINSERT INTO t (req, opt) VALUES ($1, $2);",
+            ", &item.req as &Mood, item.opt.as_ref() as Option<&Mood>)",
+        ),
+    ] {
+        let code = generated_from(schema, query, "rust-sqlx");
+        assert!(code.contains(expected), "expected `{expected}` in:\n{code}");
     }
 }
