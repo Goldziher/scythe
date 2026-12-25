@@ -245,3 +245,27 @@ fn a_char_array_column_asks_for_a_cast() {
     let err = generated("rust-sqlx", "SELECT proargmodes FROM pg_proc;").expect_err("proargmodes");
     assert!(err.message.ends_with("e.g. proargmodes::text[]"), "{err}");
 }
+
+#[test]
+fn an_internal_type_reached_through_an_expression_asks_for_a_cast() {
+    let cases = [
+        ("SELECT '{docs}'::regclass[] AS v;", "v::bigint[]"),
+        ("SELECT '{1}'::oid[] AS v;", "v::bigint[]"),
+        ("SELECT '{1}'::xid[] AS v;", "v::text[]::bigint[]"),
+        (
+            "SELECT coalesce(to_regclass('docs'), to_regclass('docs')) AS v;",
+            "v::bigint",
+        ),
+        (
+            "SELECT CASE WHEN v > 0 THEN to_regclass('docs') END AS v FROM docs;",
+            "v::bigint",
+        ),
+        ("SELECT (SELECT to_regclass('docs')) AS v;", "v::bigint"),
+        ("SELECT array_agg(tableoid) AS v FROM docs;", "v::bigint[]"),
+    ];
+    for (select, cast) in cases {
+        let err = generated("rust-tokio-postgres", select).expect_err(select);
+        assert_eq!(err.code, ErrorCode::UnresolvedType, "{select}: {err}");
+        assert!(err.message.ends_with(&format!("e.g. {cast}")), "{select}: {err}");
+    }
+}
