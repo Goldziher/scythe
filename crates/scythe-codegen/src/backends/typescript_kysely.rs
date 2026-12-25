@@ -12,6 +12,7 @@ use crate::GeneratedCode;
 use crate::backend_options::reject_unknown_options;
 use crate::backend_trait::GroupedQueryFn;
 use crate::backend_trait::{CodegenBackend, ResolvedColumn, ResolvedParam};
+use crate::backends::list_params;
 use crate::backends::typescript_common::{
     TsFieldCase, TsRowType, escape_ts_template_literal, generate_grouped_interface_structs,
     generate_ts_grouped_fold_body, generate_ts_interface_row_struct,
@@ -20,6 +21,7 @@ use crate::backends::typescript_common::{
     generate_zod_union_row_struct, parse_bool_option, ts_index_access, ts_member_access, ts_property_key,
     ts_row_not_found_throw,
 };
+use crate::backends::typescript_pg::ts_encode_composite_helper;
 
 /// Board #204: whatever driver the caller's `Kysely<DB>`/`QueryExecutorProvider` wraps (`pg`
 /// by default), a user-defined composite column arrives through this `sql` tag as PostgreSQL's
@@ -79,30 +81,6 @@ fn ts_parse_composite_fields_helper(name: &str) -> String {
 \t}}\n\
 \treturn fields;\n\
 }}"
-    )
-}
-
-fn ts_encode_composite_helper(composite: &CompositeInfo, naming: &scythe_backend::naming::NamingConfig) -> String {
-    let fields = composite
-        .fields
-        .iter()
-        .map(|field| format!("${{encode(value.{})}}", to_camel_case(&field.name)))
-        .collect::<Vec<_>>()
-        .join(",");
-    format!(
-        "export function encode{name}(value: {name} | null): string | null {{\n\
-\tif (value === null) return null;\n\
-\tconst encode = (field: unknown): string => {{\n\
-\t\tif (field === null || field === undefined) return \"\";\n\
-\t\tconst text = String(field);\n\
-\t\tif (text === \"\" || /[(),\\\"\\\\\\s]/.test(text)) {{\n\
-\t\t\treturn `\"${{text.replaceAll(\"\\\\\", \"\\\\\\\\\").replaceAll('\\\"', '\\\"\\\"')}}\"`;\n\
-\t\t}}\n\
-\t\treturn text;\n\
-\t}};\n\
-\treturn `({fields})`;\n\
-}}",
-        name = composite_type_name(&composite.sql_name, naming),
     )
 }
 
@@ -370,11 +348,21 @@ fn kysely_param_expr(
     member: String,
     naming: &scythe_backend::naming::NamingConfig,
 ) -> String {
-    analyzed
+    let neutral_type = analyzed
         .params
         .iter()
         .find(|candidate| candidate.name == param.name)
-        .and_then(|candidate| candidate.neutral_type.strip_prefix("composite::"))
+        .map(|candidate| candidate.neutral_type.as_str());
+    if let Some(composite) = neutral_type.and_then(list_params::composite_element) {
+        let encode = format!("encode{}", composite_type_name(composite, naming));
+        return if param.nullable {
+            format!("{member} === null ? null : {member}.map({encode})")
+        } else {
+            format!("{member}.map({encode})")
+        };
+    }
+    neutral_type
+        .and_then(|neutral_type| neutral_type.strip_prefix("composite::"))
         .map_or(member.clone(), |sql_name| {
             format!("encode{}({member})", composite_type_name(sql_name, naming))
         })
@@ -855,6 +843,7 @@ impl CodegenBackend for TypescriptKyselyBackend {
         let _ = writeln!(out, "export const {} = {{", values_name);
         for value in &enum_info.values {
             let variant = enum_variant_name(value, &self.manifest.naming);
+            let value = super::typescript_common::escape_ts_double_quoted_literal(value);
             let _ = writeln!(out, "\t{}: \"{}\",", variant, value);
         }
         let _ = writeln!(out, "}} as const;");
@@ -937,7 +926,7 @@ impl CodegenBackend for TypescriptKyselyBackend {
         }
         let _ = writeln!(out);
         let _ = writeln!(out);
-        out.push_str(&ts_encode_composite_helper(composite, &self.manifest.naming));
+        out.push_str(&ts_encode_composite_helper(composite, &self.manifest.naming, false));
         Ok(out)
     }
 

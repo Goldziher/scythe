@@ -208,6 +208,38 @@ pub fn sql_type_to_neutral(sql_type: &str, catalog: &Catalog) -> Cow<'static, st
     }
 }
 
+/// The `citext` type that `sql_type` is, through any domain, spelled as the schema declares it
+/// (`ext.citext`, `citext[]`). A text argument compares case-sensitively with such a column, so
+/// codegen has to cast it.
+pub(super) fn citext_type_of(sql_type: &str, catalog: &Catalog) -> Option<String> {
+    let (element, array) = sql_type
+        .strip_suffix("[]")
+        .map_or((sql_type, ""), |element| (element, "[]"));
+    if let Some(base) = catalog.get_domain_base_type(element) {
+        let base = citext_type_of(base, catalog)?;
+        return Some(if base.ends_with("[]") {
+            base
+        } else {
+            format!("{base}{array}")
+        });
+    }
+    if !is_citext_name(element) {
+        return None;
+    }
+    // ~keep The extension's schema need not be on the `search_path` the query runs with.
+    Some(match catalog.citext_schema() {
+        Some(schema) if !element.contains('.') => format!("{schema}.{sql_type}"),
+        _ => sql_type.to_string(),
+    })
+}
+
+/// Whether `sql_type` names `citext` itself, or an array of it.
+pub(super) fn is_citext_name(sql_type: &str) -> bool {
+    let element = sql_type.strip_suffix("[]").unwrap_or(sql_type);
+    let name = element.rsplit('.').next().unwrap_or(element);
+    name.trim_matches('"').eq_ignore_ascii_case("citext")
+}
+
 /// The types only PostgreSQL's system catalogs and `information_schema` use. Looked up after the
 /// schema's own domains, enums and composites.
 fn postgres_catalog_type_to_neutral(sql_type: &str) -> Option<&'static str> {
@@ -261,6 +293,13 @@ pub(super) fn internal_value_type(sql_type: &str) -> Option<String> {
 pub(super) fn is_internal_param_type(sql_type: &str) -> bool {
     let element = sql_type.strip_suffix("[]").unwrap_or(sql_type);
     element == "\"char\"" || is_object_identifier_type(element)
+}
+
+/// Whether a parameter keeps `sql_type` as [`AnalyzedParam::sql_type`](super::AnalyzedParam): an
+/// internal type, or an array whose neutral type also covers another PostgreSQL array type, so that
+/// a cast built from the neutral type alone would name the wrong one.
+pub(super) fn is_recorded_param_type(sql_type: &str) -> bool {
+    matches!(sql_type, "json[]" | "cidr[]" | "macaddr[]") || is_internal_param_type(sql_type)
 }
 
 /// Resolve a width-bearing `BIT(n)` string (as produced by `normalize_data_type`,
@@ -342,6 +381,10 @@ pub(super) fn datatype_to_neutral(dt: &DataType, catalog: &Catalog) -> String {
         }
         DataType::SmallInt(_) | DataType::Int2(_) => "int16".to_string(),
         DataType::BigInt(_) | DataType::Int8(_) => "int64".to_string(),
+        // MySQL's `CAST(x AS SIGNED)` and `CAST(x AS UNSIGNED)`, both `BIGINT`.
+        DataType::Signed | DataType::SignedInteger | DataType::Unsigned | DataType::UnsignedInteger => {
+            "int64".to_string()
+        }
         // See the matching comment in `sql_type_to_neutral`: SQLite's `REAL` is always
         // an 8-byte float, unlike PostgreSQL's 4-byte `real`/`float4`.
         DataType::Real | DataType::Float4 if catalog.dialect() == SqlDialect::SQLite => "float64".to_string(),

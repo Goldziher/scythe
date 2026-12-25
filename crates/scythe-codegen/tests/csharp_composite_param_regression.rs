@@ -58,7 +58,8 @@ fn csharp_npgsql_encodes_nullable_composite_params_as_text() {
         "missing explicit cast:\n{query_fn}"
     );
     assert!(
-        query_fn.contains("(object?)home_address?.ToPgText() ?? DBNull.Value"),
+        query_fn.contains("(object?)home_address?.ToPgText() is { } bound1")
+            && query_fn.contains("NpgsqlDbType.Unknown) { Value = DBNull.Value }"),
         "whole-composite null must bind as DBNull:\n{query_fn}"
     );
     assert!(

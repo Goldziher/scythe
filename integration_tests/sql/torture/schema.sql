@@ -89,3 +89,35 @@ CREATE TABLE "torture_widgets" (
     status torture_status NOT NULL DEFAULT 'active',
     scheduled_at TIMESTAMP NOT NULL DEFAULT NOW() -- naive-datetime column (issue #192)
 );
+
+-- A quoted, mixed-case enum type whose labels carry quotes and a backslash: a
+-- cast must quote the type name, and every backend must escape the labels.
+CREATE TYPE "TortureColor" AS ENUM ('red', 'it''s', 'back\slash', 'say "hi"');
+
+-- List parameters. The gate generates with array_elements = "nullable", so each
+-- one below takes NULL elements (issue #438).
+CREATE TABLE torture_lists (
+    id SERIAL PRIMARY KEY,
+    color "TortureColor" NOT NULL DEFAULT 'red',
+    colors "TortureColor"[],
+    moods torture_status[],
+    addresses torture_address[],
+    blobs BYTEA[],
+    ints INT[],
+    bigints BIGINT[],
+    floats DOUBLE PRECISION[],
+    flags BOOLEAN[],
+    words TEXT[],
+    ids UUID[],
+    amounts NUMERIC[],
+    days DATE[],
+    times TIMESTAMP[],
+    instants TIMESTAMPTZ[],
+    matrix INT[][],
+    docs JSONB[],
+    spans INTERVAL[],
+    hosts INET[],
+    span INTERVAL,
+    doc JSONB,
+    host INET
+);

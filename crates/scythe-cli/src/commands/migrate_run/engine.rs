@@ -155,8 +155,8 @@ pub fn not_recorded(error: String) -> String {
 /// Error for a standalone file that left a transaction open and was rolled back.
 pub fn open_transaction_error(file: &MigrationFile) -> String {
     format!(
-        "{}: the file left a transaction open (a BEGIN without a COMMIT); it was rolled back and the \
-         migration was not recorded",
+        "{}: the file left a transaction open (a BEGIN without a COMMIT, or a chained commit); the open \
+         transaction was rolled back; anything the file committed stays, and the migration was not recorded",
         file.version
     )
 }
@@ -215,6 +215,23 @@ mod tests {
     fn elapsed_time_saturates_instead_of_wrapping() {
         assert_eq!(elapsed_millis(Duration::from_millis(1500)), 1500);
         assert_eq!(elapsed_millis(Duration::MAX), i64::MAX);
+    }
+
+    /// A `completion_type=CHAIN` commit leaves a new transaction open behind rows it kept.
+    #[test]
+    fn an_open_transaction_error_says_that_committed_work_stays() {
+        let file = MigrationFile {
+            version: "001_open.sql".to_string(),
+            path: "001_open.sql".into(),
+            checksum: String::new(),
+            sql: String::new(),
+            no_transaction: false,
+        };
+        let message = open_transaction_error(&file);
+        assert!(
+            message.contains("the open transaction was rolled back; anything the file committed stays"),
+            "{message}"
+        );
     }
 
     #[test]

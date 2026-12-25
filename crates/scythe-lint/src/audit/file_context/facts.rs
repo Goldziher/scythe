@@ -280,6 +280,7 @@ pub(super) struct Facts {
     pub(super) enum_values: Vec<AddedEnumValue>,
     events: Vec<TransactionEvent>,
     dropped_indexes: Vec<DroppedIndex>,
+    shadowing: Vec<(usize, ObjectKey)>,
 }
 
 impl Facts {
@@ -299,6 +300,7 @@ impl Facts {
             enum_values: Vec::new(),
             events: Vec::new(),
             dropped_indexes: Vec::new(),
+            shadowing: Vec::new(),
         }
     }
 
@@ -308,6 +310,7 @@ impl Facts {
     /// being in a schema the audit cannot tell.
     fn record(&mut self, at: &At<'_>, stmt: &Statement) {
         self.record_event(at, stmt);
+        self.record_shadowing(at, stmt);
         match stmt {
             Statement::CreateTable(create) if !create.if_not_exists => self.record_create_table(at, create),
             Statement::CreateView(view) if view.materialized && !view.if_not_exists => {
@@ -698,6 +701,26 @@ impl Facts {
             .iter()
             .any(|fact| fact.life.visible_at(at.index, at.section) && at.path.refers_to(key, &fact.table));
         created && !populated
+    }
+
+    // A temporary table shadows the schema's table even under `IF NOT EXISTS`, and so does a
+    // view. Drops and rollbacks are not followed: a stale entry only costs an exemption.
+    fn record_shadowing(&mut self, at: &At<'_>, stmt: &Statement) {
+        let name = match stmt {
+            Statement::CreateTable(create) if create.temporary => &create.name,
+            Statement::CreateView(view) => &view.name,
+            _ => return,
+        };
+        if let Some(key) = ObjectKey::from_object_name(name) {
+            self.shadowing.push((at.index, key));
+        }
+    }
+
+    /// Whether a temporary table or a view created before `at` has the name of `key`.
+    pub(super) fn shadows_relation(&self, at: &At<'_>, key: &ObjectKey) -> bool {
+        self.shadowing
+            .iter()
+            .any(|(born, name)| *born < at.index && name.name() == key.name())
     }
 
     /// Whether the file created a table or a materialized view that `key`

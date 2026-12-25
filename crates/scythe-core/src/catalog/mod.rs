@@ -14,8 +14,8 @@ use std::borrow::Cow;
 use ahash::{AHashMap, AHashSet};
 use sqlparser::ast::{
     AlterColumnOperation, AlterTableOperation, AlterTypeOperation, AlterView, AlterViewOperation, ArrayElemTypeDef,
-    ColumnOption, DataType, DropBehavior, Expr, GeneratedAs, ObjectName, ObjectType, Query, SelectInto, SetExpr,
-    Statement, TableConstraint, UserDefinedTypeRepresentation,
+    ColumnOption, DataType, DropBehavior, Expr, GeneratedAs, Ident, ObjectName, ObjectType, PrimaryKeyConstraint,
+    Query, SelectInto, SetExpr, Statement, TableConstraint, UserDefinedTypeRepresentation,
 };
 use sqlparser::parser::Parser;
 
@@ -50,6 +50,9 @@ pub struct Catalog {
     tables: AHashMap<String, Table>,
     enums: AHashMap<String, EnumType>,
     composites: AHashMap<String, CompositeType>,
+    /// The quoted name of each enum or composite whose DDL spelling an unquoted
+    /// identifier cannot reach, keyed like `enums` and `composites`.
+    type_spellings: AHashMap<String, String>,
     functions: AHashMap<String, Vec<Function>>,
     /// Domain name -> resolved base type (lowercase)
     domains: AHashMap<String, DomainDef>,
@@ -75,6 +78,8 @@ pub struct Catalog {
     /// unit tests, and any embedder that never had an engine string)
     /// behaving exactly as it did before this field existed.
     engine: Option<String>,
+    // The engine declares primary keys without enforcing them (Redshift).
+    unenforced_primary_keys: bool,
     // The schemas unqualified names resolve through, in order: set by
     // [`CatalogBuilder::search_path`], or, while a schema file is replayed, by
     // its `SET search_path` statements.
@@ -92,6 +97,11 @@ pub struct Catalog {
     // table's key and the column's name: the column's `sql_type` is the
     // domain's base type, so the domain is not recoverable from it.
     domain_columns: AHashMap<String, AHashMap<String, String>>,
+    // The spelling a MySQL or SQLite schema declares a column name with, where it has capitals,
+    // by the table's key and the lowercase name: both name a wildcard column that way.
+    column_spellings: AHashMap<String, AHashMap<String, String>>,
+    // The schema, as SQL spells it, that `CREATE EXTENSION citext SCHEMA` put the type in.
+    citext_schema: Option<String>,
     relation_names: AHashMap<String, CatalogObjectName>,
     raw_column_types: AHashMap<String, AHashMap<String, String>>,
     generated_column_kinds: AHashMap<String, AHashMap<String, GeneratedColumnKind>>,
@@ -308,6 +318,13 @@ pub struct Table {
     /// from the default of a base table without moving the fingerprint of a
     /// catalog that has none.
     pub kind: RelationKind,
+    // Set when the replayed DDL leaves it open whether the `primary_key`
+    // columns still identify one row: a constraint was dropped (the catalog
+    // does not record which names the key), the key is deferrable, or another
+    // table inherits from this one.
+    primary_key_unproven: bool,
+    // The key of the table this is a partition of, whose dropped key drops this one's.
+    partition_parent: Option<String>,
 }
 
 impl Table {
@@ -325,6 +342,8 @@ impl Table {
             raw_name,
             has_implicit_columns,
             kind: RelationKind::Table,
+            primary_key_unproven: false,
+            partition_parent: None,
         }
     }
 
@@ -340,6 +359,8 @@ impl Table {
             } else {
                 RelationKind::View
             },
+            primary_key_unproven: false,
+            partition_parent: None,
         }
     }
 }
@@ -429,15 +450,19 @@ impl Catalog {
             tables: AHashMap::new(),
             enums: AHashMap::new(),
             composites: AHashMap::new(),
+            type_spellings: AHashMap::new(),
             functions: AHashMap::new(),
             domains: AHashMap::new(),
             dialect: *dialect,
             engine: None,
+            unenforced_primary_keys: false,
             search_path: None,
             dropped_schemas: AHashSet::new(),
             views: AHashMap::new(),
             view_dependencies: AHashMap::new(),
             domain_columns: AHashMap::new(),
+            column_spellings: AHashMap::new(),
+            citext_schema: None,
             relation_names: AHashMap::new(),
             raw_column_types: AHashMap::new(),
             generated_column_kinds: AHashMap::new(),
@@ -530,6 +555,15 @@ impl Catalog {
         self
     }
 
+    /// Record that the engine does not enforce primary keys, so that
+    /// [`Self::unique_key`] proves none: Redshift, which shares PostgreSQL's
+    /// dialect. Snowflake needs no call.
+    #[must_use]
+    pub fn with_unenforced_primary_keys(mut self) -> Self {
+        self.unenforced_primary_keys = true;
+        self
+    }
+
     /// The configured engine name, or `None` when the caller never stated
     /// one. See the `engine` field.
     pub(crate) fn engine(&self) -> Option<&str> {
@@ -538,6 +572,30 @@ impl Catalog {
 
     fn scope(&self) -> Scope<'_> {
         Scope::new(self.search_path.as_deref(), self.dialect)
+    }
+
+    pub(crate) fn citext_schema(&self) -> Option<&str> {
+        self.citext_schema.as_deref()
+    }
+
+    fn record_spelling(&mut self, table_key: &str, column: &Ident) {
+        let lower = column.value.to_lowercase();
+        if matches!(self.dialect, SqlDialect::MySQL | SqlDialect::SQLite) && column.value != lower {
+            self.column_spellings
+                .entry(table_key.to_string())
+                .or_default()
+                .insert(lower, column.value.clone());
+        } else if let Some(spellings) = self.column_spellings.get_mut(table_key) {
+            spellings.remove(&lower);
+        }
+    }
+
+    /// How the schema spells `column` of the table `name`, where that differs from the lowercase
+    /// name the catalog keeps.
+    pub(crate) fn column_spelling(&self, name: &str, column: &str) -> Option<&str> {
+        lookup_qualified(&self.column_spellings, name, self.scope())?
+            .get(column)
+            .map(String::as_str)
     }
 
     pub fn get_table(&self, name: &str) -> Option<&Table> {
@@ -552,6 +610,70 @@ impl Catalog {
     /// PostgreSQL but have their own.
     pub(crate) fn has_postgresql_system_catalog(&self) -> bool {
         self.dialect == SqlDialect::PostgreSQL && self.engine().is_none_or(crate::dialect::is_postgresql_engine)
+    }
+
+    /// The columns that together identify at most one row of the base table
+    /// `name`: its primary key, when the DDL proves it still holds. `None`
+    /// for a view, for a table without one, after DDL that may have removed
+    /// or weakened it, and on an engine that does not enforce it.
+    pub fn unique_key(&self, name: &str) -> Option<Vec<&Column>> {
+        if self.unenforced_primary_keys || self.dialect == SqlDialect::Snowflake {
+            return None;
+        }
+        let table = self.get_table(name)?;
+        if table.kind != RelationKind::Table || self.primary_key_unproven(table) {
+            return None;
+        }
+        let key: Vec<&Column> = table.columns.iter().filter(|column| column.primary_key).collect();
+        (!key.is_empty()).then_some(key)
+    }
+
+    // Whether the key of `table`, or of a table it is a partition of, may not hold. A parent
+    // that is gone proves nothing.
+    fn primary_key_unproven(&self, table: &Table) -> bool {
+        let mut current = table;
+        // The bound ends a cycle that only invalid DDL can declare.
+        for _ in 0..=self.tables.len() {
+            if current.primary_key_unproven {
+                return true;
+            }
+            match &current.partition_parent {
+                None => return false,
+                Some(parent) => match self.tables.get(parent) {
+                    Some(parent) => current = parent,
+                    None => return true,
+                },
+            }
+        }
+        true
+    }
+
+    fn mark_primary_key_unproven(&mut self, table_key: &str) {
+        let scope = Scope::new(self.search_path.as_deref(), self.dialect);
+        if let Some(table) = get_ddl_mut(&mut self.tables, table_key, scope) {
+            table.primary_key_unproven = true;
+        }
+    }
+
+    /// `name` as SQL has to spell it, when the enum or composite behind it was
+    /// declared with a quoted name that case folding would lose.
+    pub(crate) fn quoted_type_name(&self, name: &str) -> Option<String> {
+        // ~keep Resolve among all types first: most have no recorded spelling, and searching the
+        // spellings directly would borrow another schema's.
+        let is_type = |key: &str| {
+            self.enums.contains_key(key) || self.composites.contains_key(key) || self.domains.contains_key(key)
+        };
+        let keys = self
+            .enums
+            .keys()
+            .chain(self.composites.keys())
+            .chain(self.domains.keys());
+        let key = resolve_key_among(keys, is_type, name, self.scope())?;
+        let quoted = self.type_spellings.get(&key)?;
+        Some(match name.rsplit_once('.') {
+            Some((schema, _)) => format!("{schema}.{quoted}"),
+            None => quoted.clone(),
+        })
     }
 
     pub fn get_enum(&self, name: &str) -> Option<&EnumType> {
@@ -984,9 +1106,16 @@ impl Catalog {
     }
 
     /// True if `upper` (an already-uppercased, comment-stripped statement) is
-    /// a `CREATE TRIGGER` or `CREATE OR REPLACE TRIGGER` statement.
+    /// a `CREATE [OR REPLACE] [CONSTRAINT] TRIGGER` statement.
     fn is_create_trigger(upper: &str) -> bool {
-        upper.starts_with("CREATE TRIGGER") || upper.starts_with("CREATE OR REPLACE TRIGGER")
+        [
+            "CREATE TRIGGER",
+            "CREATE OR REPLACE TRIGGER",
+            "CREATE CONSTRAINT TRIGGER",
+            "CREATE OR REPLACE CONSTRAINT TRIGGER",
+        ]
+        .iter()
+        .any(|header| upper.starts_with(header))
     }
 
     /// Remove psql client meta-command lines from a SQL string.
@@ -1121,6 +1250,14 @@ impl Catalog {
 impl Catalog {
     fn process_statement(&mut self, stmt: Statement, dialect: &SqlDialect) -> Result<(), ScytheError> {
         match stmt {
+            Statement::CreateExtension(extension) => {
+                if extension.name.value.eq_ignore_ascii_case("citext")
+                    && let Some(schema) = extension.schema
+                {
+                    self.citext_schema = Some(schema.to_string());
+                }
+                Ok(())
+            }
             Statement::CreateTable(ct) => self.process_create_table(ct, dialect),
             Statement::AlterTable(alter_table) => {
                 self.process_alter_table(alter_table.name, alter_table.operations, dialect)
@@ -1142,6 +1279,19 @@ impl Catalog {
             Statement::AlterView(alter) => self.process_alter_view(alter, dialect),
             Statement::CreateFunction(function) => self.process_create_function(function),
             Statement::Query(query) => self.process_select_into(*query, dialect),
+            // MySQL and MariaDB name the primary key's index `PRIMARY`.
+            Statement::Drop {
+                object_type: ObjectType::Index,
+                names,
+                table: Some(table),
+                ..
+            } if names
+                .iter()
+                .any(|name| object_name_to_key(name).eq_ignore_ascii_case("primary")) =>
+            {
+                self.mark_primary_key_unproven(&object_name_to_key(&table));
+                Ok(())
+            }
             Statement::Drop {
                 object_type,
                 if_exists,
@@ -1297,6 +1447,7 @@ impl Catalog {
         self.raw_column_types.remove(key);
         self.generated_column_kinds.remove(key);
         self.domain_columns.remove(key);
+        self.column_spellings.remove(key);
     }
 
     // Forget that `key` is a view, and what it reads: a table now holds the
@@ -1610,13 +1761,36 @@ impl Catalog {
             return Ok(());
         }
 
+        for parent in ct.inherits.iter().flatten() {
+            self.mark_primary_key_unproven(&object_name_to_key(parent));
+        }
+        let partition_parent = ct.partition_of.as_ref().map(|parent| {
+            let key = object_name_to_key(parent);
+            resolve_key(&self.tables, &key, self.scope()).unwrap_or(key)
+        });
+        let deferrable_key = ct
+            .constraints
+            .iter()
+            .any(|c| matches!(c, TableConstraint::PrimaryKey(pk) if is_deferrable(pk)))
+            || ct
+                .columns
+                .iter()
+                .flat_map(|c| &c.options)
+                .any(|option| matches!(&option.option, ColumnOption::PrimaryKey(pk) if is_deferrable(pk)));
+
         self.forget_view(&table_name);
+        self.column_spellings.remove(&table_name);
+        for col_def in &ct.columns {
+            self.record_spelling(&table_name, &col_def.name);
+        }
         self.domain_columns.remove(&table_name);
         if !domain_columns.is_empty() {
             self.domain_columns.insert(table_name.clone(), domain_columns);
         }
-        self.tables
-            .insert(table_name, Table::base(columns, raw_name, has_implicit_columns));
+        let mut table = Table::base(columns, raw_name, has_implicit_columns);
+        table.primary_key_unproven = deferrable_key;
+        table.partition_parent = partition_parent;
+        self.tables.insert(table_name, table);
         Ok(())
     }
 
@@ -1631,6 +1805,7 @@ impl Catalog {
         for op in operations {
             match op {
                 AlterTableOperation::AddColumn { column_def, .. } => {
+                    self.record_spelling(&table_key, &column_def.name);
                     self.record_domain_column(&table_key, &ident_to_lower(&column_def.name), &column_def.data_type);
                     let Some(table) = get_ddl_mut(
                         &mut self.tables,
@@ -1644,6 +1819,7 @@ impl Catalog {
                     let mut nullable = !is_serial;
                     let mut default = None;
                     let mut primary_key = false;
+                    let mut deferrable_key = false;
 
                     for opt_def in &column_def.options {
                         match &opt_def.option {
@@ -1652,8 +1828,9 @@ impl Catalog {
                             ColumnOption::Default(expr) => {
                                 default = Some(expr.to_string());
                             }
-                            ColumnOption::PrimaryKey(_) => {
+                            ColumnOption::PrimaryKey(key) => {
                                 primary_key = true;
+                                deferrable_key |= is_deferrable(key);
                                 // SQLite supports neither adding a
                                 // primary-key column nor `WITHOUT
                                 // ROWID`/`STRICT` on an existing table, so
@@ -1672,6 +1849,7 @@ impl Catalog {
                         }
                     }
 
+                    table.primary_key_unproven |= deferrable_key;
                     table.columns.push(Column {
                         name: col_name,
                         sql_type,
@@ -1696,6 +1874,7 @@ impl Catalog {
                     let old_name = ident_to_lower(&old_column_name);
                     let new_name = ident_to_lower(&new_column_name);
                     self.process_rename_column(&table_key, &old_name, &new_name)?;
+                    self.record_spelling(&table_key, &new_column_name);
                 }
                 AlterTableOperation::RenameTable { table_name } => {
                     let (sqlparser::ast::RenameTableNameKind::To(new_name)
@@ -1742,6 +1921,35 @@ impl Catalog {
                         self.record_domain_column(&table_key, &col_lower, &data_type);
                     }
                 }
+                AlterTableOperation::DropConstraint { .. } | AlterTableOperation::DropPrimaryKey { .. } => {
+                    self.mark_primary_key_unproven(&table_key);
+                }
+                // MySQL and MariaDB name the primary key's index `PRIMARY`.
+                AlterTableOperation::DropIndex { name } if name.value.eq_ignore_ascii_case("primary") => {
+                    self.mark_primary_key_unproven(&table_key);
+                }
+                AlterTableOperation::Inherit { parent } => {
+                    self.mark_primary_key_unproven(&object_name_to_key(&parent));
+                }
+                AlterTableOperation::AttachPartitionOf { partition, .. } => {
+                    let parent = resolve_key(&self.tables, &table_key, self.scope()).unwrap_or(table_key.clone());
+                    let scope = Scope::new(self.search_path.as_deref(), self.dialect);
+                    if let Some(table) = get_ddl_mut(&mut self.tables, &object_name_to_key(&partition), scope) {
+                        table.partition_parent = Some(parent);
+                    }
+                }
+                // A key dropped from the parent stays dropped on the detached partition.
+                AlterTableOperation::DetachPartitionOf { partition, .. } => {
+                    let key = object_name_to_key(&partition);
+                    let unproven = self
+                        .get_table(&key)
+                        .is_some_and(|table| self.primary_key_unproven(table));
+                    let scope = Scope::new(self.search_path.as_deref(), self.dialect);
+                    if let Some(table) = get_ddl_mut(&mut self.tables, &key, scope) {
+                        table.primary_key_unproven |= unproven;
+                        table.partition_parent = None;
+                    }
+                }
                 AlterTableOperation::AddConstraint { constraint, .. } => {
                     let Some(table) = get_ddl_mut(
                         &mut self.tables,
@@ -1751,6 +1959,7 @@ impl Catalog {
                         return Err(ScytheError::unknown_table(&table_key));
                     };
                     if let TableConstraint::PrimaryKey(pk_constraint) = &constraint {
+                        table.primary_key_unproven |= is_deferrable(pk_constraint);
                         // SQLite supports neither `ADD CONSTRAINT` nor
                         // adding a primary key to an existing table, so
                         // this branch is unreachable against real SQLite.
@@ -1852,6 +2061,14 @@ impl Catalog {
         if let Some(domain_columns) = self.domain_columns.remove(&old_key) {
             self.domain_columns.insert(new_key.clone(), domain_columns);
         }
+        if let Some(spellings) = self.column_spellings.remove(&old_key) {
+            self.column_spellings.insert(new_key.clone(), spellings);
+        }
+        for partition in self.tables.values_mut() {
+            if partition.partition_parent.as_deref() == Some(old_key.as_str()) {
+                partition.partition_parent = Some(new_key.clone());
+            }
+        }
         self.tables.insert(new_key, table);
         Ok(())
     }
@@ -1863,6 +2080,8 @@ impl Catalog {
         dialect: &SqlDialect,
     ) -> Result<(), ScytheError> {
         let type_key = self.creation_key(&name)?;
+
+        self.record_type_spelling(&type_key, name.0.last().and_then(|part| part.as_ident()));
 
         match repr {
             UserDefinedTypeRepresentation::Enum { labels } => {
@@ -1889,6 +2108,24 @@ impl Catalog {
         Ok(())
     }
 
+    // Keep the quoted form of the name `key` was declared or renamed with,
+    // when case folding would lose it.
+    fn record_type_spelling(&mut self, key: &str, name: Option<&Ident>) {
+        let spelled = name.filter(|ident| {
+            let folds = |ch: char| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_';
+            ident.quote_style.is_some() && !ident.value.chars().all(folds)
+        });
+        match spelled {
+            Some(ident) => {
+                let quoted = format!("\"{}\"", ident.value.replace('"', "\"\""));
+                self.type_spellings.insert(key.to_string(), quoted);
+            }
+            None => {
+                self.type_spellings.remove(key);
+            }
+        }
+    }
+
     fn process_alter_type(&mut self, name: ObjectName, operation: AlterTypeOperation) -> Result<(), ScytheError> {
         let type_key = object_name_to_key(&name);
         let scope = Scope::new(self.search_path.as_deref(), self.dialect);
@@ -1908,7 +2145,7 @@ impl Catalog {
                 }
             }
             AlterTypeOperation::Rename(rename) => {
-                self.rename_type(&type_key, &rename.new_name.value.to_lowercase());
+                self.rename_type(&type_key, &rename.new_name);
             }
         }
 
@@ -1919,14 +2156,16 @@ impl Catalog {
     // schema. The functions declared over it follow the rename, as do the
     // views that read it. Enums, composites and domains share one namespace, so
     // the name resolves once; a domain is left as it is.
-    fn rename_type(&mut self, name: &str, new_name: &str) {
+    fn rename_type(&mut self, name: &str, new_name: &Ident) {
         let Some(old_key) = self.resolve_type(name) else {
             return;
         };
         if !self.enums.contains_key(&old_key) && !self.composites.contains_key(&old_key) {
             return;
         }
-        let new_key = renamed_key(&old_key, new_name);
+        let new_key = renamed_key(&old_key, &new_name.value.to_lowercase());
+        self.type_spellings.remove(&old_key);
+        self.record_type_spelling(&new_key, Some(new_name));
         self.rename_type_in_functions(&old_key, &new_key);
         if let Some(enum_type) = self.enums.remove(&old_key) {
             self.enums.insert(new_key.clone(), enum_type);
@@ -2279,6 +2518,11 @@ fn pk_column_name(expr: &Expr) -> String {
         Expr::Identifier(ident) => ident_to_lower(ident),
         other => other.to_string().to_lowercase(),
     }
+}
+
+// A deferred key may hold duplicate values until the transaction commits.
+fn is_deferrable(key: &PrimaryKeyConstraint) -> bool {
+    key.characteristics.is_some_and(|c| c.deferrable == Some(true))
 }
 
 /// Whether the tokens at `index` are `DROP IDENTITY` of a column, i.e. they
@@ -5096,6 +5340,54 @@ ALTER TABLE ONLY public.orders
             let catalog = Catalog::from_ddl(&[ddl]).unwrap_or_else(|e| panic!("{ddl}: {e}"));
             assert!(catalog.get_table("x").is_none(), "{ddl}");
         }
+    }
+
+    #[test]
+    fn dropping_a_key_leaves_it_unproven_on_partitions_and_through_drop_index() {
+        for (dialect, ddl, table) in [
+            (
+                SqlDialect::PostgreSQL,
+                "CREATE TABLE p (id int PRIMARY KEY) PARTITION BY RANGE (id);
+                 CREATE TABLE c PARTITION OF p DEFAULT PARTITION BY RANGE (id);
+                 CREATE TABLE g PARTITION OF c DEFAULT;
+                 ALTER TABLE p RENAME TO q;
+                 ALTER TABLE q DROP CONSTRAINT p_pkey;",
+                "g",
+            ),
+            (
+                SqlDialect::MySQL,
+                "CREATE TABLE t (id int PRIMARY KEY); ALTER TABLE t DROP INDEX `PRIMARY`;",
+                "t",
+            ),
+            (
+                SqlDialect::MySQL,
+                "CREATE TABLE t (id int PRIMARY KEY); DROP INDEX `PRIMARY` ON t;",
+                "t",
+            ),
+            (
+                SqlDialect::PostgreSQL,
+                "CREATE TABLE p (id int PRIMARY KEY) PARTITION BY RANGE (id);
+                 CREATE TABLE c (id int PRIMARY KEY);
+                 ALTER TABLE ONLY p ATTACH PARTITION c DEFAULT;
+                 ALTER TABLE p DROP CONSTRAINT p_pkey;",
+                "c",
+            ),
+            (
+                SqlDialect::PostgreSQL,
+                "CREATE TABLE p (id int PRIMARY KEY) PARTITION BY RANGE (id);
+                 CREATE TABLE c PARTITION OF p DEFAULT;
+                 ALTER TABLE p DROP CONSTRAINT p_pkey;
+                 ALTER TABLE p DETACH PARTITION c;",
+                "c",
+            ),
+        ] {
+            let catalog = Catalog::from_ddl_with_dialect(&[ddl], &dialect).unwrap_or_else(|e| panic!("{ddl}: {e}"));
+            assert!(catalog.unique_key(table).is_none(), "{ddl}");
+        }
+        let kept = Catalog::from_ddl(&["CREATE TABLE p (id int PRIMARY KEY) PARTITION BY RANGE (id);
+                                        CREATE TABLE c PARTITION OF p DEFAULT;"])
+        .unwrap();
+        assert!(kept.unique_key("c").is_some());
     }
 
     #[test]

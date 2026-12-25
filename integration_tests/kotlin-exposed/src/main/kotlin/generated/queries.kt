@@ -1,4 +1,4 @@
-// scythe:provenance v=0.22.2 backend=kotlin-exposed engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:861cdfc5df3ece62 options=opt1:cbf29ce484222325
+// scythe:provenance v=0.22.2 backend=kotlin-exposed engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:9ff53cc56b9a2723 options=opt1:cbf29ce484222325
 package generated
 
 import org.jetbrains.exposed.v1.core.dao.id.IntIdTable
@@ -22,6 +22,9 @@ import org.jetbrains.exposed.v1.javatime.JavaLocalTimeColumnType
 import org.jetbrains.exposed.v1.javatime.JavaOffsetDateTimeColumnType
 import org.jetbrains.exposed.v1.core.statements.StatementType
 import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.jetbrains.exposed.v1.core.ColumnType
+import org.jetbrains.exposed.v1.core.statements.api.PreparedStatementApi
+import org.jetbrains.exposed.v1.jdbc.statements.jdbc.JdbcPreparedStatementImpl
 
 
 enum class UserStatus(val value: String) {
@@ -35,6 +38,303 @@ enum class UserStatus(val value: String) {
                 ?: throw IllegalArgumentException("Unknown UserStatus value: $value")
     }
 }
+
+
+data class UserAddress(
+    val street: String?,
+    val city: String?,
+    val zip: String?,
+) {
+    fun toPgText(): String = listOf(street, city, zip).joinToString(",", "(", ")") { encodeCompositeField(it) }
+
+    companion object {
+        private fun encodeCompositeField(value: Any?): String {
+            if (value == null) return ""
+            val raw = value.toString()
+            val quote = raw.isEmpty() || raw.any { it in charArrayOf('(', ')', ',', '"', '\\') } || raw != raw.trim()
+            if (!quote) return raw
+            return "\"" + raw.replace("\\", "\\\\").replace("\"", "\"\"") + "\""
+        }
+
+        /**
+         * ~keep board #196: pgjdbc registers no `getObject(col, UserAddress::class.java)`
+         * type map for this composite -- it throws `PSQLException: conversion to
+         * class UserAddress` at runtime. Parse the driver's composite text form instead.
+         */
+        fun fromText(text: String?): UserAddress? {
+            if (text == null) {
+                return null
+            }
+            val f = parseCompositeFields(text)
+            return UserAddress(
+                f[0]?.let { value -> value },
+                f[1]?.let { value -> value },
+                f[2]?.let { value -> value },
+            )
+        }
+
+        /**
+         * ~keep Splits a PostgreSQL composite's text form ("(a,b,c)") into its raw field tokens,
+         * honoring its escaping rules: an empty unquoted field is SQL NULL (returned as `null`);
+         * a field needing quoting (containing a comma, paren, quote, backslash, or
+         * leading/trailing space, or the empty string) is wrapped in double quotes with `"` and
+         * `\` backslash-escaped inside; every other field is unquoted and taken literally. A
+         * nested composite's own "(x,y)" text form always contains parens, so it always comes
+         * back quoted here, ready for that type's own `fromText` to parse recursively.
+         */
+        private fun parseCompositeFields(text: String): List<String?> {
+            val fields = mutableListOf<String?>()
+            val inner = text.substring(1, text.length - 1)
+            var i = 0
+            val n = inner.length
+            while (true) {
+                val field = StringBuilder()
+                var isNull = false
+                if (i < n && inner[i] == '"') {
+                    i++
+                    while (i < n) {
+                        val c = inner[i]
+                        if (c == '\\' && i + 1 < n) {
+                            field.append(inner[i + 1])
+                            i += 2
+                        } else if (c == '"' && i + 1 < n && inner[i + 1] == '"') {
+                            field.append('"')
+                            i += 2
+                        } else if (c == '"') {
+                            i++
+                            break
+                        } else {
+                            field.append(c)
+                            i++
+                        }
+                    }
+                } else {
+                    val start = i
+                    while (i < n && inner[i] != ',') {
+                        i++
+                    }
+                    field.append(inner, start, i)
+                    isNull = field.isEmpty()
+                }
+                fields.add(if (isNull) null else field.toString())
+                if (i < n && inner[i] == ',') {
+                    i++
+                    continue
+                }
+                break
+            }
+            return fields
+        }
+    }
+}
+
+
+private fun <T> toPgArray(values: List<T>?, text: (T & Any) -> Any): String? =
+    values?.joinToString(",", "{", "}") { value ->
+        if (value == null) {
+            "NULL"
+        } else {
+            "\"" + text(value).toString().replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+        }
+    }
+
+private object PgOtherColumnType : ColumnType<String>() {
+    override fun sqlType(): String = "text"
+
+    override fun valueFromDB(value: Any): String = value.toString()
+
+    override fun setParameter(stmt: PreparedStatementApi, index: Int, value: Any?) {
+        (stmt as JdbcPreparedStatementImpl).statement.setObject(index, value, java.sql.Types.OTHER)
+    }
+}
+
+data class ListUserIdsByIdsRow(
+    val id: Int,
+)
+
+
+fun listUserIdsByIds(ids: List<Int>): List<ListUserIdsByIdsRow> =
+    transaction {
+        val result = mutableListOf<ListUserIdsByIdsRow>()
+        exec("SELECT id FROM users WHERE id = ANY(?) ORDER BY id", listOf<Pair<IColumnType<*>, Any?>>(PgOtherColumnType to toPgArray(ids) { it }), explicitStatementType = StatementType.SELECT) { rs ->
+            while (rs.next()) {
+                result.add(
+                    ListUserIdsByIdsRow(
+                        id = rs.getInt("id"),
+                    ),
+                )
+            }
+        }
+        result
+    }
+
+
+data class ListUserIdsByStatusesRow(
+    val id: Int,
+)
+
+
+fun listUserIdsByStatuses(statuses: List<UserStatus>): List<ListUserIdsByStatusesRow> =
+    transaction {
+        val result = mutableListOf<ListUserIdsByStatusesRow>()
+        exec("SELECT id FROM users WHERE status = ANY(?::text[]::user_status[]) ORDER BY id", listOf<Pair<IColumnType<*>, Any?>>(PgOtherColumnType to toPgArray(statuses) { it.value }), explicitStatementType = StatementType.SELECT) { rs ->
+            while (rs.next()) {
+                result.add(
+                    ListUserIdsByStatusesRow(
+                        id = rs.getInt("id"),
+                    ),
+                )
+            }
+        }
+        result
+    }
+
+
+data class EncodeBigintListRow(
+    val encoded: String?,
+)
+
+
+fun encodeBigintList(p1: List<Long>): EncodeBigintListRow =
+    transaction {
+        exec("SELECT to_jsonb(?::bigint[])::text AS encoded", listOf<Pair<IColumnType<*>, Any?>>(PgOtherColumnType to toPgArray(p1) { it }), explicitStatementType = StatementType.SELECT) { rs ->
+            if (rs.next()) {
+                val encodedValue = rs.getString("encoded")
+                val encoded = if (rs.wasNull()) null else encodedValue
+                EncodeBigintListRow(
+                    encoded = encoded,
+                )
+            } else {
+                null
+            }
+        } ?: throw NoSuchElementException("encodeBigintList: no rows returned")
+    }
+
+
+data class EncodeTextListRow(
+    val encoded: String?,
+)
+
+
+fun encodeTextList(p1: List<String>): EncodeTextListRow =
+    transaction {
+        exec("SELECT to_jsonb(?::text[])::text AS encoded", listOf<Pair<IColumnType<*>, Any?>>(PgOtherColumnType to toPgArray(p1) { it }), explicitStatementType = StatementType.SELECT) { rs ->
+            if (rs.next()) {
+                val encodedValue = rs.getString("encoded")
+                val encoded = if (rs.wasNull()) null else encodedValue
+                EncodeTextListRow(
+                    encoded = encoded,
+                )
+            } else {
+                null
+            }
+        } ?: throw NoSuchElementException("encodeTextList: no rows returned")
+    }
+
+
+data class EncodeUuidListRow(
+    val encoded: String?,
+)
+
+
+fun encodeUuidList(p1: List<java.util.UUID>): EncodeUuidListRow =
+    transaction {
+        exec("SELECT to_jsonb(?::uuid[])::text AS encoded", listOf<Pair<IColumnType<*>, Any?>>(PgOtherColumnType to toPgArray(p1) { it }), explicitStatementType = StatementType.SELECT) { rs ->
+            if (rs.next()) {
+                val encodedValue = rs.getString("encoded")
+                val encoded = if (rs.wasNull()) null else encodedValue
+                EncodeUuidListRow(
+                    encoded = encoded,
+                )
+            } else {
+                null
+            }
+        } ?: throw NoSuchElementException("encodeUuidList: no rows returned")
+    }
+
+
+data class EncodeStatusListRow(
+    val encoded: String?,
+)
+
+
+fun encodeStatusList(p1: List<UserStatus>): EncodeStatusListRow =
+    transaction {
+        exec("SELECT to_jsonb(?::text[]::user_status[])::text AS encoded", listOf<Pair<IColumnType<*>, Any?>>(PgOtherColumnType to toPgArray(p1) { it.value }), explicitStatementType = StatementType.SELECT) { rs ->
+            if (rs.next()) {
+                val encodedValue = rs.getString("encoded")
+                val encoded = if (rs.wasNull()) null else encodedValue
+                EncodeStatusListRow(
+                    encoded = encoded,
+                )
+            } else {
+                null
+            }
+        } ?: throw NoSuchElementException("encodeStatusList: no rows returned")
+    }
+
+
+data class EncodeNullableBigintListRow(
+    val encoded: String?,
+)
+
+
+fun encodeNullableBigintList(p1: List<Long?>): EncodeNullableBigintListRow =
+    transaction {
+        exec("SELECT to_jsonb(?::bigint[])::text AS encoded", listOf<Pair<IColumnType<*>, Any?>>(PgOtherColumnType to toPgArray(p1) { it }), explicitStatementType = StatementType.SELECT) { rs ->
+            if (rs.next()) {
+                val encodedValue = rs.getString("encoded")
+                val encoded = if (rs.wasNull()) null else encodedValue
+                EncodeNullableBigintListRow(
+                    encoded = encoded,
+                )
+            } else {
+                null
+            }
+        } ?: throw NoSuchElementException("encodeNullableBigintList: no rows returned")
+    }
+
+
+data class EncodeNullableTextListRow(
+    val encoded: String?,
+)
+
+
+fun encodeNullableTextList(p1: List<String?>): EncodeNullableTextListRow =
+    transaction {
+        exec("SELECT to_jsonb(?::text[])::text AS encoded", listOf<Pair<IColumnType<*>, Any?>>(PgOtherColumnType to toPgArray(p1) { it }), explicitStatementType = StatementType.SELECT) { rs ->
+            if (rs.next()) {
+                val encodedValue = rs.getString("encoded")
+                val encoded = if (rs.wasNull()) null else encodedValue
+                EncodeNullableTextListRow(
+                    encoded = encoded,
+                )
+            } else {
+                null
+            }
+        } ?: throw NoSuchElementException("encodeNullableTextList: no rows returned")
+    }
+
+
+data class EncodeNullableStatusListRow(
+    val encoded: String?,
+)
+
+
+fun encodeNullableStatusList(p1: List<UserStatus?>): EncodeNullableStatusListRow =
+    transaction {
+        exec("SELECT to_jsonb(?::text[]::user_status[])::text AS encoded", listOf<Pair<IColumnType<*>, Any?>>(PgOtherColumnType to toPgArray(p1) { it.value }), explicitStatementType = StatementType.SELECT) { rs ->
+            if (rs.next()) {
+                val encodedValue = rs.getString("encoded")
+                val encoded = if (rs.wasNull()) null else encodedValue
+                EncodeNullableStatusListRow(
+                    encoded = encoded,
+                )
+            } else {
+                null
+            }
+        } ?: throw NoSuchElementException("encodeNullableStatusList: no rows returned")
+    }
 
 
 data class CreateOrderRow(
@@ -344,95 +644,6 @@ fun searchUsers(name: String): List<SearchUsersRow> =
         }
         result
     }
-
-
-data class UserAddress(
-    val street: String?,
-    val city: String?,
-    val zip: String?,
-) {
-    fun toPgText(): String = listOf(street, city, zip).joinToString(",", "(", ")") { encodeCompositeField(it) }
-
-    companion object {
-        private fun encodeCompositeField(value: Any?): String {
-            if (value == null) return ""
-            val raw = value.toString()
-            val quote = raw.isEmpty() || raw.any { it in charArrayOf('(', ')', ',', '"', '\\') } || raw != raw.trim()
-            if (!quote) return raw
-            return "\"" + raw.replace("\\", "\\\\").replace("\"", "\"\"") + "\""
-        }
-
-        /**
-         * ~keep board #196: pgjdbc registers no `getObject(col, UserAddress::class.java)`
-         * type map for this composite -- it throws `PSQLException: conversion to
-         * class UserAddress` at runtime. Parse the driver's composite text form instead.
-         */
-        fun fromText(text: String?): UserAddress? {
-            if (text == null) {
-                return null
-            }
-            val f = parseCompositeFields(text)
-            return UserAddress(
-                f[0]?.let { value -> value },
-                f[1]?.let { value -> value },
-                f[2]?.let { value -> value },
-            )
-        }
-
-        /**
-         * ~keep Splits a PostgreSQL composite's text form ("(a,b,c)") into its raw field tokens,
-         * honoring its escaping rules: an empty unquoted field is SQL NULL (returned as `null`);
-         * a field needing quoting (containing a comma, paren, quote, backslash, or
-         * leading/trailing space, or the empty string) is wrapped in double quotes with `"` and
-         * `\` backslash-escaped inside; every other field is unquoted and taken literally. A
-         * nested composite's own "(x,y)" text form always contains parens, so it always comes
-         * back quoted here, ready for that type's own `fromText` to parse recursively.
-         */
-        private fun parseCompositeFields(text: String): List<String?> {
-            val fields = mutableListOf<String?>()
-            val inner = text.substring(1, text.length - 1)
-            var i = 0
-            val n = inner.length
-            while (true) {
-                val field = StringBuilder()
-                var isNull = false
-                if (i < n && inner[i] == '"') {
-                    i++
-                    while (i < n) {
-                        val c = inner[i]
-                        if (c == '\\' && i + 1 < n) {
-                            field.append(inner[i + 1])
-                            i += 2
-                        } else if (c == '"' && i + 1 < n && inner[i + 1] == '"') {
-                            field.append('"')
-                            i += 2
-                        } else if (c == '"') {
-                            i++
-                            break
-                        } else {
-                            field.append(c)
-                            i++
-                        }
-                    }
-                } else {
-                    val start = i
-                    while (i < n && inner[i] != ',') {
-                        i++
-                    }
-                    field.append(inner, start, i)
-                    isNull = field.isEmpty()
-                }
-                fields.add(if (isNull) null else field.toString())
-                if (i < n && inner[i] == ',') {
-                    i++
-                    continue
-                }
-                break
-            }
-            return fields
-        }
-    }
-}
 
 
 data class GetUserProfileRow(

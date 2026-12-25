@@ -84,13 +84,17 @@ pub(crate) fn write_promoted_property(
     column: &ResolvedColumn,
     manifest: &BackendManifest,
 ) -> Result<(), ScytheError> {
-    if let Some(docblock) = narrower_docblock_type(
-        &column.neutral_type,
-        column.nullable,
-        &column.full_type,
-        &column.name,
-        manifest,
-    )? {
+    // ~keep A `BIGINT UNSIGNED` column is a `string` whose neutral type is still `int64`.
+    let unsigned_string = column.neutral_type == "int64" && column.lang_type == "string";
+    if !unsigned_string
+        && let Some(docblock) = narrower_docblock_type(
+            &column.neutral_type,
+            column.nullable,
+            &column.full_type,
+            &column.name,
+            manifest,
+        )?
+    {
         let _ = writeln!(out, "        /** @var {} */", docblock);
     }
     let _ = writeln!(out, "        public {} ${},", column.full_type, column.field_name);
@@ -100,6 +104,10 @@ pub(crate) fn write_promoted_property(
 /// The type to render in a parameter's `@param` tag: the docblock type where
 /// it says more, the native type otherwise.
 pub(crate) fn param_docblock_type(param: &ResolvedParam, manifest: &BackendManifest) -> Result<String, ScytheError> {
+    // ~keep An `int|string` parameter of a `BIGINT UNSIGNED` still has the neutral type `int64`.
+    if param.lang_type.contains('|') {
+        return Ok(param.full_type.clone());
+    }
     let narrower = narrower_docblock_type(
         &param.neutral_type,
         param.nullable,

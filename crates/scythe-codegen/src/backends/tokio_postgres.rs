@@ -471,6 +471,9 @@ impl CodegenBackend for TokioPostgresBackend {
         let _ = writeln!(out, "        match self {{");
         for value in &enum_info.values {
             let variant = enum_variant_name(value, &self.manifest.naming);
+            let value = crate::sql_literal::escape_rust_string(value)
+                .replace('{', "{{")
+                .replace('}', "}}");
             let _ = writeln!(
                 out,
                 "            {}::{} => write!(f, \"{}\"),",
@@ -488,6 +491,7 @@ impl CodegenBackend for TokioPostgresBackend {
         let _ = writeln!(out, "        match s {{");
         for value in &enum_info.values {
             let variant = enum_variant_name(value, &self.manifest.naming);
+            let value = crate::sql_literal::escape_rust_string(value);
             let _ = writeln!(out, "            \"{}\" => Ok({}::{}),", value, type_name, variant);
         }
         let _ = writeln!(out, "            _ => Err(format!(\"unknown variant: {{}}\", s)),");

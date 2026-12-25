@@ -130,6 +130,7 @@ pub(crate) fn ruby_generated_code_needs_bigdecimal_util(generated: &[GeneratedCo
 /// Whether any of a query's generated `.rb` code (row struct, query function, or model
 /// struct) applies the `JSON.parse` coercion `ruby_pg.rs`'s `RubyCoercion::Wrap` emits for a
 /// `json`/`json_array` column whose manifest declares it `Hash`/`Array` (GH #147).
+/// A list of `json` parameters is encoded with `JSON.generate`, which needs it too.
 ///
 /// Same purpose as [`ruby_generated_code_needs_bigdecimal_util`], for the stdlib `json`
 /// require instead of `bigdecimal/util`: most generated files never touch JSON at all, so an
@@ -143,7 +144,7 @@ pub(crate) fn ruby_generated_code_needs_json(generated: &[GeneratedCode]) -> boo
         ]
         .into_iter()
         .flatten()
-        .any(|s| s.contains("JSON.parse("))
+        .any(|s| s.contains("JSON.parse(") || s.contains("JSON.generate("))
     })
 }
 

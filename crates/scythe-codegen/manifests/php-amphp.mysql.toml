@@ -10,6 +10,12 @@ bool = "bool"
 int16 = "int"
 int32 = "int"
 int64 = "int"
+# `UNSIGNED` values, which the signed type of the same width cannot all hold.
+uint16 = "int"
+uint32 = "int"
+uint64 = "string"
+# What binds back a `BIGINT UNSIGNED` read as a `string`, and any signed value.
+uint64_param = "int|string"
 float32 = "float"
 float64 = "float"
 string = "string"

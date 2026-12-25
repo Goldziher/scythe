@@ -11,6 +11,7 @@ use crate::NestedStructDef;
 use crate::backend_options::reject_unknown_options;
 use crate::backend_trait::GroupedQueryFn;
 use crate::backend_trait::{CodegenBackend, ResolvedColumn, ResolvedParam};
+use crate::backends::list_params;
 use crate::backends::typescript_common::{
     TsFieldCase, TsRowShape, TsRowType, escape_ts_template_literal, generate_grouped_interface_structs,
     generate_js_grouped_typedef_structs, generate_js_typedef, generate_js_typedef_row_struct, generate_jsdoc_fn_header,
@@ -107,28 +108,140 @@ fn ts_parse_composite_fields_helper(name: &str) -> String {
     )
 }
 
-fn ts_encode_composite_helper(composite: &CompositeInfo, naming: &scythe_backend::naming::NamingConfig) -> String {
+/// The exported `encode{Name}` function that renders a composite as PostgreSQL's record text, in
+/// TypeScript or, under `js_mode`, in JSDoc-typed JavaScript. A nested composite goes through its
+/// own encoder, so every composite a field names needs one too.
+pub(super) fn ts_encode_composite_helper(
+    composite: &CompositeInfo,
+    naming: &scythe_backend::naming::NamingConfig,
+    js_mode: bool,
+) -> String {
     let fields = composite
         .fields
         .iter()
-        .map(|field| format!("${{encode(value.{})}}", to_camel_case(&field.name)))
+        .map(|field| {
+            let value = ts_member_access("value", &to_camel_case(&field.name));
+            let neutral = field.neutral_type.as_str();
+            if let Some(element) = list_element(neutral) {
+                format!("${{encode({})}}", ts_composite_list_text(&value, element, naming, 0))
+            } else if neutral == "datetime" {
+                format!("${{encode({value}, {TIMESTAMP_TEXT_LENGTH})}}")
+            } else if neutral == "date" {
+                format!("${{encode({value}, {DATE_TEXT_LENGTH})}}")
+            } else {
+                let text = match neutral.strip_prefix("composite::") {
+                    Some(nested) => format!("encode{}({value})", composite_type_name(nested, naming)),
+                    None if neutral == "json" => format!("{value} === null ? null : JSON.stringify({value})"),
+                    None if neutral == "bytes" => {
+                        format!("{value} === null ? null : \"\\\\x\" + {value}.toString(\"hex\")")
+                    }
+                    None => value,
+                };
+                format!("${{encode({text})}}")
+            }
+        })
         .collect::<Vec<_>>()
         .join(",");
+    let has_list = composite
+        .fields
+        .iter()
+        .any(|field| list_element(&field.neutral_type).is_some());
+    let name = composite_type_name(&composite.sql_name, naming);
+    let (signature, field_parameters) = if js_mode {
+        (
+            format!(
+                "/**\n * @param {{{name} | null}} value\n * @returns {{string | null}}\n */\n\
+export function encode{name}(value) {{"
+            ),
+            "/** @type {unknown} */ field, /** @type {number=} */ length",
+        )
+    } else {
+        (
+            format!("export function encode{name}(value: {name} | null): string | null {{"),
+            "field: unknown, length?: number",
+        )
+    };
+    let return_type = if js_mode { "" } else { ": string" };
+    let list_helpers = match (has_list, js_mode) {
+        (false, _) => "",
+        (true, false) => TS_LIST_HELPERS,
+        (true, true) => JS_LIST_HELPERS,
+    };
     format!(
-        "export function encode{name}(value: {name} | null): string | null {{\n\
+        "{signature}\n\
 \tif (value === null) return null;\n\
-\tconst encode = (field: unknown): string => {{\n\
-\t\tif (field === null || field === undefined) return \"\";\n\
-\t\tconst text = String(field);\n\
-\t\tif (text === \"\" || /[(),\\\"\\\\\\s]/.test(text)) {{\n\
-\t\t\treturn `\"${{text.replaceAll(\"\\\\\", \"\\\\\\\\\").replaceAll('\\\"', '\\\"\\\"')}}\"`;\n\
-\t\t}}\n\
-\t\treturn text;\n\
+\tconst text = ({field_parameters}){return_type} => {{\n\
+\t\tif (!(field instanceof Date)) return String(field);\n\
+\t\tif (length === undefined) return field.toISOString();\n\
+\t\t// `timestamp` and `date` hold the local wall clock, as the driver reads and binds them.\n\
+\t\treturn new Date(field.getTime() - field.getTimezoneOffset() * 60000).toISOString().slice(0, length);\n\
 \t}};\n\
+\tconst encode = ({field_parameters}){return_type} => {{\n\
+\t\tif (field === null || field === undefined) return \"\";\n\
+\t\tconst raw = text(field, length);\n\
+\t\tif (raw === \"\" || /[(),\\\"\\\\\\s]/.test(raw)) {{\n\
+\t\t\treturn `\"${{raw.replaceAll(\"\\\\\", \"\\\\\\\\\").replaceAll('\\\"', '\\\"\\\"')}}\"`;\n\
+\t\t}}\n\
+\t\treturn raw;\n\
+\t}};\n\
+{list_helpers}\
 \treturn `({fields})`;\n\
-}}",
-        name = composite_type_name(&composite.sql_name, naming),
+}}"
     )
+}
+
+/// `YYYY-MM-DDTHH:MM:SS.sss`, what `toISOString` writes before the zone.
+const TIMESTAMP_TEXT_LENGTH: usize = 23;
+/// `YYYY-MM-DD`.
+const DATE_TEXT_LENGTH: usize = 10;
+
+/// The array literal writer of a composite's list fields. Elements are quoted with backslash
+/// escapes, and only an absent one is written as `NULL`.
+const TS_LIST_HELPERS: &str = r#"	const quote = (raw: string): string => `"${raw.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
+	const list = <T>(items: ReadonlyArray<T | null> | null, item: (element: T) => string): string | null =>
+		items === null ? null : `{${items.map((element) => (element === null ? "NULL" : item(element))).join(",")}}`;
+"#;
+
+const JS_LIST_HELPERS: &str = r#"	const quote = (/** @type {string} */ raw) => `"${raw.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
+	/**
+	 * @template T
+	 * @param {ReadonlyArray<T | null> | null} items
+	 * @param {(element: T) => string} item
+	 * @returns {string | null}
+	 */
+	const list = (items, item) =>
+		items === null ? null : `{${items.map((element) => (element === null ? "NULL" : item(element))).join(",")}}`;
+"#;
+
+/// The neutral type of the elements of an array field, without nullability.
+fn list_element(neutral_type: &str) -> Option<&str> {
+    let element = neutral_type.strip_prefix("array<")?.strip_suffix('>')?;
+    Some(scythe_core::analyzer::strip_nullable(element).unwrap_or(element))
+}
+
+/// The expression writing `access`, a list of `element`, as an array literal. The inner lists of a
+/// multidimensional array are not quoted.
+fn ts_composite_list_text(
+    access: &str,
+    element: &str,
+    naming: &scythe_backend::naming::NamingConfig,
+    depth: usize,
+) -> String {
+    let item = format!("e{depth}");
+    let text = if let Some(inner) = list_element(element) {
+        format!("String({})", ts_composite_list_text(&item, inner, naming, depth + 1))
+    } else {
+        let value = match element.strip_prefix("composite::") {
+            Some(nested) => format!("String(encode{}({item}))", composite_type_name(nested, naming)),
+            None if element == "json" => format!("JSON.stringify({item})"),
+            None if element == "bytes" => format!("\"\\\\x\" + {item}.toString(\"hex\")"),
+            None if element == "datetime" => format!("text({item}, {TIMESTAMP_TEXT_LENGTH})"),
+            None if element == "date" => format!("text({item}, {DATE_TEXT_LENGTH})"),
+            None => format!("text({item})"),
+        };
+        format!("quote({value})")
+    };
+    format!("list({access}, ({item}) => {text})")
 }
 
 /// PostgreSQL's default `bytea` text output is hex (`"\x48656c6c6f"`); decode the digits after
@@ -791,7 +904,12 @@ impl CodegenBackend for TypescriptPgBackend {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let variant = ts_variant_query(
             analyzed,
-            &super::clean_sql_with_optional_pg(&analyzed.sql, &analyzed.optional_params, &analyzed.params)?,
+            &super::clean_sql_with_optional_dialect(
+                &analyzed.sql,
+                scythe_core::SqlDialect::PostgreSQL,
+                &analyzed.optional_params,
+                &analyzed.params,
+            )?,
             self.sql_dialect(),
             true,
             ("client", TS_CLIENT_TYPE),
@@ -819,6 +937,14 @@ impl CodegenBackend for TypescriptPgBackend {
                     format!("{member} === null ? null : JSON.stringify({member})")
                 } else {
                     format!("JSON.stringify({member})")
+                };
+            }
+            if let Some(composite) = list_params::composite_element(neutral_type) {
+                let encode = format!("encode{}", composite_type_name(composite, &self.manifest.naming));
+                return if param.nullable {
+                    format!("{member} === null ? null : {member}.map({encode})")
+                } else {
+                    format!("{member}.map({encode})")
                 };
             }
             neutral_type
@@ -1166,8 +1292,9 @@ impl CodegenBackend for TypescriptPgBackend {
         }
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = escape_ts_template_literal(&super::clean_sql_with_optional_pg(
+        let sql = escape_ts_template_literal(&super::clean_sql_with_optional_dialect(
             &analyzed.sql,
+            scythe_core::SqlDialect::PostgreSQL,
             &analyzed.optional_params,
             &analyzed.params,
         )?);
@@ -1235,6 +1362,7 @@ impl CodegenBackend for TypescriptPgBackend {
         let _ = writeln!(out, "export const {} = {{", values_name);
         for value in &enum_info.values {
             let variant = enum_variant_name(value, &self.manifest.naming);
+            let value = super::typescript_common::escape_ts_double_quoted_literal(value);
             let _ = writeln!(out, "\t{}: \"{}\",", variant, value);
         }
         let _ = writeln!(out, "}} as const;");
@@ -1320,7 +1448,7 @@ impl CodegenBackend for TypescriptPgBackend {
         }
         let _ = writeln!(out);
         let _ = writeln!(out);
-        out.push_str(&ts_encode_composite_helper(composite, &self.manifest.naming));
+        out.push_str(&ts_encode_composite_helper(composite, &self.manifest.naming, false));
         Ok(out)
     }
 
@@ -1481,7 +1609,12 @@ impl TypescriptPgBackend {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let variant = ts_variant_query(
             analyzed,
-            &super::clean_sql_with_optional_pg(&analyzed.sql, &analyzed.optional_params, &analyzed.params)?,
+            &super::clean_sql_with_optional_dialect(
+                &analyzed.sql,
+                scythe_core::SqlDialect::PostgreSQL,
+                &analyzed.optional_params,
+                &analyzed.params,
+            )?,
             self.sql_dialect(),
             false,
             ("client", CLIENT_TYPE),
@@ -1710,8 +1843,9 @@ impl TypescriptPgBackend {
         const CLIENT_TYPE: &str = JS_CLIENT_TYPE;
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = escape_ts_template_literal(&super::clean_sql_with_optional_pg(
+        let sql = escape_ts_template_literal(&super::clean_sql_with_optional_dialect(
             &analyzed.sql,
+            scythe_core::SqlDialect::PostgreSQL,
             &analyzed.optional_params,
             &analyzed.params,
         )?);
@@ -1782,11 +1916,12 @@ impl TypescriptPgBackend {
                 })?;
             fields.push((to_camel_case(&field.name).into_owned(), ts_type));
         }
-        Ok(generate_js_typedef(
-            &name,
-            &format!("Composite type {}.", composite.sql_name),
-            &fields,
-        ))
+        let typedef = generate_js_typedef(&name, &format!("Composite type {}.", composite.sql_name), &fields);
+        if composite.fields.is_empty() {
+            return Ok(typedef);
+        }
+        let encoder = ts_encode_composite_helper(composite, &self.manifest.naming, true);
+        Ok(format!("{typedef}\n\n{encoder}"))
     }
 }
 

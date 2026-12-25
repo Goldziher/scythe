@@ -162,6 +162,16 @@ let orders: Vec<GetOrdersByUserRow> = sqlx::query_as(
     assert_test!(round_tripped_null.address.is_none(), "RoundTripUserAddress null");
     pass!("RoundTripUserAddress");
 
+    // rust-sqlx is generated with `structs_only`, so the list is bound here: this checks that the
+    // generated enum derives the array type a `&[UserStatus]` binding needs.
+    let statuses = vec![UserStatus::Active, UserStatus::Banned];
+    let encoded_statuses: Option<String> = sqlx::query_scalar("SELECT to_jsonb($1::user_status[])::text")
+        .bind(&statuses)
+        .fetch_one(&pool)
+        .await?;
+    assert_test!(encoded_statuses.as_deref() == Some(r#"["active", "banned"]"#), "ListParams enum[]");
+    pass!("ListParams");
+
     let present_row = sqlx::query(
         "INSERT INTO users (name, email, status, secondary_status, address) \
          VALUES ($1, $2, 'active', 'inactive', ROW('1 Main St', 'Springfield', '12345')) RETURNING id",

@@ -44,6 +44,7 @@ use std::ops::{Deref, Range};
 use super::helpers::neutral_to_sql_label;
 use super::optional_placement::check_optional_placement;
 use super::param_annotations::resolve_targets;
+use super::type_conversion::is_citext_name;
 use super::types::AnalyzedParam;
 use super::unwrap_neutral_containers;
 use crate::SqlDialect;
@@ -270,6 +271,28 @@ impl Usage {
     }
 }
 
+/// The casts that make the server read a text argument as the `citext` type `sql_type`, or `None`
+/// for any other type. A `text` argument compares case-sensitively with `citext`, and not every
+/// driver can bind `citext`, so every placeholder goes through both casts.
+fn citext_cast(sql_type: &str) -> Option<String> {
+    let array = if sql_type.ends_with("[]") { "[]" } else { "" };
+    is_citext_name(sql_type).then(|| format!("text{array}::{sql_type}"))
+}
+
+/// Cast every placeholder of a `citext` parameter in PostgreSQL `sql` that the statement did not
+/// cast itself. The parameters in `optional_params` are left to [`rewrite_optional_params_pg`].
+pub fn cast_citext_params(sql: &str, optional_params: &[String], params: &[AnalyzedParam]) -> String {
+    let optional = resolve_targets(params, optional_params);
+    params
+        .iter()
+        .filter(|param| !optional.contains(&param.position))
+        .filter_map(|param| Some((param.position, citext_cast(param.sql_type.as_deref()?)?)))
+        .fold(sql.to_string(), |sql, (position, cast)| {
+            let scan = Scan::new(&sql, SqlDialect::PostgreSQL);
+            cast_bare_placeholders(&scan, 0..scan.len(), position, &cast)
+        })
+}
+
 /// Rewrite SQL for optional parameters.
 ///
 /// Every predicate that tests an optional parameter becomes
@@ -389,15 +412,16 @@ fn plan(
         .iter()
         .filter_map(|position| params.iter().find(|param| param.position == *position))
     {
-        let cast = if typed {
-            pg_cast_suffix(&param.neutral_type)
-        } else {
-            None
+        let citext = param.sql_type.as_deref().filter(|_| typed).and_then(citext_cast);
+        let cast = match &citext {
+            Some(cast) => Some(cast.clone()),
+            None if typed => pg_cast_suffix(&param.neutral_type),
+            None => None,
         };
         let scan = Scan::new(&result, dialect);
         let tokens = placeholder_occurrences(&scan, param.position);
         let guards = guard_regions(&scan, &tokens);
-        let (rewritten, wrapped) = rewrite_param(&scan, param.position, &guards, cast.as_deref());
+        let (rewritten, wrapped) = rewrite_param(&scan, param.position, &guards, cast.as_deref(), citext.as_deref());
         usages.push(usage_of(&scan, param, &tokens, &guards, &wrapped));
         result = rewritten;
     }
@@ -453,8 +477,8 @@ fn pg_cast_suffix(neutral_type: &str) -> Option<String> {
         return Some(enum_name.to_string());
     }
     if let Some(composite_name) = neutral_type.strip_prefix("composite::") {
-        // Composite parameters are bound as their text form (`encode{Name}`).
-        return Some(format!("text::{composite_name}"));
+        // ~keep `ROW(NULL) IS NULL` is true, so the guard tests the text form instead.
+        return Some(format!("{composite_name}::text"));
     }
     if neutral_type.starts_with(JSON_TYPED_PREFIX) {
         return Some("jsonb".to_string());
@@ -470,6 +494,21 @@ fn pg_cast_suffix(neutral_type: &str) -> Option<String> {
         }
         let element = if element == "json_array" { "json" } else { element };
         return pg_cast_suffix(element).map(|element| format!("{element}[]"));
+    }
+    if let Some(element) = neutral_type
+        .strip_prefix("range<")
+        .and_then(|rest| rest.strip_suffix('>'))
+    {
+        let range = match element {
+            "int32" => "int4range",
+            "int64" => "int8range",
+            "decimal" => "numrange",
+            "date" => "daterange",
+            "datetime" => "tsrange",
+            "datetime_tz" => "tstzrange",
+            _ => return None,
+        };
+        return Some(range.to_string());
     }
     match neutral_type {
         "json" => Some("jsonb".to_string()),
@@ -489,6 +528,7 @@ fn rewrite_param(
     position: i64,
     guards: &[Range<usize>],
     typed_cast: Option<&str>,
+    every_cast: Option<&str>,
 ) -> (String, Vec<Range<usize>>) {
     let mut out = String::with_capacity(scan.len() + 32);
     let mut wrapped = Vec::new();
@@ -505,6 +545,10 @@ fn rewrite_param(
                     (None, Some(cast)) => format!("${position}::{cast}"),
                     (None, None) => format!("${position}"),
                 };
+                let predicate = match every_cast {
+                    Some(cast) => cast_bare_placeholders(scan, i..found.end, position, cast),
+                    None => predicate,
+                };
                 out.push_str(&format!("({guard} IS NULL OR {predicate})"));
                 wrapped.push(i..found.end);
             }
@@ -517,6 +561,22 @@ fn rewrite_param(
     }
 
     (out, wrapped)
+}
+
+// The text of `range` with `::cast` after each `$position` that has no cast of its own.
+fn cast_bare_placeholders(scan: &Scan, range: Range<usize>, position: i64, cast: &str) -> String {
+    let mut out = String::new();
+    let mut copied = range.start;
+    for token in placeholders_between(scan, range.clone()) {
+        if token.position == position && token.cast.is_none() {
+            out.push_str(&scan.text(copied..token.end));
+            out.push_str("::");
+            out.push_str(cast);
+            copied = token.end;
+        }
+    }
+    out.push_str(&scan.text(copied..range.end));
+    out
 }
 
 // Try every predicate shape at `i`.
@@ -1447,7 +1507,7 @@ mod tests {
             ),
             (
                 "composite::address",
-                "SELECT 1 WHERE ($1::text::address IS NULL OR c = $1)",
+                "SELECT 1 WHERE ($1::address::text IS NULL OR c = $1)",
             ),
             ("array<int32>", "SELECT 1 WHERE ($1::integer[] IS NULL OR c = $1)"),
             (

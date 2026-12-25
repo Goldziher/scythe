@@ -4,7 +4,10 @@ mod implicit_columns;
 #[cfg(test)]
 mod literal_coercion_tests;
 mod literal_input;
+#[cfg(test)]
+mod mysql_integer_result_tests;
 mod naming;
+mod non_columns;
 mod optional_placement;
 mod optional_rewrite;
 mod options;
@@ -18,6 +21,7 @@ mod params;
 mod pg_catalog_builtin_tests;
 mod placeholders;
 mod query_fingerprint;
+mod result_alias_rewrite;
 mod scope;
 #[cfg(test)]
 mod set_returning_column_def_tests;
@@ -27,17 +31,21 @@ mod statements;
 mod system_functions;
 mod type_conversion;
 mod types;
+#[cfg(test)]
+mod unknown_column_tests;
 mod variant_analysis;
 
+pub use expressions::MYSQL_INTEGER_DECIMAL;
 pub use helpers::{neutral_to_sql_label, strip_nullable};
-pub use optional_rewrite::{rewrite_optional_params, rewrite_optional_params_pg};
+pub use optional_rewrite::{cast_citext_params, rewrite_optional_params, rewrite_optional_params_pg};
 pub use options::{AnalyzeOptions, ArrayElements};
 pub use placeholders::numbered_placeholders;
+pub use result_alias_rewrite::{ResultColumn, alias_result_columns, has_outer_join};
 pub use system_functions::{SystemFunction, SystemFunctionNullability, system_functions};
 pub use type_conversion::sql_type_to_neutral;
 pub use types::{
     AnalyzedColumn, AnalyzedParam, AnalyzedQuery, CompositeFieldInfo, CompositeInfo, EnumInfo, GroupByConfig,
-    NestedFieldInfo, NestedStructInfo, WeakParam,
+    NestedFieldInfo, NestedStructInfo, SelectOrigin, WeakParam,
 };
 
 use std::collections::VecDeque;
@@ -52,9 +60,10 @@ use crate::errors::ScytheError;
 use crate::parser::{JSON_TYPED_PREFIX, Query, QueryCommand};
 
 use helpers::{
-    detect_select_star_source, disambiguate_duplicate_names, find_nested_placeholder_id, parse_placeholder,
-    reject_unresolved_params, reject_untyped_params, settle_void_columns,
+    column_resolution_error, detect_select_star_source, disambiguate_duplicate_names, find_nested_placeholder_id,
+    parse_placeholder, reject_unresolved_params, reject_untyped_params, settle_void_columns,
 };
+use non_columns::non_column_identifiers;
 use optional_placement::check_optional_placement;
 use optional_rewrite::{check_optional_params, engine_accepts_null_limit, names_at, reject_unsupported_dialect};
 use param_annotations::resolve_optional_positions;
@@ -62,7 +71,7 @@ use placeholders::{
     cast_placeholders, casts_in_analysis_order, reject_numbered_placeholders_as_identifiers,
     reject_unbound_placeholders, statement_placeholders,
 };
-use type_conversion::{datatype_to_neutral, is_internal_param_type};
+use type_conversion::{datatype_to_neutral, is_recorded_param_type};
 use types::Analyzer;
 
 /// The scalar neutral types a `-- @type` override may name. Container forms
@@ -187,7 +196,7 @@ fn apply_placeholder_casts(analyzer: &mut Analyzer<'_>, stmt: &Statement) {
             }
         }
         let target = data_type.to_string().to_lowercase();
-        if is_internal_param_type(&target) {
+        if is_recorded_param_type(&target) {
             analyzer.param_sql_types.insert(position, target);
         } else {
             analyzer.param_sql_types.remove(&position);
@@ -263,6 +272,7 @@ fn analyze_single(catalog: &Catalog, query: &Query, options: &AnalyzeOptions) ->
     let positional_ranks = placeholders.positional_ranks()?;
 
     let mut analyzer = Analyzer::new(catalog, Rc::new(positional_ranks));
+    analyzer.non_columns = Rc::new(non_column_identifiers(&query.stmt, catalog));
     analyzer.type_overrides = type_mappings.iter().cloned().collect();
     analyzer.param_type_overrides = param_type_overrides.clone();
 
@@ -278,6 +288,15 @@ fn analyze_single(catalog: &Catalog, query: &Query, options: &AnalyzeOptions) ->
 
     if let Some(err_msg) = analyzer.type_errors.first() {
         return Err(ScytheError::type_mismatch(err_msg.clone()));
+    }
+
+    if let Some(error) = analyzer
+        .column_errors
+        .borrow()
+        .iter()
+        .find_map(|marker| column_resolution_error(marker))
+    {
+        return Err(error);
     }
 
     reject_unbound_placeholders(
@@ -299,8 +318,10 @@ fn analyze_single(catalog: &Catalog, query: &Query, options: &AnalyzeOptions) ->
     for col in &mut columns {
         if query.annotations.nullable_overrides.iter().any(|o| o == &col.name) {
             col.nullable = true;
+            col.inferred_not_null = false;
         }
         if query.annotations.nonnull_overrides.iter().any(|o| o == &col.name) {
+            col.inferred_not_null |= col.nullable;
             col.nullable = false;
         }
         if let Some(mapping) = query.annotations.json_mappings.iter().find(|m| m.column == col.name) {
@@ -374,13 +395,20 @@ fn analyze_single(catalog: &Catalog, query: &Query, options: &AnalyzeOptions) ->
                 .or(p.neutral_type.as_ref())
                 .cloned()
                 .unwrap_or_else(|| "unknown".to_string());
+            let sql_type = analyzer.param_sql_types.get(&p.position).cloned().or_else(|| {
+                let inner = unwrap_neutral_containers(&neutral_type);
+                let name = inner
+                    .strip_prefix("enum::")
+                    .or_else(|| inner.strip_prefix("composite::"))?;
+                catalog.quoted_type_name(name)
+            });
             AnalyzedParam {
                 name,
                 neutral_type,
                 nullable: p.nullable,
                 position: p.position,
                 source_relation: p.source_relation.clone(),
-                sql_type: analyzer.param_sql_types.get(&p.position).cloned(),
+                sql_type,
             }
         })
         .collect();
@@ -476,7 +504,7 @@ fn analyze_single(catalog: &Catalog, query: &Query, options: &AnalyzeOptions) ->
         .map(|c| c.neutral_type.as_str())
         .chain(params.iter().map(|p| p.neutral_type.as_str()))
         .chain(nested_field_types.iter().copied())
-        .filter_map(|nt| nt.strip_prefix("composite::"))
+        .filter_map(|nt| unwrap_neutral_containers(nt).strip_prefix("composite::"))
         .filter(|name| seen_composites.insert((*name).to_string()))
         .map(str::to_string)
         .collect();
@@ -508,7 +536,7 @@ fn analyze_single(catalog: &Catalog, query: &Query, options: &AnalyzeOptions) ->
             .collect();
         for field in &fields {
             composite_field_types.push(field.neutral_type.clone());
-            if let Some(nested_name) = field.neutral_type.strip_prefix("composite::")
+            if let Some(nested_name) = unwrap_neutral_containers(&field.neutral_type).strip_prefix("composite::")
                 && seen_composites.insert(nested_name.to_string())
             {
                 composite_worklist.push_back(nested_name.to_string());
@@ -596,6 +624,16 @@ fn analyze_single(catalog: &Catalog, query: &Query, options: &AnalyzeOptions) ->
                      under their own names"
                 )));
             }
+
+            // MySQL and SQLite match the key whatever its case; the generated code reads it as the
+            // result column is named.
+            let key_column = match catalog.dialect() {
+                SqlDialect::MySQL | SqlDialect::SQLite => parent_columns
+                    .iter()
+                    .find(|column| column.name.eq_ignore_ascii_case(&key_column))
+                    .map_or(key_column, |column| column.name.clone()),
+                _ => key_column,
+            };
 
             Some(types::GroupByConfig {
                 table,

@@ -12,6 +12,14 @@ pub enum UserStatus {
     Banned,
 }
 
+#[derive(Debug, Clone, sqlx::Type, serde::Serialize, serde::Deserialize)]
+#[sqlx(type_name = "user_address")]
+pub struct UserAddress {
+    pub street: Option<String>,
+    pub city: Option<String>,
+    pub zip: Option<String>,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct GetUsersWithOrdersRowOrders {
     pub id: i32,
@@ -54,14 +62,6 @@ pub struct GetUsersWithOrdersRow {
 pub struct GetUsersWithOrdersOuterRow {
     pub id: i32,
     pub orders: Option<sqlx::types::Json<Vec<Option<GetUsersWithOrdersOuterRowOrders>>>>,
-}
-
-#[derive(Debug, Clone, sqlx::Type, serde::Serialize, serde::Deserialize)]
-#[sqlx(type_name = "user_address")]
-pub struct UserAddress {
-    pub street: Option<String>,
-    pub city: Option<String>,
-    pub zip: Option<String>,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]

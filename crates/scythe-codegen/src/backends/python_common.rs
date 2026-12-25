@@ -1,3 +1,4 @@
+use crate::GeneratedCode;
 use scythe_backend::manifest::BackendManifest;
 use scythe_core::errors::ScytheError;
 
@@ -105,6 +106,34 @@ pub fn type_support_imports(manifest: &BackendManifest) -> (bool, bool) {
         }
     }
     (needs_uuid, needs_any)
+}
+
+/// `header` with `import {module}` in its third-party block when `generated` annotates a range
+/// class from `module`. `library_import` is the block's `from ... import` line.
+pub fn with_range_import(header: String, generated: &[GeneratedCode], module: &str, library_import: &str) -> String {
+    let prefix = format!("{module}.Range[");
+    let used = generated.iter().any(|code| {
+        [&code.model_struct, &code.row_struct, &code.query_fn]
+            .into_iter()
+            .flatten()
+            .chain(code.composite_defs.iter().map(|def| &def.code))
+            .chain(code.nested_struct_defs.iter().map(|def| &def.code))
+            .any(|text| text.contains(&prefix))
+    });
+    if !used {
+        return header;
+    }
+    let import = format!("import {module}  # noqa: F401");
+    let mut lines: Vec<&str> = header.split('\n').collect();
+    let Some(mut at) = lines.iter().position(|line| *line == library_import) else {
+        return header;
+    };
+    // ~keep isort order: `import x` lines sorted, ahead of the `from x import` ones.
+    while at > 0 && !lines[at - 1].is_empty() && (!lines[at - 1].starts_with("import ") || *lines[at - 1] > *import) {
+        at -= 1;
+    }
+    lines.insert(at, &import);
+    lines.join("\n")
 }
 
 /// Emit a DB-API `.execute(...)` (or `.executemany(...)`) call, wrapping it across

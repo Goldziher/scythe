@@ -11,6 +11,7 @@ use scythe_core::parser::QueryCommand;
 use crate::backend_options::reject_unknown_options;
 use crate::backend_trait::GroupedQueryFn;
 use crate::backend_trait::{CodegenBackend, ResolvedColumn, ResolvedParam};
+use crate::backends::list_params;
 use crate::backends::typescript_common::{
     TsFieldCase, TsRowShape, TsRowType, escape_ts_template_literal, generate_grouped_interface_structs,
     generate_js_grouped_typedef_structs, generate_js_typedef, generate_js_typedef_row_struct, generate_jsdoc_fn_header,
@@ -20,6 +21,7 @@ use crate::backends::typescript_common::{
     js_fn_signature_line, js_type_cast, parse_bool_option, ts_index_access, ts_member_access, ts_property_key,
     ts_row_not_found_throw,
 };
+use crate::backends::typescript_pg::ts_encode_composite_helper;
 
 const DEFAULT_MANIFEST_TOML: &str = include_str!("../../manifests/typescript-postgres.toml");
 const DEFAULT_MANIFEST_REDSHIFT: &str = include_str!("../../manifests/typescript-postgres.redshift.toml");
@@ -209,12 +211,20 @@ fn ts_composite_aware_row_access(columns: &[ResolvedColumn]) -> impl Fn(&str, &s
 fn batch_item_sql(
     sql: &str,
     param_map: &std::collections::HashMap<u32, &ResolvedParam>,
-    composites: &[CompositeInfo],
+    analyzed: &AnalyzedQuery,
 ) -> String {
     super::rewrite_placeholders(sql, SqlDialect::PostgreSQL, |n| {
         param_map.get(&n).map_or_else(
             || "${item.?}".to_string(),
-            |rp| pg_bind_expr(&ts_member_access("item", &rp.field_name), &rp.neutral_type, composites),
+            |rp| {
+                let access = ts_member_access("item", &rp.field_name);
+                pg_bind_expr(
+                    &access,
+                    &rp.neutral_type,
+                    &analyzed.composites,
+                    sql_type_at(analyzed, n),
+                )
+            },
         )
     })
 }
@@ -234,10 +244,24 @@ fn batch_item_sql(
 /// from the escaped-but-not-yet-placeholder-rewritten SQL, through the same
 /// span-aware [`super::rewrite_placeholders`] the multi-parameter branch
 /// uses, closes that gap the same way #219 closed it there.
-fn batch_item_sql_single(sql: &str, param: &ResolvedParam, composites: &[CompositeInfo]) -> String {
-    super::rewrite_placeholders(sql, SqlDialect::PostgreSQL, |_| {
-        pg_bind_expr("item", &param.neutral_type, composites)
+fn batch_item_sql_single(sql: &str, param: &ResolvedParam, analyzed: &AnalyzedQuery) -> String {
+    super::rewrite_placeholders(sql, SqlDialect::PostgreSQL, |n| {
+        pg_bind_expr(
+            "item",
+            &param.neutral_type,
+            &analyzed.composites,
+            sql_type_at(analyzed, n),
+        )
     })
+}
+
+/// The SQL spelling recorded for the parameter at `position`, which a quoted type name needs.
+fn sql_type_at(analyzed: &AnalyzedQuery, position: u32) -> Option<&str> {
+    analyzed
+        .params
+        .iter()
+        .find(|param| param.position == i64::from(position))
+        .and_then(|param| param.sql_type.as_deref())
 }
 
 /// Render the postgres.js binding text for a parameter read through
@@ -245,10 +269,22 @@ fn batch_item_sql_single(sql: &str, param: &ResolvedParam, composites: &[Composi
 ///
 /// Delegates to [`pg_composite_bind_expr`] when `neutral_type` is a
 /// composite; every other type keeps the plain `${access_expr}`
-/// substitution every param used before #179.
-fn pg_bind_expr(access_expr: &str, neutral_type: &str, composites: &[CompositeInfo]) -> String {
+/// substitution every param used before #179. A cast names the composite as
+/// `sql_type` spells it, when the parameter carries one.
+fn pg_bind_expr(access_expr: &str, neutral_type: &str, composites: &[CompositeInfo], sql_type: Option<&str>) -> String {
+    if let Some(sql_name) = list_params::composite_element(neutral_type) {
+        // ~keep postgres.js cannot serialize objects, so a list goes as `text[]`.
+        let encode = format!(
+            "encode{}",
+            scythe_backend::naming::to_pascal_case(&scythe_backend::naming::sanitize_for_identifier(sql_name))
+        );
+        return format!(
+            "${{{access_expr} === null ? null : {access_expr}.map({encode})}}{}",
+            list_params::text_array_cast(sql_type.unwrap_or(sql_name))
+        );
+    }
     match neutral_type.strip_prefix("composite::") {
-        Some(sql_name) => pg_composite_bind_expr(access_expr, sql_name, composites),
+        Some(sql_name) => pg_composite_bind_expr(access_expr, sql_name, composites, sql_type),
         None if neutral_type == "json" => format!("${{sql.json({access_expr})}}"),
         None => format!("${{{access_expr}}}"),
     }
@@ -272,26 +308,44 @@ fn pg_bind_expr(access_expr: &str, neutral_type: &str, composites: &[CompositeIn
 /// literal SQL text spliced around those per-field bindings; they do not
 /// themselves flow through `${}`.
 ///
-/// A field that is itself a composite recurses through the same
-/// construction. A composite this query's `composites` catalog does not
-/// carry (should not happen -- the analyzer collects every composite a
-/// query's params and columns reference) falls back to binding the whole
-/// object directly: that fails exactly the way every composite param failed
+/// A composite with a composite or array of composite field is bound as its
+/// text form instead, cast to the type name: the inner types of a row
+/// constructor would have to be cast by names codegen does not have.
+///
+/// A composite this query's `composites` catalog does not carry (should not
+/// happen -- the analyzer collects every composite a query's params and columns
+/// reference) falls back to binding the whole object directly: that fails
+/// exactly the way every composite param failed
 /// before this fix, not worse.
-fn pg_composite_bind_expr(access_expr: &str, sql_name: &str, composites: &[CompositeInfo]) -> String {
+fn pg_composite_bind_expr(
+    access_expr: &str,
+    sql_name: &str,
+    composites: &[CompositeInfo],
+    sql_type: Option<&str>,
+) -> String {
     let Some(info) = composites.iter().find(|c| c.sql_name == sql_name) else {
         return format!("${{{access_expr}}}");
     };
+    let type_name = sql_type.unwrap_or(sql_name);
+    if info.fields.iter().any(|field| names_composite(&field.neutral_type)) {
+        let encode = scythe_backend::naming::to_pascal_case(&scythe_backend::naming::sanitize_for_identifier(sql_name));
+        return format!("${{encode{encode}({access_expr})}}::{type_name}");
+    }
     let fields: Vec<String> = info
         .fields
         .iter()
         .map(|field| {
             let field_access = ts_member_access(access_expr, &to_camel_case(&field.name));
-            pg_bind_expr(&field_access, &field.neutral_type, composites)
+            pg_bind_expr(&field_access, &field.neutral_type, composites, None)
         })
         .collect();
-    let row = format!("ROW({})::{sql_name}", fields.join(", "));
-    format!("${{{access_expr} === null ? sql`NULL::{sql_name}` : sql`{row}`}}")
+    let row = format!("ROW({})::{type_name}", fields.join(", "));
+    format!("${{{access_expr} === null ? sql`NULL::{type_name}` : sql`{row}`}}")
+}
+
+/// Whether a field of `neutral_type` holds composite values, directly or in an array.
+fn names_composite(neutral_type: &str) -> bool {
+    crate::unwrap_containers(neutral_type).starts_with("composite::")
 }
 
 pub struct TypescriptPostgresBackend {
@@ -387,6 +441,56 @@ impl CodegenBackend for TypescriptPostgresBackend {
         &["postgresql", "redshift"]
     }
 
+    fn generate_support_defs(
+        &self,
+        analyzed: &AnalyzedQuery,
+        _columns: &[ResolvedColumn],
+        _params: &[ResolvedParam],
+    ) -> Result<Vec<crate::NestedStructDef>, ScytheError> {
+        // ~keep An encoder calls the encoder of each composite its fields name. A list parameter
+        // needs one, as does a composite that is bound as text.
+        let mut names: Vec<&str> = analyzed
+            .params
+            .iter()
+            .filter_map(|param| {
+                list_params::composite_element(&param.neutral_type).or_else(|| {
+                    let sql_name = param.neutral_type.strip_prefix("composite::")?;
+                    let composite = analyzed.composites.iter().find(|c| c.sql_name == sql_name)?;
+                    composite
+                        .fields
+                        .iter()
+                        .any(|field| names_composite(&field.neutral_type))
+                        .then_some(sql_name)
+                })
+            })
+            .collect();
+        let mut defs = Vec::new();
+        let mut index = 0;
+        while let Some(&sql_name) = names.get(index) {
+            index += 1;
+            if names[..index - 1].contains(&sql_name) {
+                continue;
+            }
+            let Some(composite) = analyzed.composites.iter().find(|c| c.sql_name == sql_name) else {
+                continue;
+            };
+            names.extend(
+                composite
+                    .fields
+                    .iter()
+                    .filter_map(|field| crate::unwrap_containers(&field.neutral_type).strip_prefix("composite::")),
+            );
+            defs.push(crate::NestedStructDef {
+                name: format!(
+                    "encode{}",
+                    composite_type_name(&composite.sql_name, &self.manifest.naming)
+                ),
+                code: ts_encode_composite_helper(composite, &self.manifest.naming, self.js_mode),
+            });
+        }
+        Ok(defs)
+    }
+
     fn file_header(&self) -> String {
         // ~keep See `TypescriptPgBackend::file_header` for why `.js` output needs
         // no import at all: the driver type goes straight into the JSDoc
@@ -468,7 +572,10 @@ impl CodegenBackend for TypescriptPostgresBackend {
         let sql_template = super::rewrite_placeholders(&sql_clean, self.sql_dialect(), |n| {
             param_map.get(&n).map_or_else(
                 || "${?}".to_string(),
-                |rp| pg_bind_expr(&rp.field_name, &rp.neutral_type, &analyzed.composites),
+                |rp| {
+                    let sql_type = sql_type_at(analyzed, n);
+                    pg_bind_expr(&rp.field_name, &rp.neutral_type, &analyzed.composites, sql_type)
+                },
             )
         });
 
@@ -600,7 +707,7 @@ impl CodegenBackend for TypescriptPostgresBackend {
                     write_fn_sig(&mut out, &batch_fn_name, &batch_sig_params, "Promise<void>");
                     let _ = writeln!(out, "\tawait sql.begin(async (tx) => {{");
                     let _ = writeln!(out, "\t\tfor (const item of items) {{");
-                    let batch_sql = batch_item_sql(&sql_clean, &param_map, &analyzed.composites);
+                    let batch_sql = batch_item_sql(&sql_clean, &param_map, analyzed);
                     let _ = writeln!(out, "\t\t\tawait tx`");
                     let _ = writeln!(out, "    {}", batch_sql);
                     let _ = writeln!(out, "  `;");
@@ -620,7 +727,7 @@ impl CodegenBackend for TypescriptPostgresBackend {
                     write_fn_sig(&mut out, &batch_fn_name, &batch_sig_params, "Promise<void>");
                     let _ = writeln!(out, "\tawait sql.begin(async (tx) => {{");
                     let _ = writeln!(out, "\t\tfor (const item of items) {{");
-                    let batch_sql = batch_item_sql_single(&sql_clean, &params[0], &analyzed.composites);
+                    let batch_sql = batch_item_sql_single(&sql_clean, &params[0], analyzed);
                     let _ = writeln!(out, "\t\t\tawait tx`");
                     let _ = writeln!(out, "    {}", batch_sql);
                     let _ = writeln!(out, "  `;");
@@ -772,7 +879,10 @@ impl CodegenBackend for TypescriptPostgresBackend {
         let sql_template = super::rewrite_placeholders(&sql_clean, self.sql_dialect(), |n| {
             param_map.get(&n).map_or_else(
                 || "${?}".to_string(),
-                |rp| pg_bind_expr(&rp.field_name, &rp.neutral_type, &analyzed.composites),
+                |rp| {
+                    let sql_type = sql_type_at(analyzed, n);
+                    pg_bind_expr(&rp.field_name, &rp.neutral_type, &analyzed.composites, sql_type)
+                },
             )
         });
 
@@ -834,6 +944,7 @@ impl CodegenBackend for TypescriptPostgresBackend {
         let _ = writeln!(out, "export enum {} {{", type_name);
         for value in &enum_info.values {
             let variant = enum_variant_name(value, &self.manifest.naming);
+            let value = super::typescript_common::escape_ts_double_quoted_literal(value);
             let _ = writeln!(out, "\t{} = \"{}\",", variant, value);
         }
         let _ = write!(out, "}}");
@@ -1025,7 +1136,10 @@ impl TypescriptPostgresBackend {
         let sql_template = super::rewrite_placeholders(&sql_clean, self.sql_dialect(), |n| {
             param_map.get(&n).map_or_else(
                 || "${?}".to_string(),
-                |rp| pg_bind_expr(&rp.field_name, &rp.neutral_type, &analyzed.composites),
+                |rp| {
+                    let sql_type = sql_type_at(analyzed, n);
+                    pg_bind_expr(&rp.field_name, &rp.neutral_type, &analyzed.composites, sql_type)
+                },
             )
         });
 
@@ -1164,7 +1278,7 @@ impl TypescriptPostgresBackend {
                     let _ = writeln!(out, "{}", js_fn_signature_line(true, &batch_fn_name, &batch_sig_params));
                     let _ = writeln!(out, "\tawait sql.begin(async (tx) => {{");
                     let _ = writeln!(out, "\t\tfor (const item of items) {{");
-                    let batch_sql = batch_item_sql(&sql_clean, &param_map, &analyzed.composites);
+                    let batch_sql = batch_item_sql(&sql_clean, &param_map, analyzed);
                     let _ = writeln!(out, "\t\t\tawait tx`");
                     let _ = writeln!(out, "    {}", batch_sql);
                     let _ = writeln!(out, "  `;");
@@ -1188,7 +1302,7 @@ impl TypescriptPostgresBackend {
                     let _ = writeln!(out, "{}", js_fn_signature_line(true, &batch_fn_name, &batch_sig_params));
                     let _ = writeln!(out, "\tawait sql.begin(async (tx) => {{");
                     let _ = writeln!(out, "\t\tfor (const item of items) {{");
-                    let batch_sql = batch_item_sql_single(&sql_clean, &params[0], &analyzed.composites);
+                    let batch_sql = batch_item_sql_single(&sql_clean, &params[0], analyzed);
                     let _ = writeln!(out, "\t\t\tawait tx`");
                     let _ = writeln!(out, "    {}", batch_sql);
                     let _ = writeln!(out, "  `;");
@@ -1261,7 +1375,10 @@ impl TypescriptPostgresBackend {
         let sql_template = super::rewrite_placeholders(&sql_clean, self.sql_dialect(), |n| {
             param_map.get(&n).map_or_else(
                 || "${?}".to_string(),
-                |rp| pg_bind_expr(&rp.field_name, &rp.neutral_type, &analyzed.composites),
+                |rp| {
+                    let sql_type = sql_type_at(analyzed, n);
+                    pg_bind_expr(&rp.field_name, &rp.neutral_type, &analyzed.composites, sql_type)
+                },
             )
         });
 
@@ -1826,9 +1943,12 @@ mod tests {
             ],
         }];
 
-        assert_eq!(pg_bind_expr("metadata", "json", &composites), "${sql.json(metadata)}");
         assert_eq!(
-            pg_bind_expr("home_address", "composite::address", &composites),
+            pg_bind_expr("metadata", "json", &composites, None),
+            "${sql.json(metadata)}"
+        );
+        assert_eq!(
+            pg_bind_expr("home_address", "composite::address", &composites, None),
             "${home_address === null ? sql`NULL::address` : sql`ROW(${home_address.street}, ${sql.json(home_address.metadata)})::address`}"
         );
     }

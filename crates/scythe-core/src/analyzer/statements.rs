@@ -1,10 +1,12 @@
 use sqlparser::ast::{self, Expr, ObjectName, SelectItem, SetExpr, Statement};
 
+use crate::catalog::Catalog;
 use crate::dialect::SqlDialect;
 use crate::errors::{ErrorCode, ScytheError};
 
 use super::expressions::shared_internal_type;
 use super::helpers::*;
+use super::params::filtering_placeholders;
 use super::placeholders::{expr_has_placeholder, expr_numbered_placeholders};
 use super::type_conversion::datatype_to_neutral;
 use super::types::*;
@@ -34,7 +36,7 @@ fn names_whole_row_source(expr: &Expr, scope: &Scope) -> bool {
 
 /// A column a `RETURNING` wildcard expands to. Built like a `SELECT` wildcard
 /// column so a column of an outer-joined `FROM` source stays nullable.
-fn returning_wildcard_column(source: &ScopeSource, col: &ScopeColumn) -> AnalyzedColumn {
+fn returning_wildcard_column(source: &ScopeSource, col: &ScopeColumn, item_index: usize) -> AnalyzedColumn {
     let mut column = AnalyzedColumn::from_type_info(
         col.name.clone(),
         TypeInfo::from_scope_column(
@@ -45,10 +47,75 @@ fn returning_wildcard_column(source: &ScopeSource, col: &ScopeColumn) -> Analyze
             source.nullable_from_join,
             &source.table_name,
             col.untyped_literal,
-        ),
+        )
+        .with_database_not_null(col.database_not_null),
     );
     column.quoted = col.quoted;
+    column.shadows_input = true;
+    column.origin.wildcard = Some((item_index, source.alias.clone()));
+    label_column(&mut column, col.label.as_deref());
     column
+}
+
+/// Record the name the database gives `column` when `written` differs from it only in case:
+/// MySQL and SQLite keep the case, and generated code reads the lowercase name.
+fn label_column(column: &mut AnalyzedColumn, written: Option<&str>) {
+    if let Some(written) = written
+        && written != column.name
+        && written.eq_ignore_ascii_case(&column.name)
+    {
+        column.origin.renamed_from = Some(written.to_string());
+    }
+}
+
+/// The name MySQL or SQLite gives the unaliased column reference `expr`: MySQL the one the query
+/// writes, SQLite the one the schema declares.
+fn reference_label(dialect: SqlDialect, expr: &Expr, scope: &Scope) -> Option<String> {
+    let (qualifier, ident) = match expr {
+        Expr::Identifier(ident) => (None, ident),
+        Expr::CompoundIdentifier(parts) => (parts.iter().rev().nth(1), parts.last()?),
+        _ => return None,
+    };
+    match dialect {
+        SqlDialect::MySQL => Some(ident.value.clone()),
+        SqlDialect::SQLite => {
+            let qualifier = qualifier.map(|part| part.value.to_lowercase());
+            let name = &ident.value;
+            scope
+                .sources
+                .iter()
+                .filter(|source| {
+                    qualifier
+                        .as_ref()
+                        .is_none_or(|q| source.alias == *q || source.table_name == *q)
+                })
+                .flat_map(|source| &source.columns)
+                .find(|column| column.name.eq_ignore_ascii_case(name))
+                .map(|column| column.label.clone().unwrap_or_else(|| column.name.clone()))
+        }
+        _ => None,
+    }
+}
+
+/// The name MySQL or SQLite gives a column aliased `alias`.
+fn alias_label(dialect: SqlDialect, alias: &ast::Ident) -> Option<&str> {
+    matches!(dialect, SqlDialect::MySQL | SqlDialect::SQLite).then_some(alias.value.as_str())
+}
+
+/// Suffix result columns that share a name, keeping the name the database has.
+fn disambiguate_columns(columns: &mut [AnalyzedColumn]) {
+    let written: Vec<String> = columns.iter().map(|column| column.name.clone()).collect();
+    disambiguate_duplicate_names(
+        columns
+            .iter_mut()
+            .filter(|col| col.name != UNNAMED_COLUMN)
+            .map(|col| &mut col.name),
+    );
+    for (column, name) in columns.iter_mut().zip(written) {
+        if column.name != name {
+            column.origin.renamed_from.get_or_insert(name);
+        }
+    }
 }
 
 /// Overwrite a CTE body's inferred output column names with the CTE's explicit
@@ -71,8 +138,34 @@ fn apply_cte_alias_columns(
     }
     for (col, alias) in cols.iter_mut().zip(&cte_alias.columns) {
         col.name = alias.name.value.to_lowercase();
+        col.origin.renamed_from = (col.name != alias.name.value).then(|| alias.name.value.clone());
     }
     Ok(cols)
+}
+
+/// The clauses in which a dialect lets a query name its own output columns.
+struct AliasVisibility {
+    in_select_list: bool,
+    in_where: bool,
+    in_having: bool,
+    in_order_expressions: bool,
+}
+
+impl AliasVisibility {
+    fn of(catalog: &Catalog) -> Self {
+        let dialect = catalog.dialect();
+        let engine = catalog.engine().unwrap_or_default();
+        let snowflake = dialect == SqlDialect::Snowflake;
+        let duckdb = engine == "duckdb";
+        let sqlite = dialect == SqlDialect::SQLite;
+        let mysql = dialect == SqlDialect::MySQL;
+        Self {
+            in_select_list: snowflake || duckdb || engine == "redshift",
+            in_where: snowflake || duckdb || sqlite,
+            in_having: snowflake || duckdb || sqlite || mysql,
+            in_order_expressions: snowflake || duckdb || sqlite || mysql,
+        }
+    }
 }
 
 /// The expression a select item projects, when it projects one.
@@ -106,6 +199,7 @@ impl<'a> Analyzer<'a> {
         &mut self,
         stmt: &Statement,
     ) -> Result<(Vec<AnalyzedColumn>, Vec<ParamInfo>), ScytheError> {
+        self.filtering_params = filtering_placeholders(stmt);
         match stmt {
             Statement::Query(query) => {
                 let cols = self.analyze_query(query)?;
@@ -171,6 +265,13 @@ impl<'a> Analyzer<'a> {
             return Err(self.nested_errors.remove(0));
         }
         reject_unresolved_columns(columns)
+    }
+
+    fn show_aliases(&mut self, columns: &[AnalyzedColumn]) {
+        self.visible_aliases.extend(columns.iter().map(|column| {
+            let ti = TypeInfo::new(column.neutral_type.clone(), column.nullable);
+            (column.name.clone(), ti)
+        }));
     }
 
     pub(super) fn analyze_query(&mut self, query: &ast::Query) -> Result<Vec<AnalyzedColumn>, ScytheError> {
@@ -239,9 +340,14 @@ impl<'a> Analyzer<'a> {
         if let Some(order_by) = &query.order_by
             && let ast::OrderByKind::Expressions(orderings) = &order_by.kind
         {
+            let outer_aliases = self.visible_aliases.len();
+            if AliasVisibility::of(self.catalog).in_order_expressions {
+                self.show_aliases(&result);
+            }
             for ordering in orderings.iter().filter(|o| expr_has_placeholder(&o.expr)) {
                 self.collect_params_from_where(&ordering.expr, &order_scope);
             }
+            self.visible_aliases.truncate(outer_aliases);
         }
 
         self.collect_row_count_params(query);
@@ -318,18 +424,32 @@ impl<'a> Analyzer<'a> {
                             // kinds (CLOB/NCLOB/BLOB/BFILE) that need non-default handling.
                             // Only fall back to the widened neutral type when the sides
                             // genuinely disagree on the source type.
-                            let sql_type = if let Some(internal) = union_internal_type(lc, &right_cols[i]) {
+                            let mut sql_type = if let Some(internal) = union_internal_type(lc, &right_cols[i]) {
                                 internal
                             } else if lc.sql_type == right_cols[i].sql_type {
                                 lc.sql_type.clone()
                             } else {
                                 widened_type.clone()
                             };
+                            let mut widened_type = widened_type;
+                            let arm = |column: &AnalyzedColumn| {
+                                let mut ti = TypeInfo::new(column.neutral_type.clone(), column.nullable);
+                                ti.sql_type = Some(column.sql_type.clone());
+                                ti
+                            };
+                            if let Some(choice) = self.mysql_integer_choice(&[arm(lc), arm(&right_cols[i])]) {
+                                sql_type = choice.sql_type.unwrap_or_else(|| choice.neutral_type.clone());
+                                widened_type = choice.neutral_type;
+                            }
                             AnalyzedColumn {
                                 name: lc.name.clone(),
                                 sql_type,
                                 neutral_type: widened_type,
                                 nullable: lc.nullable || right_cols[i].nullable,
+                                // No set operation column has a constraint of its own.
+                                inferred_not_null: !(lc.nullable || right_cols[i].nullable),
+                                shadows_input: lc.shadows_input,
+                                origin: lc.origin.clone(),
                                 // ~keep Both arms untyped means nothing resolved this column --
                                 // survive the taint so `analyze()` still rejects it. Either
                                 // arm supplying a real type must clear it, or a NULL arm a
@@ -522,20 +642,31 @@ impl<'a> Analyzer<'a> {
         // order they are written in, so a `$N` used in several places takes its name
         // and type from its first use. A bare `?` is numbered by source position and
         // does not depend on this order.
+        let visibility = AliasVisibility::of(self.catalog);
+        let outer_aliases = self.visible_aliases.len();
         let mut columns = Vec::new();
-        for item in &select.projection {
+        for (item_index, item) in select.projection.iter().enumerate() {
+            // A later item may name an earlier one where aliases are lateral.
+            if visibility.in_select_list {
+                self.show_aliases(&columns);
+            }
             match item {
                 SelectItem::UnnamedExpr(expr) => {
                     let ti = self.analyze_projected_expr(expr, &scope);
                     let name = expr_to_name(expr);
                     let mut column = AnalyzedColumn::from_type_info(name, ti);
                     column.quoted = expr_is_quoted(expr);
+                    label_column(
+                        &mut column,
+                        reference_label(self.catalog.dialect(), expr, &scope).as_deref(),
+                    );
                     columns.push(column);
                 }
                 SelectItem::ExprWithAlias { expr, alias } => {
                     let ti = self.analyze_projected_expr(expr, &scope);
                     let mut column = AnalyzedColumn::from_type_info(quoted_sql_name(alias), ti);
                     column.quoted = alias.quote_style.is_some();
+                    label_column(&mut column, alias_label(self.catalog.dialect(), alias));
                     columns.push(column);
                 }
                 SelectItem::ExprWithAliases { expr, aliases } => {
@@ -559,9 +690,12 @@ impl<'a> Analyzer<'a> {
                                     source.nullable_from_join,
                                     &source.table_name,
                                     col.untyped_literal,
-                                ),
+                                )
+                                .with_database_not_null(col.database_not_null),
                             );
                             column.quoted = col.quoted;
+                            column.origin.wildcard = Some((item_index, source.alias.clone()));
+                            label_column(&mut column, col.label.as_deref());
                             columns.push(column);
                         }
                     }
@@ -586,9 +720,12 @@ impl<'a> Analyzer<'a> {
                                         source.nullable_from_join,
                                         &source.table_name,
                                         col.untyped_literal,
-                                    ),
+                                    )
+                                    .with_database_not_null(col.database_not_null),
                                 );
                                 column.quoted = col.quoted;
+                                column.origin.wildcard = Some((item_index, source.alias.clone()));
+                                label_column(&mut column, col.label.as_deref());
                                 columns.push(column);
                             }
                         }
@@ -597,13 +734,26 @@ impl<'a> Analyzer<'a> {
             }
         }
 
+        // SQLite treats an `ON` predicate like the `WHERE` clause.
+        self.visible_aliases.truncate(outer_aliases);
+        if self.catalog.dialect() == SqlDialect::SQLite {
+            self.show_aliases(&columns);
+        }
         self.collect_join_condition_params(&joins, &scope, 0);
 
         if let Some(ref selection) = select.selection {
+            self.visible_aliases.truncate(outer_aliases);
+            if visibility.in_where {
+                self.show_aliases(&columns);
+            }
             self.collect_params_from_where(selection, &scope);
         }
 
         if let Some(ref having) = select.having {
+            self.visible_aliases.truncate(outer_aliases);
+            if visibility.in_having {
+                self.show_aliases(&columns);
+            }
             self.collect_params_from_where(having, &scope);
         }
 
@@ -616,12 +766,16 @@ impl<'a> Analyzer<'a> {
         // `WHERE id = $1 OR id = $2` (#175). Unnamed columns are excluded --
         // a projection of bare literals yields several of them by design, and
         // a CTE alias list replaces them later when one exists.
-        disambiguate_duplicate_names(
-            columns
-                .iter_mut()
-                .filter(|col| col.name != UNNAMED_COLUMN)
-                .map(|col| &mut col.name),
-        );
+        disambiguate_columns(&mut columns);
+        for column in &mut columns {
+            column.shadows_input = scope.sources.iter().any(|source| {
+                source
+                    .columns
+                    .iter()
+                    .any(|input| names_match(self.catalog.dialect(), &input.name, &column.name))
+            });
+        }
+        self.visible_aliases.truncate(outer_aliases);
 
         Ok((columns, scope))
     }
@@ -644,13 +798,9 @@ impl<'a> Analyzer<'a> {
         let target_cols: Vec<String> = insert
             .columns
             .iter()
-            .map(|name| object_name_to_string(name).to_lowercase())
+            .filter_map(|name| name.0.last().and_then(|part| part.as_ident()))
+            .map(quoted_sql_name)
             .collect();
-
-        if let Some(ref source) = insert.source {
-            self.collect_insert_params(&table_name, &target_cols, &source.body)?;
-            self.collect_row_count_params(source);
-        }
 
         let do_update = match &insert.on {
             Some(ast::OnInsert::OnConflict(oc)) => match &oc.action {
@@ -664,6 +814,20 @@ impl<'a> Analyzer<'a> {
         } else {
             None
         };
+
+        // ~keep The first name of a placeholder wins: one written as is by the
+        // source, then by a conflict assignment, both before any expression
+        // that reads it.
+        if let Some(ref source) = insert.source {
+            self.name_inserted_params(&table_name, &target_cols, &source.body);
+        }
+        if let (Some(do_update), Some(scope)) = (do_update, &scope) {
+            self.name_assigned_params(&do_update.assignments, scope, &table_name)?;
+        }
+        if let Some(ref source) = insert.source {
+            self.collect_insert_params(&table_name, &target_cols, &source.body)?;
+            self.collect_row_count_params(source);
+        }
 
         if let (Some(do_update), Some(scope)) = (do_update, &scope) {
             for assign in &do_update.assignments {
@@ -680,7 +844,14 @@ impl<'a> Analyzer<'a> {
             let excluded = self.scope_with_alias(&table_name, Some(&ast::Ident::new(EXCLUDED_ALIAS)))?;
             self.reject_unknown_assignment_columns(&do_update.assignments, scope, Some(&excluded))?;
             if let Some(ref selection) = do_update.selection {
-                self.collect_params_from_where(selection, scope);
+                // `excluded` is visible here by its name only.
+                let mut both = scope.clone();
+                both.sources.extend(excluded.sources.into_iter().map(|mut source| {
+                    source.table_name = EXCLUDED_ALIAS.to_string();
+                    source.qualified_only = true;
+                    source
+                }));
+                self.collect_params_from_where(selection, &both);
             }
         }
 
@@ -690,6 +861,46 @@ impl<'a> Analyzer<'a> {
         };
 
         Ok((columns, self.params.clone()))
+    }
+
+    // Name the placeholders `assignments` write as is after their columns,
+    // before any expression that reads them can name them.
+    fn name_assigned_params(
+        &mut self,
+        assignments: &[ast::Assignment],
+        scope: &Scope,
+        table_name: &str,
+    ) -> Result<(), ScytheError> {
+        for assign in assignments {
+            for (_, column, value) in assigned_values(assign, scope, table_name)? {
+                self.name_written_param(value, &column);
+            }
+        }
+        Ok(())
+    }
+
+    // Name the placeholders `source` inserts as is after their columns.
+    fn name_inserted_params(&mut self, table_name: &str, target_cols: &[String], source: &SetExpr) {
+        let effective_cols = self.insert_target_columns(table_name, target_cols);
+        let written: Vec<(&Expr, &str)> = match source {
+            SetExpr::Values(values) => values
+                .rows
+                .iter()
+                .flat_map(|row| row.iter().zip(&effective_cols))
+                .filter_map(|(expr, column)| Some((expr, column.as_ref()?.0.as_str())))
+                .collect(),
+            SetExpr::Select(select) => select
+                .projection
+                .iter()
+                .take_while(|item| !is_wildcard_item(item))
+                .zip(&effective_cols)
+                .filter_map(|(item, column)| Some((projected_expr(item)?, column.as_ref()?.0.as_str())))
+                .collect(),
+            _ => Vec::new(),
+        };
+        for (expr, column) in written {
+            self.name_written_param(expr, column);
+        }
     }
 
     fn collect_insert_params(
@@ -770,15 +981,7 @@ impl<'a> Analyzer<'a> {
     /// `table_name` that the column's type cannot read (`VALUES ('abc')` into a
     /// `bigint`, `SET flag = 'maybe'`). See [`Self::report_invalid_literal`].
     fn report_invalid_column_literal(&mut self, table_name: &str, column: &str, value: &Expr) {
-        let Some(table) = self.catalog.get_table(table_name) else {
-            return;
-        };
-        let Some(sql_type) = table
-            .columns
-            .iter()
-            .find(|c| c.name == column)
-            .map(|c| c.sql_type.clone())
-        else {
+        let Some(sql_type) = self.column_sql_type(table_name, column) else {
             return;
         };
         self.report_invalid_literal_for_type(value, &sql_type);
@@ -828,12 +1031,25 @@ impl<'a> Analyzer<'a> {
         let mut joins = Vec::new();
         if let Some(ast::UpdateTableFromKind::BeforeSet(tables) | ast::UpdateTableFromKind::AfterSet(tables)) = from {
             let from_scope = self.build_from_scope(tables)?;
+            // SQL Server reads a target that `FROM` lists again as that instance,
+            // so its bare column names are not ambiguous.
+            if self.catalog.dialect() == SqlDialect::MsSql
+                && let Some(target) = scope.sources.first_mut()
+                && from_scope
+                    .scope
+                    .sources
+                    .iter()
+                    .any(|source| source.table_name.eq_ignore_ascii_case(&target.table_name))
+            {
+                target.qualified_only = true;
+            }
             scope.sources.extend(from_scope.scope.sources);
             joins = from_scope.joins;
         }
 
         // Placeholders bind in source order: the target's joins, then SET, then WHERE.
         self.collect_join_condition_params(&target_joins, &scope, 0);
+        self.name_assigned_params(assignments, &scope, &table_name)?;
         for assign in assignments {
             for (target_table, column, value) in assigned_values(assign, &scope, &table_name)? {
                 if let Some(col_type) = self.get_column_type(target_table, &column) {
@@ -954,19 +1170,24 @@ impl<'a> Analyzer<'a> {
     ) -> Result<Vec<AnalyzedColumn>, ScytheError> {
         let mut columns = Vec::new();
 
-        for item in returning {
+        for (item_index, item) in returning.iter().enumerate() {
             match item {
                 SelectItem::UnnamedExpr(expr) => {
                     let ti = self.infer_expr_type(expr, scope);
                     let name = expr_to_name(expr);
                     let mut column = AnalyzedColumn::from_type_info(name, ti);
                     column.quoted = expr_is_quoted(expr);
+                    label_column(
+                        &mut column,
+                        reference_label(self.catalog.dialect(), expr, scope).as_deref(),
+                    );
                     columns.push(column);
                 }
                 SelectItem::ExprWithAlias { expr, alias } => {
                     let ti = self.infer_expr_type(expr, scope);
                     let mut column = AnalyzedColumn::from_type_info(quoted_sql_name(alias), ti);
                     column.quoted = alias.quote_style.is_some();
+                    label_column(&mut column, alias_label(self.catalog.dialect(), alias));
                     columns.push(column);
                 }
                 SelectItem::ExprWithAliases { expr, aliases } => {
@@ -979,7 +1200,12 @@ impl<'a> Analyzer<'a> {
                 }
                 SelectItem::Wildcard(_) => {
                     for source in &scope.sources {
-                        columns.extend(source.columns.iter().map(|col| returning_wildcard_column(source, col)));
+                        columns.extend(
+                            source
+                                .columns
+                                .iter()
+                                .map(|col| returning_wildcard_column(source, col, item_index)),
+                        );
                     }
                 }
                 SelectItem::QualifiedWildcard(kind, _) => {
@@ -991,7 +1217,12 @@ impl<'a> Analyzer<'a> {
                     };
                     for source in &scope.sources {
                         if source.alias == qualifier || source.table_name == qualifier {
-                            columns.extend(source.columns.iter().map(|col| returning_wildcard_column(source, col)));
+                            columns.extend(
+                                source
+                                    .columns
+                                    .iter()
+                                    .map(|col| returning_wildcard_column(source, col, item_index)),
+                            );
                         }
                     }
                 }
@@ -1006,12 +1237,7 @@ impl<'a> Analyzer<'a> {
         // column (#173).
         self.apply_type_overrides(&mut columns);
         self.reject_unresolved_output(&columns)?;
-        disambiguate_duplicate_names(
-            columns
-                .iter_mut()
-                .filter(|col| col.name != UNNAMED_COLUMN)
-                .map(|col| &mut col.name),
-        );
+        disambiguate_columns(&mut columns);
 
         Ok(columns)
     }

@@ -10,6 +10,7 @@ use scythe_core::parser::QueryCommand;
 use crate::GeneratedCode;
 use crate::backend_options::reject_unknown_options;
 use crate::backend_trait::{CodegenBackend, GroupedQueryFn, ResolvedColumn, ResolvedParam};
+use crate::backends::list_params;
 use crate::backends::php_common::{
     RECORD_NOT_FOUND_EXCEPTION_CLASS, nested_json_column_expr, param_docblock_type,
     record_not_found_exception_class_def, write_promoted_property,
@@ -19,10 +20,24 @@ const DEFAULT_MANIFEST_PG: &str = include_str!("../../manifests/php-amphp.toml")
 const DEFAULT_MANIFEST_MYSQL: &str = include_str!("../../manifests/php-amphp.mysql.toml");
 
 fn php_param_value(param: &ResolvedParam, raw: &str) -> String {
-    if param.neutral_type.starts_with("composite::") {
-        format!("{raw}?->toPgText()")
+    if list_params::composite_element(&param.neutral_type).is_some() {
+        let element_access = if list_params::elements_nullable(&param.neutral_type) {
+            "?->"
+        } else {
+            "->"
+        };
+        let values = format!("array_map(static fn ($v) => $v{element_access}toPgText(), {raw})");
+        if param.nullable {
+            format!("{raw} === null ? null : {values}")
+        } else {
+            values
+        }
+    } else if param.neutral_type.starts_with("composite::") {
+        let access = if param.nullable { "?->" } else { "->" };
+        format!("{raw}{access}toPgText()")
     } else if param.neutral_type.starts_with("enum::") {
-        format!("{raw}->value")
+        let access = if param.nullable { "?->" } else { "->" };
+        format!("{raw}{access}value")
     } else {
         raw.to_string()
     }
@@ -320,14 +335,23 @@ impl CodegenBackend for PhpAmphpBackend {
             &analyzed.optional_params,
             &analyzed.params,
         )?;
-        let (rewritten_sql, occurrences) = super::rewrite_placeholders_indexed(&cleaned_sql, dialect, |position| {
+        let (rewritten_sql, occurrences) = super::rewrite_casted_placeholders(&cleaned_sql, dialect, |position| {
             let placeholder = "?".to_string();
             let param = super::resolved_param_for_position(&analyzed.params, params, position);
             if self.engine == "postgresql" {
+                if let Some(composite) = list_params::composite_element(&param.neutral_type) {
+                    let name = super::cast_type_name(&analyzed.params, position, composite);
+                    return format!("?{}", list_params::text_array_cast(name));
+                }
                 param
                     .neutral_type
                     .strip_prefix("composite::")
-                    .map_or(placeholder.clone(), |sql_type| format!("?::text::{sql_type}"))
+                    .map_or(placeholder.clone(), |sql_type| {
+                        format!(
+                            "?::text::{}",
+                            super::cast_type_name(&analyzed.params, position, sql_type)
+                        )
+                    })
             } else {
                 placeholder
             }
@@ -541,13 +565,22 @@ impl CodegenBackend for PhpAmphpBackend {
             &analyzed.optional_params,
             &analyzed.params,
         )?;
-        let (rewritten_sql, occurrences) = super::rewrite_placeholders_indexed(&cleaned_sql, dialect, |position| {
+        let (rewritten_sql, occurrences) = super::rewrite_casted_placeholders(&cleaned_sql, dialect, |position| {
             let param = super::resolved_param_for_position(&analyzed.params, params, position);
             if self.engine == "postgresql" {
-                param
-                    .neutral_type
-                    .strip_prefix("composite::")
-                    .map_or_else(|| "?".to_string(), |sql_type| format!("?::text::{sql_type}"))
+                if let Some(composite) = list_params::composite_element(&param.neutral_type) {
+                    let name = super::cast_type_name(&analyzed.params, position, composite);
+                    return format!("?{}", list_params::text_array_cast(name));
+                }
+                param.neutral_type.strip_prefix("composite::").map_or_else(
+                    || "?".to_string(),
+                    |sql_type| {
+                        format!(
+                            "?::text::{}",
+                            super::cast_type_name(&analyzed.params, position, sql_type)
+                        )
+                    },
+                )
             } else {
                 "?".to_string()
             }
@@ -651,6 +684,7 @@ impl CodegenBackend for PhpAmphpBackend {
         let _ = writeln!(out, "enum {}: string {{", type_name);
         for value in &enum_info.values {
             let variant = enum_variant_name(value, &self.manifest.naming);
+            let value = crate::sql_literal::escape_kotlin_string(value);
             let _ = writeln!(out, "    case {} = \"{}\";", variant, value);
         }
         let _ = write!(out, "}}");

@@ -578,3 +578,11 @@ mapping: `BIGINT` is `string` by default (see the `bigint` option), `DATE` is a 
 `JSON`/`JSONB` is `unknown` (it can be an object, array, or scalar; use `@json` for a typed
 object), and `TIMESTAMPTZ` is a `Date`. `NUMERIC` stays a `string` because node-postgres does not
 parse it.
+
+Two PostgreSQL results do not have their declared type at runtime:
+
+- node-postgres returns an array of an enum or of `citext` as one string (`{a,b}`), though `typescript-pg` and
+  `typescript-kysely` declare an array. Cast the column in the query (`tags::text[] AS tags`) or register a parser
+  for the array type with `pg.types.setTypeParser`.
+- `typescript-postgres` and `typescript-kysely` declare `BIGINT` (and `count(*)`) as `number`, but postgres.js and
+  node-postgres return it as a string. Cast it (`count(*)::int`) or configure the driver's parser.

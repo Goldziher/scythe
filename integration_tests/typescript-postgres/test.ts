@@ -8,6 +8,14 @@ import {
 	deleteOrdersByUser,
 	deleteUser,
 	getUserProfile,
+	encodeBigintList,
+	encodeNullableBigintList,
+	encodeNullableStatusList,
+	encodeStatusList,
+	encodeTextList,
+	encodeUuidList,
+	listUserIdsByIds,
+	listUserIdsByStatuses,
 	roundTripUserAddress,
 	getUserAsJson,
 	getUsersAsJson,
@@ -325,6 +333,34 @@ async function main(): Promise<void> {
 		const roundTrippedNull = await roundTripUserAddress(sql, null);
 		assert(roundTrippedNull.address === null, "RoundTripUserAddress", "expected null composite");
 		pass("RoundTripUserAddress", "RoundTripUserAddress (escaped fields + null)");
+
+		const statuses = [UserStatus.Active, UserStatus.Banned];
+		const userIds = (await listUserIdsByStatuses(sql, [...statuses])).map((row) => row.id);
+		const byIds = (await listUserIdsByIds(sql, userIds)).map((row) => row.id);
+		assert(
+			userIds.length > 0 && JSON.stringify(userIds) === JSON.stringify(byIds),
+			"ListParams",
+			`filter mismatch: ${JSON.stringify(userIds)} vs ${JSON.stringify(byIds)}`,
+		);
+		assert((await listUserIdsByIds(sql, [])).length === 0, "ListParams", "empty list matched rows");
+		const listCases: ReadonlyArray<readonly [{ encoded: string | null } | null, string]> = [
+			[await encodeBigintList(sql, [1, -2, Number.MAX_SAFE_INTEGER]), "[1, -2, 9007199254740991]"],
+			[
+				await encodeTextList(sql, ['a"b', "c\\d", "e,f", "{g}", "NULL", "", " h "]),
+				'["a\\"b", "c\\\\d", "e,f", "{g}", "NULL", "", " h "]',
+			],
+			[
+				await encodeUuidList(sql, ["11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"]),
+				'["11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"]',
+			],
+			[await encodeStatusList(sql, [...statuses]), '["active", "banned"]'],
+			[await encodeNullableStatusList(sql, [statuses[0] ?? null, null]), '["active", null]'],
+			[await encodeNullableBigintList(sql, [null]), "[null]"],
+		];
+		for (const [row, expected] of listCases) {
+			assert(row?.encoded === expected, "ListParams", `expected ${expected}, got ${row?.encoded}`);
+		}
+		pass("ListParams", "ListParams (array parameters)");
 
 		const nestedSingle = await getUserAsJson(sql, presentId);
 		const nestedMany = await getUsersAsJson(sql);

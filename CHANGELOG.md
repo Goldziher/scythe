@@ -30,6 +30,92 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- MySQL and MariaDB: `CAST(x AS SIGNED)` and `CAST(x AS UNSIGNED)` generate instead of failing (#461).
+- MySQL and MariaDB: a `COALESCE`, `IFNULL`, `IF`, `CASE`, `GREATEST`, `LEAST` or `UNION` that mixes signed and
+  unsigned integers is `decimal` on MariaDB, and on MySQL `int64`, or `decimal` where one side is
+  `BIGINT UNSIGNED`. `MIN`, `MAX` and choices among unsigned values only stay unsigned, and `DIV` is an integer
+  whatever its operands are (#461).
+- `rust-sqlx` on MySQL and MariaDB: `MIN`, `MAX` and `COALESCE` of unsigned columns, and nullable `TINYINT` columns,
+  compile (#461).
+- `go-database-sql`, `java-jdbc`, `java-r2dbc`, `kotlin-jdbc`, `kotlin-r2dbc`, `csharp-mysqlconnector`, `php-pdo`
+  and `php-amphp` on MySQL and MariaDB: `UNSIGNED` result columns have types that hold every value (Go `uint16` to
+  `uint64`; Java and Kotlin `int`, `long` and `BigInteger`; C# `ushort`, `uint` and `ulong`; PHP `string` for
+  `BIGINT UNSIGNED`). Field types change. Parameters keep their signed types, except in PHP (#461).
+- `php-pdo` and `php-amphp` on MySQL and MariaDB: parameters compared with or written to a `BIGINT UNSIGNED`, or to
+  an integer-valued `decimal`, are `int|string` instead of `int`, so a value read back as a `string` can be bound
+  again. A `[[sql.type_overrides]]` naming `int64` keeps `int` (#461).
+- `go-database-sql` on MySQL and MariaDB: a `decimal` that only holds integers (`SUM` of integers, or a mix of
+  signed and unsigned ones) is `int64`, not `float64`, which rounded values past 2^53. A value outside `int64` is a
+  scan error. Fields computed from unsigned columns this way are not `uint64` (#461).
+- A parameter compared with such a value is an integer, where it was `decimal`: in Go a `float64` parameter could
+  match, and delete, other rows (#461).
+- An override naming a column's own neutral type is honoured for `UNSIGNED` columns (#461).
+- MySQL, MariaDB and SQLite: a column the database names in another case (`SELECT Name`, `AS Total`, or `*` over a
+  column declared with capitals) is aliased to the name the generated code reads (#461).
+- `SUM` of a `FLOAT` or `REAL` is `float64` on MySQL, MariaDB, SQLite, DuckDB and SQL Server (#461).
+- A window `SUM`, `AVG`, `MIN` or `MAX` is nullable when its argument is, when it has a `FILTER`, or when its frame
+  can leave out the current row. Over a named window (`OVER w`) it is always nullable (#461).
+- SQLite: `/` and `%` by anything but a non-zero literal are nullable, and `ifnull` and `iif` are known (#461).
+- A bare `citext` column is cast with the schema of `CREATE EXTENSION citext SCHEMA ...`. PostgreSQL still compares
+  case-sensitively while that schema is off the `search_path`, since it does not find the `citext` operators (#461).
+- TypeScript composite encoders write array fields as array literals and `timestamp` and `date` values in local time,
+  and `typescript-postgres` binds a composite holding other composites as text, so no inner type is cast by name.
+- PostgreSQL composite parameters compared with `=` or `= ANY(...)` are cast to their type, and lists are converted
+  element by element; several drivers failed at runtime before. A composite whose fields are all NULL no longer
+  disables its `@optional` filter.
+- A PostgreSQL `citext` parameter, `@optional` or not, is cast to `citext`, spelled with the schema the column names,
+  so drivers that declare it as `text` no longer compare case-sensitively or insert it as `text`.
+- A `db_type` override matches a schema-qualified database type (`citext` matches `public.citext`) and the elements of
+  an array of one (`citext[]`). `overrides::find_override` returns `Option<Cow<str>>`.
+- Backends that read a row by column name alias the columns the database names differently: unnamed expressions such
+  as `a || b` or MySQL's `COUNT(*)`, and columns that share a name. Reading them failed at runtime before.
+- `ORDER BY` on the server's name of an aliased expression (`"exists"`, `"substring"`) no longer fails.
+- MySQL and MariaDB: `SUM` of an integer is `decimal`; unsigned arithmetic and bit operators stay unsigned; a `/`,
+  `%`, `DIV` or `MOD` whose divisor is not a non-zero literal is nullable; `IF()` and `IFNULL()` are known; arithmetic
+  on a `BOOLEAN` is an integer.
+- `rust-sqlx` on MySQL and MariaDB: `UNSIGNED` columns and results are `u16`, `u32` and `u64`, and nullable integer
+  literals and arithmetic compile whether the server sends `INT` or `BIGINT`.
+- `rust-sqlx` binds a parameter under the name in its signature (`as_`).
+- `typescript-postgres` casts a composite `@optional` guard once.
+- The migrate runner no longer says a whole file was rolled back when only its open transaction was (MySQL
+  `completion_type=CHAIN`).
+- MySQL and MariaDB integer arithmetic and literals are typed `int64` and integer `/` as `decimal`, as the server
+  returns them, so `rust-sqlx` output compiles. Generated field types change for such columns.
+- `rust-sqlx`: unnamed nullable expressions get a column alias, `SELECT *` is followed through nested derived tables
+  and schema-qualified tables, and `ORDER BY` on a column behind an unnamed expression is no longer rewritten.
+- `python-asyncpg` and `python-psycopg3` import the range type they annotate.
+- PHP backends bind a null enum for `@optional`, and JVM backends bind range parameters.
+- `redshift`: `@optional` JSON parameters are no longer cast to `jsonb`.
+- Queries of one table that reach different composite types no longer fail with a duplicate declaration.
+- `scythe migrate` on MySQL and MariaDB refuses a file that leaves an empty transaction open and no longer refuses
+  one that committed just before the check. The `PROCESS` privilege is no longer used.
+- `rust-sqlx` query functions compile and run for column shapes that failed before (#443): SQLite expression
+  columns, nullable and MySQL enum columns and parameters, PostgreSQL enum arrays, composites and nested-JSON
+  columns, composite parameters, preserved-side columns of an outer join, select lists with several wildcards or
+  two columns of one name, and `INSERT`/`DELETE ... RETURNING` on MariaDB. Every SQLite column is now selected
+  with a type override, so sqlx no longer checks SQLite column types at compile time. MariaDB `RETURNING` rows are
+  read with `sqlx::query`, by position, which is not checked at compile time.
+- `AnalyzedColumn` has a new `origin` field and `ResultColumn` has new `source_name` and `wildcard` fields. Code
+  that builds either struct field by field has to set them.
+- A column that does not exist is reported wherever it is written, not only as a bare column: `SELECT nope::bigint`,
+  `upper(nope)`, `count(nope)` or `WHERE nope = 1` generated code before (#441). An ambiguous column inside such an
+  expression is reported too. Names that are not columns are still accepted: date-part keywords, niladic keywords and
+  pseudo-columns, variables, lambda parameters, columns of a `FROM` function, and output aliases where the dialect
+  allows them.
+- A column merged by `JOIN ... USING` or `NATURAL` is no longer ambiguous.
+- `rust-sqlx` output compiles for a non-null column the database describes as nullable: a cast or other expression,
+  `count(*)`, a view column, a `UNION` column or a `@nonnull` column (#437). The column is selected `AS "name!"`, which
+  expands a `*` that covers one, and an `ORDER BY`, `DISTINCT ON` or `GROUP BY` that named it now gives its position.
+  A MySQL or SQLite reference inside an expression, `HAVING` or SQLite `WHERE`, and a Redshift lateral reference,
+  repeats the aliased expression; where that is not possible generation fails and names the column. Regenerated SQL
+  changes for these queries.
+- `AnalyzedColumn` has new `inferred_not_null` and `shadows_input` fields. Code that builds the struct field by field
+  has to set them (`false`).
+- A parameter that `INSERT ... VALUES` or an `UPDATE`/`DO UPDATE` assignment writes unchanged is named after that column, not after the column of an earlier expression that reads it (#436). Generated parameter names change for such queries.
+- A parameter that a `DO UPDATE` assignment writes unchanged is also named after its column when an earlier `INSERT` expression reads it.
+- A parameter passed to a schema function is no longer `Option` when an `AND`ed condition of the statement's own `WHERE` compares it, since a NULL would match no row (#435). Otherwise a function argument still accepts NULL, also in a query that returns a row without a match: an ungrouped aggregate, `HAVING` or grouping sets. Affects PostgreSQL `$n` placeholders.
+- `scythe audit` no longer reports `SC-PARSE01` for a PostgreSQL trigger whose function takes arguments (`EXECUTE FUNCTION f('a', 1)`) (#434), and a schema with such a `CREATE CONSTRAINT TRIGGER` now loads. sqlparser reads the arguments as data types (apache/datafusion-sqlparser-rs#2446).
+- SC-SEC08 no longer reports a join whose side is a `SELECT` keyed by the whole primary key of one table, or a `SELECT` with no `FROM` that calls functions the schema declares to return a single value (#433). It still reports the join when the key comparison is not an `AND`ed equality with a parameter or literal, the query has an `@optional` parameter, the key is deferrable, a constraint, key column or MySQL `PRIMARY` index of the table or of a partitioned parent was dropped, another table inherits from it, the audited file is a schema or migration file or creates a table, temporary table or view of that name, MySQL compares a numeric key with a string literal, a called function has a set-returning overload, the side is a `FULL JOIN`, an `ORDER BY` may return a set, or the engine is Redshift or Snowflake, which do not enforce keys.
 - A `[lint.rules]` entry that names no rule was silently ignored: a mistyped id left its rule on, and
   `SC-ALLOW01` / `SC-ALLOW02`, whose severity is fixed, could not be switched off. `scythe check`,
   `scythe lint` and `scythe audit` now warn once on stderr, naming the id and the closest known id.
@@ -42,6 +128,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   system columns, and `@optional` on a Redshift `LIMIT` or `OFFSET` is rejected.
 - A rejected `@optional` in a `SET` assignment now names `@nullable` as the annotation to use.
 - A set-returning function called with a column definition list (`jsonb_to_recordset($1::jsonb) AS r(id BIGINT, name TEXT)`, and `json_to_recordset`, `jsonb_to_record`, `json_to_record`) is analyzed with the list as its output columns, in `FROM`, `LATERAL` joins, CTEs and `INSERT ... SELECT`, instead of failing with `UNKNOWN_TABLE` or `UNKNOWN_FUNCTION` (#413). Columns are nullable, as a missing JSON key yields NULL. Only these built-ins (bare or `pg_catalog.`-qualified) qualify; functions declared in the schema keep their declared columns and types, and a misspelled or otherwise qualified name still fails. A declared function that returns `record` or `SETOF record` has no columns of its own, so it takes them from the list too instead of failing with `UNRESOLVED_TYPE`.
+- List parameters work on PostgreSQL for `java-jdbc`, `java-r2dbc`, `kotlin-jdbc`, `kotlin-r2dbc`, `kotlin-exposed`,
+  `ruby-pg` and `php-pdo`, which failed at runtime for every element type (#438). Generated files gain a small array
+  encoder where the driver has none; every element is quoted and escaped. The R2DBC backends cast a list of JSON,
+  network or interval values from `text[]`; `macaddr` lists and other element types they send as strings still need a
+  cast in the query.
+- Lists with NULL-accepting elements now compile on `java-r2dbc`, `kotlin-r2dbc`, `csharp-npgsql` and `rust-sqlx`.
+- `ruby-pg` sends time parameters with their fraction of a second.
+- An enum or composite declared with a quoted name (`"Color"`) is quoted in the casts the generated SQL adds.
+- Enum labels containing quotes or backslashes are escaped in the generated code.
+- `INT[][]` columns compile on `java-jdbc`, `java-r2dbc` and `kotlin-r2dbc`.
+- Lists of enum values also work on `go-pgx`, `csharp-npgsql` and `rust-sqlx`. Their statements cast the placeholder
+  (`$1::text[]::mood[]`), except on `rust-sqlx`, which names the Rust type.
+- An enum or composite used only inside an array is declared in the generated file; before, the code referred to a type
+  it did not define.
+- `java-r2dbc` and `kotlin-r2dbc` `:batch` functions no longer hang with the transaction left open, and do nothing for
+  an empty list or a `count` of zero.
+- `java-r2dbc` and `kotlin-r2dbc` bind `json`, `jsonb`, `inet` and `interval` parameters, and read a NULL enum column as
+  null instead of failing.
+- `csharp-npgsql` binds `null` parameters, nullable enums, `json` and `jsonb` values and lists of them, which failed to
+  compile or at runtime.
+- Lists of composite values work on `go-pgx` and `csharp-npgsql`.
+- `@optional` parameters are typed on `go-pgx` and `csharp-npgsql`, where PostgreSQL rejected the statement.
+- A cast the query already writes after a placeholder is no longer repeated (`::text[]::mood[]::mood[]`).
+- `:grouped` queries compile on `kotlin-r2dbc` and on `kotlin-jdbc` with `extension_functions`, and on the three Kotlin
+  backends also when the child row has no columns.
+- A NULL enum parameter no longer fails on `java-jdbc`, and compiles on `kotlin-jdbc`.
+- `scythe migrate` on SQLite frees its lock file at once, even while another thread of the process is starting a child
+  process.
+- A composite type is declared once per file, ahead of the models and rows that use it, also when a `SELECT *` model
+  and another query reach it (#455). Generated files that declare composites change order.
+- `rust-sqlx`: `:batch` queries with `RETURNING` compile; the rows are fetched and dropped (#455).
+- `rust-sqlx`: a wildcard over a CTE or subquery column that the database has no name for (`a + 1`) compiles, as does a
+  bare `*` whose source is a quoted mixed-case table or alias (#455). The embedded SQL names such columns in the CTE or
+  subquery, and qualifies an expanded wildcard with the table or alias as written.
+- `@optional` placeholders are typed on every backend for PostgreSQL-family engines except DuckDB, not only
+  `typescript-pg`, `go-pgx` and `csharp-npgsql`, so the server no longer rejects the statement (#454). Composite,
+  composite array and range parameters are typed too.
+- `java-jdbc` and `java-r2dbc` declare nullable composite record components as boxed types, so a NULL field no longer
+  throws `NullPointerException` (#454).
+- `java-jdbc`, `kotlin-jdbc` and `kotlin-exposed` bind `json`, `jsonb`, `inet` and `interval` parameters on PostgreSQL,
+  which rejected them as `character varying` (#454). `kotlin-exposed` files declare `PgOtherColumnType` for these and
+  for lists.
 
 ### Changed
 

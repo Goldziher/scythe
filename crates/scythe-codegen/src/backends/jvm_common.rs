@@ -34,9 +34,9 @@ use scythe_backend::manifest::BackendManifest;
 use scythe_backend::types::resolve_type;
 
 use scythe_core::SqlDialect;
-use scythe_core::analyzer::AnalyzedParam;
+use scythe_core::analyzer::{AnalyzedParam, CompositeFieldInfo};
 
-use crate::backend_trait::ResolvedParam;
+use crate::backend_trait::{ResolvedColumn, ResolvedParam};
 
 /// One bind the generated code makes: the zero-based placeholder index and the
 /// parameter whose value goes there.
@@ -93,13 +93,79 @@ pub(crate) fn add_pg_enum_casts(
     is_pg: bool,
 ) -> String {
     if !is_pg
-        || !params
-            .iter()
-            .any(|p| p.neutral_type.starts_with("enum::") || p.neutral_type.starts_with("composite::"))
+        || !params.iter().any(|p| {
+            p.neutral_type.starts_with("enum::")
+                || p.neutral_type.starts_with("composite::")
+                || super::list_params::enum_element(&p.neutral_type).is_some()
+                || r2dbc_text_array_element(&p.neutral_type).is_some()
+        })
     {
         return sql.to_string();
     }
-    super::rewrite_pg_typed_placeholders(sql, analyzed_params, params, true, |position| format!("${position}")).0
+    super::rewrite_pg_typed_placeholders(sql, analyzed_params, params, true, |position| {
+        let param = super::resolved_param_for_position(analyzed_params, params, position);
+        let element = r2dbc_text_array_element(&param.neutral_type);
+        let cast = element.map(|key| {
+            let name = super::cast_type_name(analyzed_params, position, key);
+            super::list_params::text_array_cast(name.strip_suffix("[]").unwrap_or(name))
+        });
+        format!("${position}{}", cast.unwrap_or_default())
+    })
+    .0
+}
+
+/// The child row class of a Kotlin `:grouped` query. A self-join may select no
+/// column of its own for the child, and a `data class` needs at least one.
+pub(crate) fn kotlin_child_class(name: &str, columns: &[ResolvedColumn]) -> String {
+    if columns.is_empty() {
+        return format!("class {name}\n");
+    }
+    let fields: String = columns
+        .iter()
+        .map(|col| format!("    val {}: {},\n", col.field_name, col.full_type))
+        .collect();
+    format!("data class {name}(\n{fields})\n")
+}
+
+/// Whether a PostgreSQL parameter of this type is bound without a type, so the
+/// server takes the column's. The host type is a string, which r2dbc-postgresql
+/// sends as `varchar`, and there is no assignment from that to these.
+pub(crate) fn binds_untyped(neutral_type: &str) -> bool {
+    matches!(neutral_type, "json" | "inet" | "interval") || neutral_type.starts_with("range<")
+}
+
+/// The lambda the Kotlin `toPgArray` helper applies to each element of a list
+/// to get its text.
+pub(crate) fn kotlin_pg_array_element_text(element: &str) -> &'static str {
+    if element.starts_with("enum::") {
+        "{ it.value }"
+    } else if element.starts_with("composite::") {
+        "{ it.toPgText() }"
+    } else if element == "bytes" {
+        r#"{ it.joinToString("", "\\x") { byte -> "%02x".format(byte) } }"#
+    } else {
+        "{ it }"
+    }
+}
+
+/// The type a list an R2DBC statement binds as `String[]` has to be cast to,
+/// other than a list of enums, which [`super::rewrite_pg_typed_placeholders`]
+/// casts itself.
+///
+/// `bytea[]` is among them because r2dbc-postgresql does not escape the `\` of
+/// a `byte[][]` element, so the server stores the hex digits as the bytes.
+/// JSON, network and interval values are Java strings, and the server has no
+/// operator or assignment from `text[]` to their arrays. The names returned
+/// here are the defaults: a declared `json[]`, `cidr[]` or `macaddr[]` is
+/// cast to as written.
+fn r2dbc_text_array_element(neutral_type: &str) -> Option<&str> {
+    let element = super::list_params::element_type(neutral_type)?;
+    match element {
+        "bytes" => Some("bytea"),
+        "json" => Some("jsonb"),
+        "inet" | "interval" => Some(element),
+        _ => element.strip_prefix("composite::"),
+    }
 }
 
 /// Strip generic arguments from a declared type, leaving something that can be
@@ -248,6 +314,27 @@ pub(crate) fn box_primitive(java_type: &str) -> &str {
     }
 }
 
+/// Whether `neutral_type` is a string to the JVM but not to PostgreSQL, which
+/// rejects it bound as `varchar`: it has to be sent untyped (`Types.OTHER`).
+pub(crate) fn binds_as_untyped_text(neutral_type: &str) -> bool {
+    matches!(neutral_type, "json" | "inet" | "interval") || neutral_type.starts_with("range<")
+}
+
+/// The Java type of a composite's record component. A nullable one is boxed: a
+/// primitive cannot hold the SQL NULL that `fromText` reads.
+pub(crate) fn java_composite_field_type(field: &CompositeFieldInfo, manifest: &BackendManifest) -> String {
+    let resolve = |nullable| {
+        resolve_type(&field.neutral_type, manifest, nullable)
+            .map_or_else(|_| "Object".to_string(), |resolved| resolved.into_owned())
+    };
+    let declared = resolve(field.nullable);
+    if !field.nullable {
+        return declared;
+    }
+    let base = resolve(false);
+    declared.replacen(&base, box_primitive(&base), 1)
+}
+
 /// Check whether a Java type is a primitive (not a reference type).
 pub(crate) fn is_java_primitive(java_type: &str) -> bool {
     matches!(
@@ -270,6 +357,9 @@ pub(crate) fn is_java_primitive(java_type: &str) -> bool {
 /// `@Nullable int`, which is neither boxed nor legal as a cast target.
 pub(crate) fn java_array_element_type(element_neutral: &str, manifest: &BackendManifest) -> String {
     let element = scythe_core::analyzer::strip_nullable(element_neutral).unwrap_or(element_neutral);
+    if let Some(inner) = array_element_neutral_type(element) {
+        return format!("java.util.List<{}>", java_array_element_type(inner, manifest));
+    }
     resolve_type(element, manifest, false)
         .map(|t| box_primitive(&t).to_string())
         .unwrap_or_else(|_| "Object".to_string())

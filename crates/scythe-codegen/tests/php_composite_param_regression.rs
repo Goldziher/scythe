@@ -81,3 +81,20 @@ fn php_postgresql_batches_encode_composite_items() {
         );
     }
 }
+
+/// PHPStan rejects `?->` on a value that cannot be null.
+#[test]
+fn php_postgresql_backends_call_non_null_composite_params_directly() {
+    let mut required = query(QueryCommand::Exec);
+    required.params[0].nullable = false;
+    for backend_name in ["php-pdo", "php-amphp"] {
+        let backend = get_backend(backend_name, "postgresql").expect("backend must exist");
+        let result = generate_with_backend(&required, &*backend).expect("query generation must succeed");
+        let query_fn = result.query_fn.expect("exec query must emit a function");
+
+        assert!(
+            query_fn.contains("$home_address->toPgText()"),
+            "{backend_name} must not use the nullsafe operator:\n{query_fn}"
+        );
+    }
+}

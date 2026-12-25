@@ -4,8 +4,8 @@ version = "1"
 [[sql]]
 name = "main"
 engine = "postgresql"
-schema = ["../sql/pg/schema.sql"]
-queries = ["../sql/pg/queries/*.sql"]
+schema = ["../sql/pg/schema.sql", "../sql/pg_runtime/schema.sql"]
+queries = ["../sql/pg/queries/*.sql", "../sql/pg_runtime/queries.sql"]
 
 [[sql.gen]]
 backend = "go-pgx"

@@ -1,0 +1,90 @@
+/** A statement left waiting on the server fails the check instead of hanging the run. */
+suspend fun check(name: String, run: suspend () -> Unit) {
+    try {
+        kotlinx.coroutines.withTimeout(20_000) { run() }
+        pass(name)
+    } catch (e: Throwable) {
+        fail(name, e.toString())
+    }
+}
+
+fun expect(got: Any?, want: Any?) {
+    check(got == want) { "expected $want, got $got" }
+}
+
+suspend fun total(cf: ConnectionFactory, name: String?, score: Int?, mood: RtMood?): Long =
+    countDocsNamed(cf, name, score, mood).total
+
+suspend fun insertPlain(cf: ConnectionFactory, name: String, parent: Int?): Int =
+    insertDoc(cf, name, "{}", null, null, null, null, null, null, parent).id
+
+/** Every query of sql/pg_runtime, on its own tables. */
+suspend fun testRuntimeChecks(cf: ConnectionFactory, conn: java.sql.Connection) {
+    conn.createStatement().use { stmt ->
+        stmt.execute("DROP TABLE IF EXISTS rt_docs; DROP TYPE IF EXISTS rt_mood; DROP TYPE IF EXISTS rt_point;")
+        stmt.execute(
+            Path.of(System.getProperty("user.dir"))
+                .resolve("{{ schema_dir }}/../pg_runtime/schema.sql")
+                .normalize()
+                .readText(),
+        )
+    }
+
+    check("BatchScalar") {
+        batchInsertDocNamesBatch(cf, listOf("a", "b"))
+        batchInsertDocNamesBatch(cf, emptyList())
+        batchInsertDocsBatch(
+            cf,
+            listOf(
+                BatchInsertDocsBatchParams("c", "{\"c\": 1}", "{\"n\": 1}"),
+                BatchInsertDocsBatchParams("d", "[]", null),
+            ),
+        )
+        batchTouchDocsBatch(cf, 2)
+        batchTouchDocsBatch(cf, 0)
+        expect(total(cf, null, null, null), 4L)
+        expect(total(cf, null, 2, null), 4L)
+    }
+
+    check("JsonBind") {
+        insertPlain(cf, "nulls", null)
+        val row = insertDoc(
+            cf, "full", "{\"d\": 1}", "{\"e\": 1}", "{\"b\":1,  \"a\":2}",
+            listOf("{\"t\": 1}", "2"), "10.0.0.1", RtMood.HAPPY, 7, null,
+        )
+        expect(row.doc + row.raw + row.addr, "{\"d\": 1}{\"b\":1,  \"a\":2}10.0.0.1")
+    }
+
+    check("NullOptional") {
+        expect(total(cf, null, null, null), 6L)
+        expect(total(cf, "full", 7, RtMood.HAPPY), 1L)
+    }
+
+    check("JsonbList") {
+        expect(encodeJsonbList(cf, listOf("{\"a\": 1}", "[2]")).encoded, "[{\"a\": 1}, [2]]")
+    }
+
+    check("CompositeList") {
+        val point = RtPoint(1, "a \"b\", \\c")
+        val pointJson = "{\"x\": 1, \"label\": \"a \\\"b\\\", \\\\c\"}"
+        expect(encodePointList(cf, listOf(point)).encoded, "[$pointJson]")
+        expect(encodeNullablePointList(cf, listOf(null, point)).encoded, "[null, $pointJson]")
+        setDocSpot(cf, point, "full")
+        setDocSpot(cf, null, "nulls")
+        expect(listDocIdsBySpots(cf, listOf(point)).toList().size, 1)
+    }
+
+    check("PrecastList") {
+        expect(encodePrecastMoodList(cf, listOf("happy", "sad")).encoded, "[\"happy\", \"sad\"]")
+    }
+
+    check("GroupedSelfJoin") {
+        val parent = insertPlain(cf, "parent", null)
+        insertPlain(cf, "kid1", parent)
+        insertPlain(cf, "kid2", parent)
+        val rows = listParentDocs(cf)
+        expect(rows.size, 1)
+        expect(rows[0].children.size, 2)
+    }
+}
+

@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# scythe:provenance v=0.22.2 backend=ruby-pg engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:861cdfc5df3ece62 options=opt1:cbf29ce484222325
+# scythe:provenance v=0.22.2 backend=ruby-pg engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:9ff53cc56b9a2723 options=opt1:cbf29ce484222325
 
 require "bigdecimal/util"
 require "json"
@@ -12,6 +12,171 @@ module Queries
     INACTIVE = "inactive"
     BANNED = "banned"
     ALL = [ACTIVE, INACTIVE, BANNED].freeze
+  end
+
+  UserAddress = Data.define(:street, :city, :zip) do
+    # ~keep board #219: pg hands back a PostgreSQL composite as its raw text form,
+    # not this generated type; parse it here instead.
+    def self.from_text(text)
+      return nil if text.nil?
+
+      f = _parse_composite_fields(text)
+      new(
+        street: f[0].nil? ? nil : f[0],
+        city: f[1].nil? ? nil : f[1],
+        zip: f[2].nil? ? nil : f[2]
+      )
+    end
+
+    def to_pg_text
+      "(" + [self.class._encode_composite_field(street), self.class._encode_composite_field(city), self.class._encode_composite_field(zip)].join(",") + ")"
+    end
+
+    def self._encode_composite_field(value)
+      return "" if value.nil?
+      raw = if value.respond_to?(:to_pg_text)
+        value.to_pg_text
+      elsif value.respond_to?(:value)
+        value.value.to_s
+      else
+        value.to_s
+      end
+      return raw unless raw.empty? || raw.match?(/[(),\"\\]/) || raw != raw.strip
+      '"' + raw.gsub('\\') { '\\\\' }.gsub('"', '""') + '"'
+    end
+
+    def self._parse_composite_fields(text)
+      fields = []
+      inner = text[1..-2]
+      i = 0
+      n = inner.length
+      loop do
+        chars = []
+        is_null = false
+        if i < n && inner[i] == '"'
+          i += 1
+          while i < n
+            c = inner[i]
+            if c == "\\" && i + 1 < n
+              chars << inner[i + 1]
+              i += 2
+            elsif c == '"' && i + 1 < n && inner[i + 1] == '"'
+              chars << '"'
+              i += 2
+            elsif c == '"'
+              i += 1
+              break
+            else
+              chars << c
+              i += 1
+            end
+          end
+        else
+          start = i
+          i += 1 while i < n && inner[i] != ','
+          chars = inner[start...i].chars
+          is_null = chars.empty?
+        end
+        fields << (is_null ? nil : chars.join)
+        if i < n && inner[i] == ','
+          i += 1
+          next
+        end
+        break
+      end
+      fields
+    end
+  end
+
+
+  ListUserIdsByIdsRow = Data.define(:id)
+
+
+  def self.list_user_ids_by_ids(conn, ids)
+    result = conn.exec_params("SELECT id FROM users WHERE id = ANY($1) ORDER BY id", [ids && PG::TextEncoder::Array.new.encode(ids)])
+    result.map do |row|
+      ListUserIdsByIdsRow.new(id: row["id"].to_i)
+    end
+  end
+
+  ListUserIdsByStatusesRow = Data.define(:id)
+
+
+  def self.list_user_ids_by_statuses(conn, statuses)
+    result = conn.exec_params("SELECT id FROM users WHERE status = ANY($1) ORDER BY id", [statuses && PG::TextEncoder::Array.new.encode(statuses)])
+    result.map do |row|
+      ListUserIdsByStatusesRow.new(id: row["id"].to_i)
+    end
+  end
+
+  EncodeBigintListRow = Data.define(:encoded)
+
+
+  def self.encode_bigint_list(conn, p1)
+    result = conn.exec_params("SELECT to_jsonb($1::bigint[])::text AS encoded", [p1 && PG::TextEncoder::Array.new.encode(p1)])
+    raise RecordNotFound, "encode_bigint_list: no row found" if result.ntuples.zero?
+    row = result[0]
+    EncodeBigintListRow.new(encoded: row["encoded"]&.then { |v| v })
+  end
+
+  EncodeTextListRow = Data.define(:encoded)
+
+
+  def self.encode_text_list(conn, p1)
+    result = conn.exec_params("SELECT to_jsonb($1::text[])::text AS encoded", [p1 && PG::TextEncoder::Array.new.encode(p1)])
+    raise RecordNotFound, "encode_text_list: no row found" if result.ntuples.zero?
+    row = result[0]
+    EncodeTextListRow.new(encoded: row["encoded"]&.then { |v| v })
+  end
+
+  EncodeUuidListRow = Data.define(:encoded)
+
+
+  def self.encode_uuid_list(conn, p1)
+    result = conn.exec_params("SELECT to_jsonb($1::uuid[])::text AS encoded", [p1 && PG::TextEncoder::Array.new.encode(p1)])
+    raise RecordNotFound, "encode_uuid_list: no row found" if result.ntuples.zero?
+    row = result[0]
+    EncodeUuidListRow.new(encoded: row["encoded"]&.then { |v| v })
+  end
+
+  EncodeStatusListRow = Data.define(:encoded)
+
+
+  def self.encode_status_list(conn, p1)
+    result = conn.exec_params("SELECT to_jsonb($1::user_status[])::text AS encoded", [p1 && PG::TextEncoder::Array.new.encode(p1)])
+    raise RecordNotFound, "encode_status_list: no row found" if result.ntuples.zero?
+    row = result[0]
+    EncodeStatusListRow.new(encoded: row["encoded"]&.then { |v| v })
+  end
+
+  EncodeNullableBigintListRow = Data.define(:encoded)
+
+
+  def self.encode_nullable_bigint_list(conn, p1)
+    result = conn.exec_params("SELECT to_jsonb($1::bigint[])::text AS encoded", [p1 && PG::TextEncoder::Array.new.encode(p1)])
+    raise RecordNotFound, "encode_nullable_bigint_list: no row found" if result.ntuples.zero?
+    row = result[0]
+    EncodeNullableBigintListRow.new(encoded: row["encoded"]&.then { |v| v })
+  end
+
+  EncodeNullableTextListRow = Data.define(:encoded)
+
+
+  def self.encode_nullable_text_list(conn, p1)
+    result = conn.exec_params("SELECT to_jsonb($1::text[])::text AS encoded", [p1 && PG::TextEncoder::Array.new.encode(p1)])
+    raise RecordNotFound, "encode_nullable_text_list: no row found" if result.ntuples.zero?
+    row = result[0]
+    EncodeNullableTextListRow.new(encoded: row["encoded"]&.then { |v| v })
+  end
+
+  EncodeNullableStatusListRow = Data.define(:encoded)
+
+
+  def self.encode_nullable_status_list(conn, p1)
+    result = conn.exec_params("SELECT to_jsonb($1::user_status[])::text AS encoded", [p1 && PG::TextEncoder::Array.new.encode(p1)])
+    raise RecordNotFound, "encode_nullable_status_list: no row found" if result.ntuples.zero?
+    row = result[0]
+    EncodeNullableStatusListRow.new(encoded: row["encoded"]&.then { |v| v })
   end
 
   CreateOrderRow = Data.define(:id, :user_id, :total, :notes, :created_at)
@@ -145,81 +310,6 @@ WHERE u.id = $1", [id])
       SearchUsersRow.new(id: row["id"].to_i, name: row["name"], email: row["email"]&.then { |v| v })
     end
   end
-
-  UserAddress = Data.define(:street, :city, :zip) do
-    # ~keep board #219: pg hands back a PostgreSQL composite as its raw text form,
-    # not this generated type; parse it here instead.
-    def self.from_text(text)
-      return nil if text.nil?
-
-      f = _parse_composite_fields(text)
-      new(
-        street: f[0].nil? ? nil : f[0],
-        city: f[1].nil? ? nil : f[1],
-        zip: f[2].nil? ? nil : f[2]
-      )
-    end
-
-    def to_pg_text
-      "(" + [self.class._encode_composite_field(street), self.class._encode_composite_field(city), self.class._encode_composite_field(zip)].join(",") + ")"
-    end
-
-    def self._encode_composite_field(value)
-      return "" if value.nil?
-      raw = if value.respond_to?(:to_pg_text)
-        value.to_pg_text
-      elsif value.respond_to?(:value)
-        value.value.to_s
-      else
-        value.to_s
-      end
-      return raw unless raw.empty? || raw.match?(/[(),\"\\]/) || raw != raw.strip
-      '"' + raw.gsub('\\') { '\\\\' }.gsub('"', '""') + '"'
-    end
-
-    def self._parse_composite_fields(text)
-      fields = []
-      inner = text[1..-2]
-      i = 0
-      n = inner.length
-      loop do
-        chars = []
-        is_null = false
-        if i < n && inner[i] == '"'
-          i += 1
-          while i < n
-            c = inner[i]
-            if c == "\\" && i + 1 < n
-              chars << inner[i + 1]
-              i += 2
-            elsif c == '"' && i + 1 < n && inner[i + 1] == '"'
-              chars << '"'
-              i += 2
-            elsif c == '"'
-              i += 1
-              break
-            else
-              chars << c
-              i += 1
-            end
-          end
-        else
-          start = i
-          i += 1 while i < n && inner[i] != ','
-          chars = inner[start...i].chars
-          is_null = chars.empty?
-        end
-        fields << (is_null ? nil : chars.join)
-        if i < n && inner[i] == ','
-          i += 1
-          next
-        end
-        break
-      end
-      fields
-    end
-  end
-
 
   GetUserProfileRow = Data.define(:id, :secondary_status, :address)
 

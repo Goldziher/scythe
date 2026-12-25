@@ -61,7 +61,7 @@ fn rust_sqlx_query_fn_aliases_a_mangled_column() {
 }
 
 /// The board #194 regression: the enum-column alias must reach sqlx as a
-/// plain, single-escaped `AS "status: WidgetStatus"` -- one backslash ahead
+/// plain, single-escaped `AS "status!: WidgetStatus"` -- one backslash ahead
 /// of each quote in the generated Rust source, which is what a Rust string
 /// literal needs to decode back to a bare `"` at compile time.
 ///
@@ -76,8 +76,8 @@ fn rust_sqlx_query_fn_aliases_a_mangled_column() {
 fn rust_sqlx_query_fn_enum_alias_is_not_double_escaped() {
     let query_fn = generate_query_fn();
     assert!(
-        query_fn.contains("status AS \\\"status: WidgetStatus\\\""),
-        "expected a single-escaped enum alias -- `status AS \"status: WidgetStatus\"` -- \
+        query_fn.contains("status AS \\\"status!: WidgetStatus\\\""),
+        "expected a single-escaped enum alias -- `status AS \"status!: WidgetStatus\"` -- \
          but got:\n{query_fn}"
     );
 }
