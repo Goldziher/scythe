@@ -38,6 +38,7 @@ description = "Validate release targets and bundled-DuckDB binary-size limits"
 run = [
   "python3 -m unittest scripts/test_release_canary.py scripts/test_cargo_release.py",
   "python3 scripts/test_package_release.py",
+  "python3 scripts/test_release_notes.py",
   "python3 scripts/release-canary.py validate",
 ]
 
