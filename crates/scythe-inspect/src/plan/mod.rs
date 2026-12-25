@@ -38,6 +38,18 @@ pub struct CompareOptions {
     pub shadow: Option<ShadowServer>,
 }
 
+impl CompareOptions {
+    // How the catalogs compare under these options, for the comparison and for
+    // the plan made from it.
+    fn diff_options(&self) -> DiffOptions {
+        DiffOptions {
+            ownership: self.ownership,
+            grants: self.grants,
+            schemas: self.schemas.clone(),
+        }
+    }
+}
+
 /// The server the schema files run on, which has to have the target's major
 /// version.
 ///
@@ -126,12 +138,7 @@ pub async fn compare_with_schema_files(
     };
     let desired = shadow::materialise(shadow_server, target, Arc::clone(&live), scripts, read).await?;
     check_schemas(&options.schemas, &live, &desired)?;
-    let diff_options = DiffOptions {
-        ownership: options.ownership,
-        grants: options.grants,
-        schemas: options.schemas.clone(),
-    };
-    let diff = diff(&live, &desired, &diff_options)?;
+    let diff = diff(&live, &desired, &options.diff_options())?;
     let live = Arc::unwrap_or_clone(live);
     Ok(Comparison { live, desired, diff })
 }

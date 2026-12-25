@@ -52,17 +52,31 @@ pub fn diff(live: &ObjectCatalog, desired: &ObjectCatalog, options: &DiffOptions
             desired: desired.server_major,
         });
     }
-    let mut out = Diff::default();
-    annotations::unsupported(live, desired, options, &mut out);
-    objects(live, desired, options, &mut out);
+    let mut out = in_place(live, desired, options);
     if let Some(remaining) = dependents::remaining(live, desired, &out.changes) {
         out.changes.clear();
         objects(&remaining, desired, options, &mut out);
+        sort(&mut out);
     }
+    Ok(out)
+}
+
+/// The differences from the live catalog as it is, as if no change took
+/// anything else with it. A plan starts from these, because it decides itself
+/// what to drop: much is replaced in place and keeps its dependents, with their
+/// owners, privileges and comments.
+pub(crate) fn in_place(live: &ObjectCatalog, desired: &ObjectCatalog, options: &DiffOptions) -> Diff {
+    let mut out = Diff::default();
+    annotations::unsupported(live, desired, options, &mut out);
+    objects(live, desired, options, &mut out);
+    sort(&mut out);
+    out
+}
+
+fn sort(out: &mut Diff) {
     out.changes.sort();
     out.unsupported.sort();
     out.unsupported.dedup();
-    Ok(out)
 }
 
 fn objects(live: &ObjectCatalog, desired: &ObjectCatalog, options: &DiffOptions, out: &mut Diff) {
