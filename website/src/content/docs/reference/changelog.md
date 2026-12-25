@@ -9,8 +9,18 @@ For the latest changes, see the [CHANGELOG.md](https://github.com/Goldziher/scyt
 
 ## [Unreleased]
 
+### Added
+
+- `scythe plan` compares a live PostgreSQL database with its schema files and saves a versioned JSON plan; `scythe apply` runs it behind gates for destructive, locking and security-relevant steps. `[plan]` in `scythe.toml` and `--ignore-object` scope the comparison.
+- PostgreSQL system relations and functions resolve without schema stubs, and `oid` and `reg*` types map to `int64`.
+- `AnalyzedParam` has a new `sql_type` field, `AnalyzedColumn` new `origin`, `inferred_not_null` and `shadows_input` fields, and `ResultColumn` new `source_name` and `wildcard` fields.
+
 ### Fixed
 
+- MySQL and MariaDB: unsigned and integer arithmetic, aggregates and choices are typed as the server returns them, and several backends change generated field types for `UNSIGNED` columns. `CAST(x AS SIGNED)` and `CAST(x AS UNSIGNED)` generate.
+- A column that does not exist is reported wherever it is written, not only as a bare column.
+- PostgreSQL composite and `citext` parameters are cast so that drivers compare and insert them correctly.
+- `rust-sqlx` query functions compile for column shapes that failed before.
 - A parameter in the `ON CONFLICT (columns) WHERE ...` predicate is now part of the generated signature; an unknown column or a subquery there is an error.
 - SC-SEC11 now reports `RESET SESSION AUTHORIZATION`.
 - A placeholder on the left of `LIKE` or `ILIKE` in a predicate is bound instead of reported as unbound.

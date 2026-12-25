@@ -1191,9 +1191,11 @@ impl<'a> Analyzer<'a> {
                 "an ON CONFLICT index predicate cannot contain a subquery",
             ));
         }
+        let non_columns = self.non_columns.clone();
         columns
             .found
             .iter()
+            .filter(|column| !matches!(column, Expr::Identifier(ident) if non_columns.contains(&ident.span)))
             .try_for_each(|column| self.reject_unresolved_column(column, scope))
     }
 

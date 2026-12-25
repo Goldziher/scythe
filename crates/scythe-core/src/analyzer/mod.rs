@@ -1429,6 +1429,26 @@ UPDATE users SET name = LOWER(CONCAT($1, '_suffix')) WHERE id = $2;",
     }
 
     #[test]
+    fn test_sqlite_double_quoted_string_in_on_conflict_target_predicate_is_accepted() {
+        use crate::parser::parse_query_with_dialect;
+
+        let catalog = Catalog::from_ddl_with_dialect(
+            &["CREATE TABLE t (a INTEGER NOT NULL, b TEXT NOT NULL);"],
+            &SqlDialect::SQLite,
+        )
+        .unwrap();
+        let query = parse_query_with_dialect(
+            "-- @name Q\n-- @returns :exec\n\
+             INSERT INTO t (a, b) VALUES (?, ?) ON CONFLICT (a) WHERE b <> \"lit\" DO NOTHING;",
+            &SqlDialect::SQLite,
+        )
+        .unwrap();
+        let result = analyze(&catalog, &query).unwrap();
+        let params: Vec<(&str, i64)> = result.params.iter().map(|p| (p.name.as_str(), p.position)).collect();
+        assert_eq!(params, [("a", 1), ("b", 2)]);
+    }
+
+    #[test]
     fn test_unknown_column_in_on_conflict_target_predicate_is_rejected() {
         let catalog = make_catalog();
         let query = parse_query(
