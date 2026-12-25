@@ -3,6 +3,7 @@ mod dependencies;
 mod fingerprint;
 mod functions;
 mod identity;
+mod pg_catalog;
 mod schemas;
 mod search_path;
 pub(crate) mod type_normalizer;
@@ -42,6 +43,7 @@ pub use builder::{
     DomainDefinition, EnumDefinition, FunctionArgumentDefinition, FunctionDefinition, FunctionResultColumnDefinition,
     FunctionReturnDefinition, GeneratedColumnKind, RelationDefinition, RelationKind,
 };
+pub use pg_catalog::system_relation_names;
 
 #[derive(Debug)]
 pub struct Catalog {
@@ -392,7 +394,29 @@ impl Catalog {
     /// marker line, so the `DROP` statements of a down section do not empty it.
     pub fn from_ddl_with_dialect(schema_sql: &[&str], dialect: &SqlDialect) -> Result<Catalog, ScytheError> {
         let options = LexOptions::for_dialect(dialect);
-        Self::from_prepared_ddl(schema_sql, dialect, |sql| strip_down_section(sql, options))
+        Self::from_prepared_ddl(schema_sql, dialect, None, |sql| strip_down_section(sql, options))
+    }
+
+    /// [`Self::from_ddl_with_dialect`] for a named engine. The engine is set before the schema
+    /// is replayed, so a view in it resolves only what that engine has.
+    pub fn from_ddl_for_engine(
+        schema_sql: &[&str],
+        dialect: &SqlDialect,
+        engine: &str,
+    ) -> Result<Catalog, ScytheError> {
+        let options = LexOptions::for_dialect(dialect);
+        Self::from_prepared_ddl(schema_sql, dialect, Some(engine), |sql| {
+            strip_down_section(sql, options)
+        })
+    }
+
+    /// [`Self::from_up_ddl_with_dialect`] for a named engine, as [`Self::from_ddl_for_engine`].
+    pub fn from_up_ddl_for_engine(
+        schema_sql: &[&str],
+        dialect: &SqlDialect,
+        engine: &str,
+    ) -> Result<Catalog, ScytheError> {
+        Self::from_prepared_ddl(schema_sql, dialect, Some(engine), without_byte_order_mark)
     }
 
     /// Build a catalog from schema files that hold only the up part of their
@@ -401,12 +425,13 @@ impl Catalog {
     /// another tool are ordinary comments. A leading byte order mark is
     /// blanked, as for every other reader.
     pub fn from_up_ddl_with_dialect(schema_sql: &[&str], dialect: &SqlDialect) -> Result<Catalog, ScytheError> {
-        Self::from_prepared_ddl(schema_sql, dialect, without_byte_order_mark)
+        Self::from_prepared_ddl(schema_sql, dialect, None, without_byte_order_mark)
     }
 
     fn from_prepared_ddl(
         schema_sql: &[&str],
         dialect: &SqlDialect,
+        engine: Option<&str>,
         prepare: impl for<'s> Fn(&'s str) -> Cow<'s, str>,
     ) -> Result<Catalog, ScytheError> {
         let mut catalog = Catalog {
@@ -433,6 +458,7 @@ impl Catalog {
         };
 
         let parser_dialect = dialect.to_sqlparser_dialect();
+        catalog.engine = engine.map(str::to_lowercase);
 
         for &sql in schema_sql {
             // Each file replays with no path: a `SET search_path` of one file
@@ -534,7 +560,17 @@ impl Catalog {
     }
 
     pub fn get_table(&self, name: &str) -> Option<&Table> {
-        lookup_qualified(&self.tables, name, self.scope())
+        lookup_qualified(&self.tables, name, self.scope()).or_else(|| {
+            self.has_postgresql_system_catalog()
+                .then(|| pg_catalog::builtin_relation(name))
+                .flatten()
+        })
+    }
+
+    /// Whether the engine has PostgreSQL's system catalog and functions. DuckDB and Redshift parse as
+    /// PostgreSQL but have their own.
+    pub(crate) fn has_postgresql_system_catalog(&self) -> bool {
+        self.dialect == SqlDialect::PostgreSQL && self.engine().is_none_or(crate::dialect::is_postgresql_engine)
     }
 
     /// The columns that together identify at most one row of the base table

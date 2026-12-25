@@ -30,6 +30,7 @@ fn two_param_query(sql: &str) -> AnalyzedQuery {
                 nullable: false,
                 position: 1,
                 source_relation: None,
+                sql_type: None,
             },
             AnalyzedParam {
                 name: "b".to_string(),
@@ -37,6 +38,7 @@ fn two_param_query(sql: &str) -> AnalyzedQuery {
                 nullable: false,
                 position: 2,
                 source_relation: None,
+                sql_type: None,
             },
         ];
     })

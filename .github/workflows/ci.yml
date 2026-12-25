@@ -24,6 +24,8 @@ jobs:
       id-token: write
     with:
       setup-rust: true
+      # Match the pin in mise.toml; the shared workflow defaults to an older release. ~keep
+      poly-version: "v0.38.0"
 
   toolchain:
     name: "Validate: Toolchain"
@@ -549,6 +551,10 @@ jobs:
             echo "::error::No .NET 10 SDK resolved; csproj.jinja's net10.0 TargetFramework requires one."
             exit 1
           fi
+      - name: Resolve JVM dependencies through a Maven Central mirror
+        run: |
+          install -D -m 644 .github/maven-central-mirror/settings.xml "$HOME/.m2/settings.xml"
+          install -D -m 644 .github/maven-central-mirror/init.gradle "$HOME/.gradle/init.d/maven-central-mirror.gradle"
       - name: Compile/type-check every committed generated query file
         run: ./scripts/check-generated-syntax.sh --strict
       # Committed output is checked against sql/pg/schema.sql (29 lines, one

@@ -138,8 +138,8 @@ pub(super) fn check_optional_placement(
 fn rejection(param: &AnalyzedParam, kind: &str) -> ScytheError {
     let hint = if kind == SET_ASSIGNMENT {
         format!(
-            "; to let the caller store NULL, use `-- @nullable {}` instead",
-            param.name
+            "; to let the caller pass NULL, use `-- @nullable ${}` instead",
+            param.position
         )
     } else {
         String::new()
@@ -776,6 +776,7 @@ mod tests {
             nullable: true,
             position,
             source_relation: None,
+            sql_type: None,
         }
     }
 
@@ -801,7 +802,7 @@ mod tests {
     #[test]
     fn a_rejected_set_assignment_points_at_nullable() {
         let error = check("UPDATE posts SET tag = $1 WHERE id = 1").expect_err("SET");
-        assert!(error.ends_with("use `-- @nullable tag` instead"), "{error}");
+        assert!(error.ends_with("use `-- @nullable $1` instead"), "{error}");
     }
 
     #[test]

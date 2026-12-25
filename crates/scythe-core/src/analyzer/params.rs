@@ -10,7 +10,7 @@ use crate::parser::JSON_TYPED_PREFIX;
 
 use super::helpers::*;
 use super::literal_input::input_error;
-use super::type_conversion::datatype_to_neutral;
+use super::type_conversion::{datatype_to_neutral, is_internal_param_type};
 use super::types::*;
 
 // The sources a join predicate can see: the first `base` sources of `scope`
@@ -78,6 +78,22 @@ impl<'a> Analyzer<'a> {
         };
         self.resolved_placeholders.insert(span, pos);
         Some(pos)
+    }
+
+    /// Record that `expr`, when it is a bare placeholder, is typed `sql_type` by the server, if
+    /// that is a type [`AnalyzedParam::sql_type`] carries. The first such use wins.
+    pub(super) fn note_param_sql_type(&mut self, expr: &Expr, sql_type: Option<&str>) {
+        let Some(sql_type) = sql_type.map(str::to_lowercase) else {
+            return;
+        };
+        if self.catalog.has_postgresql_system_catalog()
+            && is_internal_param_type(&sql_type)
+            && let Expr::Value(vws) = strip_nesting(expr)
+            && let Some(placeholder) = value_is_placeholder(vws)
+            && let Some(position) = self.resolve_placeholder_position(placeholder, vws.span)
+        {
+            self.param_sql_types.entry(position).or_insert(sql_type);
+        }
     }
 
     pub(super) fn register_param(
@@ -484,6 +500,7 @@ impl<'a> Analyzer<'a> {
                     && let Some(pos) = self.resolve_placeholder_position(p, vws.span)
                 {
                     let col_ti = self.infer_expr_type(col_side, scope);
+                    self.note_param_sql_type(param_side, col_ti.sql_type.as_deref());
                     let param_name = comparison_param_name(col_side, param_side, op);
                     // The one shape where "the column this parameter is bound against" is
                     // unambiguous -- `col_side`'s own `source_relation`, the same field
@@ -633,6 +650,7 @@ impl<'a> Analyzer<'a> {
         let col_name = expr_name(col_expr);
         for item in list {
             self.report_invalid_literal(item, col_ti);
+            self.note_param_sql_type(item, col_ti.sql_type.as_deref());
             if let Expr::Value(vws) = item
                 && let Some(p) = value_is_placeholder(vws)
                 && let Some(pos) = self.resolve_placeholder_position(p, vws.span)
@@ -671,6 +689,7 @@ impl<'a> Analyzer<'a> {
     pub(super) fn bind_between_params(&mut self, col_ti: &TypeInfo, low: &Expr, high: &Expr) {
         for (bound, name) in [(low, "start"), (high, "end")] {
             self.report_invalid_literal(bound, col_ti);
+            self.note_param_sql_type(bound, col_ti.sql_type.as_deref());
             self.collect_param_from_expr_with_type(bound, &col_ti.neutral_type, name);
         }
     }
@@ -935,6 +954,8 @@ impl<'a> Analyzer<'a> {
                     && let Some(pos) = self.resolve_placeholder_position(p, vws.span)
                 {
                     let array_type = format!("array<{}>", left_ti.neutral_type);
+                    let array_sql_type = left_ti.sql_type.as_ref().map(|sql_type| format!("{sql_type}[]"));
+                    self.note_param_sql_type(expr, array_sql_type.as_deref());
                     self.register_param(pos, left_name.map(pluralize), Some(array_type), false, None);
                 }
             }
@@ -951,6 +972,9 @@ impl<'a> Analyzer<'a> {
                     // pluralized name instead of falling back to `p1` (#295).
                     let name = left_name.filter(|_| neutral.starts_with("array<")).map(pluralize);
                     self.register_param(pos, name, Some(neutral), false, None);
+                } else {
+                    // `$1::bigint[]::oid[]`: the innermost cast types the placeholder.
+                    self.collect_param_from_any(inner, left_ti, left_name, scope);
                 }
             }
             Expr::Nested(inner) => self.collect_param_from_any(inner, left_ti, left_name, scope),
@@ -961,6 +985,7 @@ impl<'a> Analyzer<'a> {
             }
             Expr::Array(arr) => {
                 for (i, elem) in arr.elem.iter().enumerate() {
+                    self.note_param_sql_type(elem, left_ti.sql_type.as_deref());
                     if let Expr::Value(vws) = elem
                         && let Some(p) = value_is_placeholder(vws)
                         && let Some(pos) = self.resolve_placeholder_position(p, vws.span)

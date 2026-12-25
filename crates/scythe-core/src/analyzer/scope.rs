@@ -362,6 +362,7 @@ impl<'a> Analyzer<'a> {
                 self.next_nested_id = sub_analyzer.next_nested_id;
                 self.pending_nested.extend(sub_analyzer.pending_nested);
                 self.resolved_placeholders.extend(sub_analyzer.resolved_placeholders);
+                self.param_sql_types.extend(sub_analyzer.param_sql_types);
 
                 let alias_name = alias
                     .as_ref()
@@ -635,6 +636,13 @@ impl<'a> Analyzer<'a> {
         None
     }
 
+    /// The declared SQL type of a column.
+    pub(super) fn column_sql_type(&self, table_name: &str, col_name: &str) -> Option<String> {
+        let table = self.catalog.get_table(table_name)?;
+        let column = table.columns.iter().find(|c| c.name == col_name)?;
+        Some(column.sql_type.clone())
+    }
+
     pub(super) fn is_column_nullable(&self, table_name: &str, col_name: &str) -> bool {
         if let Some(table) = self.catalog.get_table(table_name)
             && let Some(col) = table.columns.iter().find(|c| c.name == col_name)
@@ -669,7 +677,8 @@ impl<'a> Analyzer<'a> {
         if !builtin {
             return None;
         }
-        if !is_definition_list(alias) {
+        // Each takes exactly one argument; anything else is not this function.
+        if !is_definition_list(alias) || args.len() != 1 {
             return None;
         }
         for expr in function_arg_exprs(args) {
@@ -680,6 +689,7 @@ impl<'a> Analyzer<'a> {
                 inferred
             };
             self.register_unnest_array_placeholder(&expr, &neutral);
+            self.collect_params_from_where(&expr, scope);
         }
         definition_list_columns(alias, self.catalog)
     }

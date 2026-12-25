@@ -341,6 +341,12 @@ pub struct AnalyzedParam {
     /// serialized `AnalyzedQuery`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub source_relation: Option<String>,
+    /// The PostgreSQL type the server gives this parameter when it is one no driver binds as
+    /// `neutral_type` (`oid`, `regclass`, `"char"`, their arrays, ...), so codegen can ask for a
+    /// cast. `None` otherwise, and omitted from the serialized form then, which leaves existing
+    /// content hashes unchanged.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub sql_type: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -632,6 +638,12 @@ impl TypeInfo {
         self
     }
 
+    /// This value with the SQL type `sql_type`, when one is known.
+    pub(super) fn with_sql_type(mut self, sql_type: Option<String>) -> Self {
+        self.sql_type = sql_type;
+        self
+    }
+
     pub(super) fn unknown() -> Self {
         Self::new("unknown", true)
     }
@@ -726,6 +738,9 @@ pub(super) struct Analyzer<'a> {
     /// Placeholders whose NULL leaves the statement nothing to match, so
     /// passing one to a schema function does not make it nullable.
     pub(super) filtering_params: AHashSet<i64>,
+    /// The internal PostgreSQL type the server gives a parameter, by position. See
+    /// [`AnalyzedParam::sql_type`].
+    pub(super) param_sql_types: AHashMap<i64, String>,
 }
 
 impl<'a> Analyzer<'a> {
@@ -749,6 +764,7 @@ impl<'a> Analyzer<'a> {
             outer_scopes: Vec::new(),
             requires_value: false,
             filtering_params: AHashSet::new(),
+            param_sql_types: AHashMap::new(),
         }
     }
 
