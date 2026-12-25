@@ -1473,6 +1473,93 @@ impl ParseSeverities {
     }
 }
 
+/// Report the `[lint.rules]` ids of the config at `config_path` that name no rule on stderr, one
+/// warning line each, prefixed `scythe <command>: warning:`. With `strict` they are an error
+/// instead, so a mistyped id cannot leave a rule on without anyone noticing.
+///
+/// User-defined rule ids (`[[audit.rule]]` and the files of `[audit] extra_rules`) count as known,
+/// whatever the command. An `extra_rules` file that does not load is named beside the unknown ids,
+/// since its own ids are then among them. A missing or unparseable config reports nothing: the
+/// command reports that itself.
+pub(crate) fn report_unknown_lint_rule_ids(command: &str, config_path: &str, strict: bool) -> Result<(), String> {
+    let Ok(text) = std::fs::read_to_string(config_path) else {
+        return Ok(());
+    };
+    let Ok(parsed) = toml::from_str::<toml::Value>(&text) else {
+        return Ok(());
+    };
+    let Some(Ok(lint)) = parsed
+        .get("lint")
+        .map(|lint| lint.clone().try_into::<scythe_lint::types::LintConfig>())
+    else {
+        return Ok(());
+    };
+    let (user_ids, load_errors) = user_rule_ids(&parsed, config_path);
+    let unknown = scythe_lint::unknown_rule_ids(&lint, &user_ids);
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    if strict {
+        let lines: Vec<String> = unknown
+            .iter()
+            .map(|u| format!("  {u}"))
+            .chain(
+                load_errors
+                    .iter()
+                    .map(|error| format!("  [audit] extra_rules did not load: {error}")),
+            )
+            .collect();
+        return Err(format!(
+            "--strict: nothing was written; unknown id(s) in [lint.rules]:\n{}",
+            lines.join("\n")
+        ));
+    }
+    for entry in &unknown {
+        eprintln!("scythe {command}: warning: [lint.rules] {entry}");
+    }
+    for error in &load_errors {
+        eprintln!("scythe {command}: warning: [audit] extra_rules did not load: {error}");
+    }
+    Ok(())
+}
+
+/// Ids of the user-defined audit rules in `parsed` (`[[audit.rule]]` and the files of
+/// `[audit] extra_rules`), and the load errors of those files. An id `scythe audit` would reject
+/// ([`scythe_lint::RuleSpec::validate_user_rule`]) is left out.
+fn user_rule_ids(parsed: &toml::Value, config_path: &str) -> (Vec<String>, Vec<String>) {
+    let Some(audit) = parsed.get("audit") else {
+        return Default::default();
+    };
+    // An inline table that is not a whole rule is `scythe audit`'s error to report.
+    let mut specs: Vec<scythe_lint::RuleSpec> = audit
+        .get("rule")
+        .and_then(|rules| rules.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|rule| rule.clone().try_into().ok())
+        .collect();
+    let mut load_errors = Vec::new();
+    let base_dir = config_dir(config_path);
+    for rel_path in audit
+        .get("extra_rules")
+        .and_then(|extra| extra.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|path| path.as_str())
+    {
+        match scythe_lint::load_rules_from_file(&base_dir.join(rel_path)) {
+            Ok(loaded) => specs.extend(loaded),
+            Err(error) => load_errors.push(error.to_string()),
+        }
+    }
+    let ids = specs
+        .into_iter()
+        .filter(|spec| spec.validate_user_rule().is_ok())
+        .map(|spec| spec.id)
+        .collect();
+    (ids, load_errors)
+}
+
 /// `ignore` plus scythe's own migration history table, which `scythe migrate`
 /// creates in the database and no DDL file declares; `check` and `snapshot` both leave it out. Only
 /// the default table name is known here: `--table` is a flag of `migrate`, not part of the config, so

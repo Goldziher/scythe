@@ -9,6 +9,10 @@ mod dependencies;
 mod relations;
 mod types;
 
+use std::future::Future;
+use std::pin::pin;
+use std::task::{Context, Waker};
+
 use tokio_postgres::{Client, Row};
 
 use crate::error::InspectError;
@@ -77,6 +81,13 @@ fn expression(row: &Row, step: &'static str, present: &str, column: &str) -> Res
         source: reason.into(),
     })
 }
+
+// The `SET STORAGE` of `a`, or NULL when it is that of its type `ty`.
+const COLUMN_STORAGE: &str = "CASE WHEN a.attstorage <> ty.typstorage THEN CASE a.attstorage WHEN 'p' THEN 'PLAIN' \
+     WHEN 'e' THEN 'EXTERNAL' WHEN 'm' THEN 'MAIN' ELSE 'EXTENDED' END END";
+
+// The compression method set on `a`; the column exists from PostgreSQL 14.
+const COLUMN_COMPRESSION: &str = "CASE to_jsonb(a) ->> 'attcompression' WHEN 'p' THEN 'pglz' WHEN 'l' THEN 'lz4' END";
 
 // The attribute options of `a` a user set. Some PostgreSQL releases also keep a
 // `pg_attver` entry of their own there, which differs between servers.
@@ -196,17 +207,34 @@ async fn read(client: &Client, options: &IntrospectOptions, scope: Scope) -> Res
     reader.catalog(options.grants).await
 }
 
+// Ends the read's transaction if the read is dropped before it has: the caller's
+// connection would otherwise stay in it.
+struct RollbackOnDrop<'a>(Option<&'a Client>);
+
+impl Drop for RollbackOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(client) = self.0 {
+            // `tokio_postgres` queues the statement on the first poll, behind
+            // whatever the dropped read had queued; the reply is not needed.
+            let rollback = pin!(client.batch_execute("ROLLBACK"));
+            let _ = rollback.poll(&mut Context::from_waker(Waker::noop()));
+        }
+    }
+}
+
 pub(super) async fn fetch(
     client: &Client,
     options: &IntrospectOptions,
     scope: Scope,
 ) -> Result<ObjectCatalog, InspectError> {
+    let mut guard = RollbackOnDrop(Some(client));
     let read = read(client, options, scope).await;
     // A failed read is the error to report; the transaction only has to end.
     let end = client
         .batch_execute(if read.is_ok() { "COMMIT" } else { "ROLLBACK" })
         .await
         .map_err(|error| query_error("session", error));
+    guard.0 = None;
     let mut catalog = read?;
     end?;
     catalog.sort();
