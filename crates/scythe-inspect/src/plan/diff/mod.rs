@@ -3,7 +3,6 @@
 mod access;
 mod annotations;
 mod behaviour;
-mod dependents;
 mod relations;
 #[cfg(test)]
 mod tests;
@@ -36,9 +35,11 @@ pub struct DiffOptions {
 /// privileges `options` leaves uncompared. Objects are matched by name,
 /// functions by name and input argument types; nothing is detected as renamed.
 ///
-/// Replacing or recreating a table, view, type, function or column drops what
-/// depends on it. Each dependent the desired state keeps is then reported as
-/// created, with its row-level-security flags, comments, owner and privileges.
+/// Only what differs is reported. Replacing or recreating a table, view, type,
+/// function or column can take what depends on it along; a dependent that does
+/// not differ is not a change. Much is replaced in place and keeps its
+/// dependents, so what has to be dropped and created again is for whoever makes
+/// the statements to decide.
 ///
 /// # Errors
 ///
@@ -54,10 +55,6 @@ pub fn diff(live: &ObjectCatalog, desired: &ObjectCatalog, options: &DiffOptions
     let mut out = Diff::default();
     annotations::unsupported(live, desired, options, &mut out);
     objects(live, desired, options, &mut out);
-    if let Some(remaining) = dependents::remaining(live, desired, &out.changes) {
-        out.changes.clear();
-        objects(&remaining, desired, options, &mut out);
-    }
     out.changes.sort();
     out.unsupported.sort();
     out.unsupported.dedup();

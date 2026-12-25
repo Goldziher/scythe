@@ -17,8 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   live database differs from it, object by object; `scythe_inspect::plan::diff` compares two catalogs without a
   database. The schema files run on a separate server unless the target's own is opted in to with a dedicated
   unprivileged role. Objects the comparison cannot plan are reported as unsupported, and nothing is detected as
-  renamed. Definitions that only the server's deparser tells apart count as equal, and what depends on a replaced
-  object is reported as created again. Schema files are trusted input. No command uses it yet.
+  renamed. Definitions that only the server's deparser tells apart count as equal. Only what differs is reported: a
+  dependent that a replacement would take along is not listed as created again. Schema files are trusted input. No
+  command uses it yet.
 
 ### Fixed
 

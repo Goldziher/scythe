@@ -743,69 +743,33 @@ async fn changes(suite: &Suite, name: &str, live: &str, desired: &str) -> Vec<St
     summary(&comparison.expect("compare").diff)
 }
 
-fn assert_contains(found: &[String], expected: &[&str]) {
-    for expected in expected {
-        assert!(found.iter().any(|change| change == expected), "{expected}: {found:#?}");
-    }
-}
-
 #[tokio::test]
-async fn should_create_again_what_depends_on_a_replaced_table() {
+async fn should_not_list_what_depends_on_a_replaced_table_type_or_view_as_changed() {
     let suite = suite().await;
     let live = PARENTS.replace("@KEY@", "");
-    let desired = PARENTS.replace("@KEY@", " PARTITION BY RANGE (at)");
-
-    let found = changes(&suite, "plan_replaced_table", &live, &desired).await;
-
-    assert_contains(
-        &found,
-        &[
+    let cases = [
+        (
+            "plan_replaced_table",
+            PARENTS.replace("@KEY@", " PARTITION BY RANGE (at)"),
             "Replace Table t",
-            "Create Constraint t t_pkey",
-            "Create Constraint u u_t",
-            "Create Index t_mood",
-            "Create Trigger t touch",
-            "Create Policy t p",
-            "Alter rls Table t",
-            "Create View v",
-            "Create View w",
-            "Create comment Table t",
-            "Create comment View w",
-            "Create grant SELECT t plan_reader",
-            "Create grant SELECT w plan_reader",
-            "Alter owner Table t",
-        ],
-    );
-}
+        ),
+        (
+            "plan_replaced_type",
+            live.replace("('sad', 'ok')", "('ok')"),
+            "Replace Type mood",
+        ),
+        (
+            "plan_replaced_view",
+            live.replace("SELECT id FROM t;", "SELECT id, at FROM t;"),
+            "Replace View v",
+        ),
+    ];
 
-#[tokio::test]
-async fn should_create_again_what_depends_on_a_replaced_type_or_view() {
-    let suite = suite().await;
-    let live = PARENTS.replace("@KEY@", "");
+    for (name, desired, expected) in cases {
+        let found = changes(&suite, name, &live, &desired).await;
 
-    let found = changes(
-        &suite,
-        "plan_replaced_type",
-        &live,
-        &live.replace("('sad', 'ok')", "('ok')"),
-    )
-    .await;
-    assert_contains(
-        &found,
-        &["Replace Type mood", "Create Column t mood", "Create Index t_mood"],
-    );
-
-    let found = changes(
-        &suite,
-        "plan_replaced_view",
-        &live,
-        &live.replace("SELECT id FROM t;", "SELECT id, at FROM t;"),
-    )
-    .await;
-    assert_contains(
-        &found,
-        &["Replace View v", "Create View w", "Create grant SELECT w plan_reader"],
-    );
+        assert_eq!(found, [expected], "{name}");
+    }
 }
 
 #[tokio::test]
