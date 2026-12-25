@@ -13,7 +13,7 @@ usage() {
 usage: package-release.sh <target-triple> [--helpers-from <dir>] [--out-dir <dir>]
 
   <target-triple>       x86_64-unknown-linux-gnu | aarch64-unknown-linux-gnu
-                        x86_64-apple-darwin | aarch64-apple-darwin
+                        aarch64-apple-darwin
                         x86_64-pc-windows-msvc | x86_64-pc-windows-gnu
   --helpers-from <dir>  package a prepared parser-helper directory instead of building it
   --out-dir <dir>       write the archive here (default: the repository root)
@@ -55,7 +55,7 @@ bin_ext=""
 archive_ext="tar.gz"
 is_windows=false
 case "$triple" in
-x86_64-unknown-linux-gnu | aarch64-unknown-linux-gnu | x86_64-apple-darwin | aarch64-apple-darwin) ;;
+x86_64-unknown-linux-gnu | aarch64-unknown-linux-gnu | aarch64-apple-darwin) ;;
 # ~keep windows-gnu is what the release pipeline built before the msvc move; both triples
 # ~keep package identically, and keeping the gnu arm working means a re-run of an older tag
 # ~keep still produces an archive.

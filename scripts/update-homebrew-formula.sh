@@ -26,13 +26,10 @@ sha_for() {
 }
 
 mac_arm=$(sha_for aarch64-apple-darwin)
-mac_x64=$(sha_for x86_64-apple-darwin)
-for pair in "aarch64-apple-darwin:${mac_arm}" "x86_64-apple-darwin:${mac_x64}"; do
-  if [ -z "${pair#*:}" ]; then
-    echo "missing checksum for ${pair%%:*} in $sums" >&2
-    exit 1
-  fi
-done
+if [ -z "$mac_arm" ]; then
+  echo "missing checksum for aarch64-apple-darwin in $sums" >&2
+  exit 1
+fi
 
 cat <<EOF
 # typed: false
@@ -48,14 +45,9 @@ class Scythe < Formula
   url "${base}/scythe-aarch64-apple-darwin.tar.gz"
   sha256 "${mac_arm}"
 
+  # No Intel macOS binary is published; on Intel, run: cargo install scythe-cli
+  depends_on arch: :arm64
   depends_on :macos
-
-  on_macos do
-    on_intel do
-      url "${base}/scythe-x86_64-apple-darwin.tar.gz"
-      sha256 "${mac_x64}"
-    end
-  end
 
   def install
     bin.install "scythe"

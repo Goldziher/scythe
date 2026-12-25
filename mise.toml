@@ -1,5 +1,5 @@
 # Versions follow the xberg-io/toolchains baseline named in toolchains.toml. Rust is pinned by
-# rust-toolchain.toml, not here. macos-x64 is locked for the x86_64-apple-darwin release builds. CI selects
+# rust-toolchain.toml, not here. macos-x64 is locked so source builds on Intel Macs keep working. CI selects
 # the older language lines some jobs run on from mise.ci.toml. ~keep
 [settings]
 lockfile = true

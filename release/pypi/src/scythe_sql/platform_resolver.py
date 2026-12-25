@@ -3,11 +3,10 @@
 Release assets published by the publish workflow:
     scythe-x86_64-unknown-linux-gnu.tar.gz
     scythe-aarch64-unknown-linux-gnu.tar.gz
-    scythe-x86_64-apple-darwin.tar.gz
     scythe-aarch64-apple-darwin.tar.gz
     scythe-x86_64-pc-windows-msvc.zip
 
-There is no musl target and no aarch64 Windows asset.
+There is no musl, Intel macOS or aarch64 Windows asset.
 """
 
 import sys
@@ -20,7 +19,6 @@ from scythe_sql.errors import ScytheSqlError
 TRIPLES: dict[tuple[str, str], str] = {
     ("linux", "x64"): "x86_64-unknown-linux-gnu",
     ("linux", "arm64"): "aarch64-unknown-linux-gnu",
-    ("darwin", "x64"): "x86_64-apple-darwin",
     ("darwin", "arm64"): "aarch64-apple-darwin",
     ("win32", "x64"): "x86_64-pc-windows-msvc",
 }
@@ -121,6 +119,13 @@ def resolve_target(
             f"scythe-sql: unsupported platform 'linux/{arch_key}' (musl libc, e.g. Alpine). "
             "No musl build is published. Install a glibc-based image, or install scythe via "
             "'cargo install scythe-cli' instead."
+        )
+
+    if platform_key == "darwin" and arch_key == "x64":
+        raise UnsupportedPlatformError(
+            "scythe-sql: no prebuilt binary is published for Intel macOS (darwin/x64) since 0.23.0. "
+            "Install scythe with 'cargo install scythe-cli' instead. On Apple silicon, use an arm64 "
+            "Python rather than one running under Rosetta."
         )
 
     if platform_key == "win32" and arch_key == "arm64":

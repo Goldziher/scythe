@@ -5,10 +5,9 @@ const { test } = require("node:test");
 
 const { resolveTarget, isMuslLinux, TRIPLES } = require("../lib/platform");
 
-test("resolveTarget maps all five known platform/arch pairs", () => {
+test("resolveTarget maps all four known platform/arch pairs", () => {
   assert.equal(resolveTarget({ platform: "linux", arch: "x64" }).target, "x86_64-unknown-linux-gnu");
   assert.equal(resolveTarget({ platform: "linux", arch: "arm64" }).target, "aarch64-unknown-linux-gnu");
-  assert.equal(resolveTarget({ platform: "darwin", arch: "x64" }).target, "x86_64-apple-darwin");
   assert.equal(resolveTarget({ platform: "darwin", arch: "arm64" }).target, "aarch64-apple-darwin");
   assert.equal(resolveTarget({ platform: "win32", arch: "x64" }).target, "x86_64-pc-windows-msvc");
 });
@@ -31,6 +30,10 @@ test("resolveTarget hard-fails on musl linux, naming the platform and cargo fall
     () => resolveTarget({ platform: "linux", arch: "x64", isMusl: () => true }),
     /musl libc.*cargo install scythe-cli/su,
   );
+});
+
+test("resolveTarget refuses Intel macOS and points at cargo", () => {
+  assert.throws(() => resolveTarget({ platform: "darwin", arch: "x64" }), /Intel macOS.*cargo install scythe-cli/su);
 });
 
 function throwingIsMusl() {

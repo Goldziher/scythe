@@ -10,7 +10,7 @@ SIZE_CONFIG = ROOT / "release" / "duckdb-binary-sizes.json"
 # ~keep The size configuration is the single source of truth for the release matrix:
 # ~keep the publish workflow builds exactly these triples and package-release.sh names
 # ~keep the archives from the same list.
-EXPECTED_TARGET_COUNT = 5
+EXPECTED_TARGET_COUNT = 4
 
 
 def load_config() -> dict[str, Any]:
@@ -32,7 +32,7 @@ def validate(config: dict[str, Any], selected_target: str | None = None) -> list
     targets = configured_targets(config)
     triples = [target.get("triple") for target in targets]
     if len(targets) != EXPECTED_TARGET_COUNT or len(set(triples)) != EXPECTED_TARGET_COUNT:
-        raise ValueError("release canary must define exactly five unique targets")
+        raise ValueError("release canary must define exactly four unique targets")
 
     for target in targets:
         triple = target.get("triple")
@@ -99,7 +99,7 @@ def main() -> None:
 
     if args.command == "validate":
         print(
-            f"release canary configuration covers all five release targets: {', '.join(t['triple'] for t in targets)}"
+            f"release canary configuration covers all four release targets: {', '.join(t['triple'] for t in targets)}"
         )
     elif args.command == "matrix":
         print(json.dumps([target["triple"] for target in targets], separators=(",", ":")))

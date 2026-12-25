@@ -94,25 +94,25 @@ platforms, proxy configuration and cache control.
 <details>
 <summary><strong>Release archives</strong></summary>
 
-Every release publishes five archives and a `scythe_<version>_checksums.txt` file holding the
+Every release publishes four archives and a `scythe_<version>_checksums.txt` file holding the
 SHA-256 of each:
 
 | Archive | Platform |
 |---|---|
 | `scythe-x86_64-unknown-linux-gnu.tar.gz` | Linux x64, glibc 2.28 or newer |
 | `scythe-aarch64-unknown-linux-gnu.tar.gz` | Linux arm64, glibc 2.28 or newer |
-| `scythe-x86_64-apple-darwin.tar.gz` | macOS x64 |
 | `scythe-aarch64-apple-darwin.tar.gz` | macOS Apple silicon |
 | `scythe-x86_64-pc-windows-msvc.zip` | Windows x64 |
 
-Each archive is built on its own runner for its own target, with no cross-compilation.
+Each archive is built on its own runner for its own target, with no cross-compilation. Intel macOS has no
+prebuilt binary since 0.23.0; use `cargo install scythe-cli` there.
 
 ```bash
 version=0.20.1
 base="https://github.com/Goldziher/scythe/releases/download/v${version}"
 curl -fsSLO "${base}/scythe-x86_64-unknown-linux-gnu.tar.gz"
 curl -fsSLO "${base}/scythe_${version}_checksums.txt"
-# --ignore-missing: the checksum file covers all five archives, only one was downloaded
+# --ignore-missing: the checksum file covers all four archives, only one was downloaded
 sha256sum --check --ignore-missing "scythe_${version}_checksums.txt"
 tar -xzf scythe-x86_64-unknown-linux-gnu.tar.gz
 ./scythe --version
@@ -137,7 +137,7 @@ yourself to run it.
 ```yaml
 repos:
   - repo: https://github.com/Goldziher/scythe
-    rev: v0.22.2
+    rev: v0.23.0
     hooks:
       - id: scythe-fmt        # format SQL
       - id: scythe-lint       # lint with auto-fix

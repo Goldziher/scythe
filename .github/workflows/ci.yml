@@ -60,10 +60,6 @@ jobs:
           - target: aarch64-apple-darwin
             os: macos-26
             timeout: 60
-          - target: x86_64-apple-darwin
-            os: macos-26-intel
-            # ~keep A cold bundled-DuckDB build (any Cargo.lock change misses the cache) runs past 40 minutes here.
-            timeout: 90
           - target: x86_64-pc-windows-msvc
             os: windows-2022
             # ~keep Fat LTO grows the MSVC binary instead of shrinking it.

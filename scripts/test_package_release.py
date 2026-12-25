@@ -147,7 +147,7 @@ class PackageReleaseTests(unittest.TestCase):
 
         result = run(
             PACKAGER,
-            DARWIN_X64,
+            DARWIN_ARM,
             "--helpers-from",
             str(helpers),
             "--out-dir",
@@ -156,11 +156,17 @@ class PackageReleaseTests(unittest.TestCase):
         )
 
         self.assertNotEqual(0, result.returncode)
-        self.assertIn(str(self.target_dir / DARWIN_X64 / "release" / "scythe"), result.stderr)
+        self.assertIn(str(self.target_dir / DARWIN_ARM / "release" / "scythe"), result.stderr)
         self.assertEqual([], list(self.out_dir.iterdir()))
 
     def test_rejects_an_unknown_triple(self) -> None:
         result = run(PACKAGER, "sparc-unknown-solaris", "--out-dir", str(self.out_dir), env=self._env())
+
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("unsupported target triple", result.stderr)
+
+    def test_rejects_the_dropped_intel_macos_triple(self) -> None:
+        result = run(PACKAGER, DARWIN_X64, "--out-dir", str(self.out_dir), env=self._env())
 
         self.assertNotEqual(0, result.returncode)
         self.assertIn("unsupported target triple", result.stderr)
@@ -210,7 +216,7 @@ class HomebrewFormulaTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-    def test_formula_pins_both_macos_archives(self) -> None:
+    def test_formula_pins_the_arm64_archive_and_requires_arm64(self) -> None:
         result = run(HOMEBREW, self.VERSION, str(self.sums))
 
         self.assertEqual(0, result.returncode, result.stderr)
@@ -224,22 +230,21 @@ class HomebrewFormulaTests(unittest.TestCase):
             f'version "{self.VERSION}"',
             f'url "{base}/scythe-{DARWIN_ARM}.tar.gz"',
             f'sha256 "{self.ARM_SHA}"',
-            f'url "{base}/scythe-{DARWIN_X64}.tar.gz"',
-            f'sha256 "{self.X64_SHA}"',
+            "depends_on arch: :arm64",
             'bin.install "scythe"',
             'system "#{bin}/scythe", "--version"',
         ):
             self.assertIn(expected, formula)
-        for absent in (self.LINUX_ARM_SHA, self.LINUX_X64_SHA, self.WINDOWS_SHA):
+        for absent in (DARWIN_X64, self.X64_SHA, self.LINUX_ARM_SHA, self.LINUX_X64_SHA, self.WINDOWS_SHA):
             self.assertNotIn(absent, formula)
 
-    def test_fails_loudly_when_a_macos_checksum_is_absent(self) -> None:
-        self.sums.write_text(f"{self.ARM_SHA}  scythe-{DARWIN_ARM}.tar.gz\n", encoding="utf-8")
+    def test_fails_loudly_when_the_macos_checksum_is_absent(self) -> None:
+        self.sums.write_text(f"{self.X64_SHA}  scythe-{DARWIN_X64}.tar.gz\n", encoding="utf-8")
 
         result = run(HOMEBREW, self.VERSION, str(self.sums))
 
         self.assertNotEqual(0, result.returncode)
-        self.assertIn(DARWIN_X64, result.stderr)
+        self.assertIn(DARWIN_ARM, result.stderr)
         self.assertEqual("", result.stdout)
 
 

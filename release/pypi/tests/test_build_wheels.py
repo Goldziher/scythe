@@ -119,7 +119,7 @@ def test_platform_tags_match_the_release_matrix() -> None:
         tags = {target.triple: build_wheels.platform_tag(target, binary) for target in build_wheels.TARGETS}
 
     assert tags["aarch64-apple-darwin"] == "macosx_11_0_arm64"
-    assert tags["x86_64-apple-darwin"] == "macosx_10_12_x86_64"
+    assert "x86_64-apple-darwin" not in tags
     assert tags["x86_64-pc-windows-msvc"] == "win_amd64"
     assert tags["x86_64-unknown-linux-gnu"] == "manylinux_2_28_x86_64"
     assert tags["aarch64-unknown-linux-gnu"] == "manylinux_2_28_aarch64"

@@ -1,4 +1,4 @@
-// scythe:provenance v=0.22.2 backend=typescript-pg engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:9ff53cc56b9a2723 options=opt1:a33ec5812d75d376
+// scythe:provenance v=0.23.0 backend=typescript-pg engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:9ff53cc56b9a2723 options=opt1:a33ec5812d75d376
 import type { PoolClient } from "pg";
 import { z } from "zod";
 

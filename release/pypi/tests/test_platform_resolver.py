@@ -21,10 +21,9 @@ def _never() -> bool:
     return False
 
 
-def test_resolve_target_maps_all_five_known_platform_arch_pairs() -> None:
+def test_resolve_target_maps_all_four_known_platform_arch_pairs() -> None:
     assert resolve_target(sys_platform="linux", machine="x86_64").target == "x86_64-unknown-linux-gnu"
     assert resolve_target(sys_platform="linux", machine="aarch64").target == "aarch64-unknown-linux-gnu"
-    assert resolve_target(sys_platform="darwin", machine="x86_64").target == "x86_64-apple-darwin"
     assert resolve_target(sys_platform="darwin", machine="arm64").target == "aarch64-apple-darwin"
     assert resolve_target(sys_platform="win32", machine="AMD64").target == "x86_64-pc-windows-msvc"
 
@@ -41,6 +40,11 @@ def test_resolve_target_picks_tar_gz_for_unix_and_zip_for_windows() -> None:
 def test_resolve_target_hard_fails_on_musl_linux() -> None:
     with pytest.raises(UnsupportedPlatformError, match=r"musl libc.*cargo install scythe-cli"):
         resolve_target(sys_platform="linux", machine="x86_64", is_musl=True)
+
+
+def test_resolve_target_refuses_intel_macos_and_points_at_cargo() -> None:
+    with pytest.raises(UnsupportedPlatformError, match=r"Intel macOS.*cargo install scythe-cli"):
+        resolve_target(sys_platform="darwin", machine="x86_64")
 
 
 def test_resolve_target_falls_back_to_x64_with_warning_on_win32_arm64() -> None:

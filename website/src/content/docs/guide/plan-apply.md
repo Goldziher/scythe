@@ -145,7 +145,7 @@ the fingerprint check is not detected. Values are not migrated, so a step that t
 
 This GitHub Actions workflow plans each pull request against a database and fails when the plan needs a review: it has
 a destructive, locking or security step, or an object that cannot be planned. `plan` itself exits 2 for any pending
-change, so the script reads the flags from the JSON plan with `jq`. It needs a scythe release newer than 0.22.2.
+change, so the script reads the flags from the JSON plan with `jq`. It needs scythe 0.23.0 or newer.
 
 ```yaml
 name: Database plan

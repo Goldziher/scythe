@@ -43,11 +43,10 @@ from pathlib import Path, PurePosixPath
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 
-# The earliest macOS each Rust target supports by default; the release binaries
-# carry exactly these as their minimum OS version. Claiming an older one would
+# The earliest macOS the Rust target supports by default; the release binary
+# carries exactly this as its minimum OS version. Claiming an older one would
 # let pip install a binary the host cannot load.
 MACOS_ARM64_MIN = "11_0"
-MACOS_X86_64_MIN = "10_12"
 
 # The Linux archives are built in manylinux_2_28 containers. The tag is read out
 # of the binary's GLIBC_2.x symbol versions; this is only the fallback when the
@@ -73,7 +72,6 @@ class Target:
 
 TARGETS = (
     Target("aarch64-apple-darwin", "tar.gz", "scythe"),
-    Target("x86_64-apple-darwin", "tar.gz", "scythe"),
     Target("aarch64-unknown-linux-gnu", "tar.gz", "scythe"),
     Target("x86_64-unknown-linux-gnu", "tar.gz", "scythe"),
     Target("x86_64-pc-windows-msvc", "zip", "scythe.exe"),
@@ -113,8 +111,6 @@ def platform_tag(target: Target, binary: Path) -> str:
     """The PEP 425 platform tag for a target's wheel."""
     if target.triple == "aarch64-apple-darwin":
         return f"macosx_{MACOS_ARM64_MIN}_arm64"
-    if target.triple == "x86_64-apple-darwin":
-        return f"macosx_{MACOS_X86_64_MIN}_x86_64"
     if target.triple == "x86_64-pc-windows-msvc":
         return "win_amd64"
     machine = "aarch64" if target.triple.startswith("aarch64") else "x86_64"
@@ -270,7 +266,6 @@ def host_target() -> Target:
     system = platform.system()
     triples = {
         ("Darwin", "arm64"): "aarch64-apple-darwin",
-        ("Darwin", "x86_64"): "x86_64-apple-darwin",
         ("Linux", "aarch64"): "aarch64-unknown-linux-gnu",
         ("Linux", "x86_64"): "x86_64-unknown-linux-gnu",
         ("Windows", "amd64"): "x86_64-pc-windows-msvc",

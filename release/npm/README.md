@@ -18,7 +18,6 @@ pnpm exec scythe --version
    | Platform | Package |
    | --- | --- |
    | macOS (Apple silicon) | `scythe-cli-darwin-arm64` |
-   | macOS (Intel) | `scythe-cli-darwin-x64` |
    | Linux arm64 (glibc) | `scythe-cli-linux-arm64-gnu` |
    | Linux x64 (glibc) | `scythe-cli-linux-x64-gnu` |
    | Windows x64 | `scythe-cli-windows-x64` |
@@ -35,7 +34,7 @@ helpers sit beside the binary, because `scythe audit --cluster-scope` finds them
 ## Supported platforms
 
 - Linux x64 / arm64 (glibc only -- musl/Alpine is not supported; use `cargo install scythe-cli`)
-- macOS x64 / arm64
+- macOS arm64 (Apple silicon). Intel Macs have no prebuilt binary since 0.23.0; use `cargo install scythe-cli`
 - Windows x64 (Windows on ARM64 falls back to the x64 binary via emulation)
 
 ## Environment variables

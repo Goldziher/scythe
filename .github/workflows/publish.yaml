@@ -216,7 +216,6 @@ jobs:
           required=(
             "scythe-x86_64-unknown-linux-gnu.tar.gz"
             "scythe-aarch64-unknown-linux-gnu.tar.gz"
-            "scythe-x86_64-apple-darwin.tar.gz"
             "scythe-aarch64-apple-darwin.tar.gz"
             "scythe-x86_64-pc-windows-msvc.zip"
             "scythe_${version}_checksums.txt"
@@ -271,7 +270,7 @@ jobs:
               *-rc.* | *-beta* | *-alpha*) prerelease="--prerelease" ;;
             esac
             # ~keep Always a DRAFT. The build matrix uploads into it, and it stays
-            # ~keep invisible until finalize_release has seen all five archives and the
+            # ~keep invisible until finalize_release has seen all four archives and the
             # ~keep checksums file. A failed platform build therefore leaves a hidden
             # ~keep draft instead of the v0.20.0 state: a released version with none of
             # ~keep its archives.
@@ -310,8 +309,6 @@ jobs:
         include:
           - triple: aarch64-apple-darwin
             os: macos-26
-          - triple: x86_64-apple-darwin
-            os: macos-26-intel
           - triple: x86_64-pc-windows-msvc
             os: windows-2022
             # ~keep Fat LTO grows the MSVC binary instead of shrinking it.
@@ -441,7 +438,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Require all five archives before checksumming
+      - name: Require all four archives before checksumming
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -453,7 +450,7 @@ jobs:
             -q '.[].name' > /tmp/assets.txt
           missing=0
           for triple in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
-            aarch64-apple-darwin x86_64-apple-darwin; do
+            aarch64-apple-darwin; do
             grep -qx "scythe-${triple}.tar.gz" /tmp/assets.txt || { echo "::error::missing scythe-${triple}.tar.gz"; missing=$((missing + 1)); }
           done
           grep -qx "scythe-x86_64-pc-windows-msvc.zip" /tmp/assets.txt || { echo "::error::missing the Windows archive"; missing=$((missing + 1)); }
@@ -605,7 +602,7 @@ jobs:
             [ -s "extracted/$asset" ] || { echo "::error::missing release asset $asset" >&2; exit 1; }
           done
 
-          # ~keep --ignore-missing: the checksums file covers all five targets, and only
+          # ~keep --ignore-missing: the checksums file covers all four targets, and only
           # ~keep the Linux archive is downloaded here. Every other line stays unverified,
           # ~keep which the binstall and wrapper smoke tests cover from the published assets.
           ( cd extracted && sha256sum --check --ignore-missing "$checksums" )
@@ -688,7 +685,6 @@ jobs:
           required=(
             "scythe-x86_64-unknown-linux-gnu.tar.gz"
             "scythe-aarch64-unknown-linux-gnu.tar.gz"
-            "scythe-x86_64-apple-darwin.tar.gz"
             "scythe-aarch64-apple-darwin.tar.gz"
             "scythe-x86_64-pc-windows-msvc.zip"
             "scythe_${RELEASE_VERSION}_checksums.txt"
@@ -935,15 +931,9 @@ jobs:
               platform_dir=linux-x64-gnu
               ;;
             macOS)
-              if [ "$(uname -m)" = "arm64" ]; then
-                triple=aarch64-apple-darwin
-                package=scythe-cli-darwin-arm64
-                platform_dir=darwin-arm64
-              else
-                triple=x86_64-apple-darwin
-                package=scythe-cli-darwin-x64
-                platform_dir=darwin-x64
-              fi
+              triple=aarch64-apple-darwin
+              package=scythe-cli-darwin-arm64
+              platform_dir=darwin-arm64
               ;;
             Windows)
               triple=x86_64-pc-windows-msvc
@@ -1342,10 +1332,10 @@ jobs:
           uv venv .build-venv
           uv pip install --python .build-venv/bin/python build hatchling
           .build-venv/bin/python build_wheels.py --artifacts "$GITHUB_WORKSPACE/artifacts" --out dist
-          # Five platform wheels plus the py3-none-any fallback; no sdist.
+          # Four platform wheels plus the py3-none-any fallback; no sdist.
           count="$(find dist -maxdepth 1 -name '*.whl' | wc -l)"
-          [ "$count" -eq 6 ] || {
-            echo "::error::expected 6 wheels, built $count"
+          [ "$count" -eq 5 ] || {
+            echo "::error::expected 5 wheels, built $count"
             exit 1
           }
           if find dist -maxdepth 1 -name '*.tar.gz' | grep -q .; then
