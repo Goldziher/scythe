@@ -48,11 +48,13 @@ input too: a shadow database is not a sandbox. The target's own server is refuse
 `migration_format` of `dbmate`, `goose` or `node-pg-migrate` is therefore refused; name files that declare the schema
 as arguments instead. A dbmate or goose file is read up to its `down` marker. A file is refused when its down section
 cannot be told apart from the schema: a node-pg-migrate down section, a `down` marker without an `up` marker before it,
-or one inside an unclosed goose `StatementBegin`. `[check] ignore_objects` does not apply to plans.
+one inside an unclosed goose `StatementBegin`, or an `up` marker after the first `down` marker. `[check]
+ignore_objects` does not apply to plans.
 
 The history table of `scythe migrate`, `scythe_schema_migrations`, is not planned as a drop. Name any other with
 `--history-table <name|schema.name>` (repeatable): a table of `scythe migrate apply --table`, or another tool's, such as
-`pgmigrations`. A name is matched as the database spells it. Without it such a table is a drop like any other.
+`pgmigrations`. A name is matched as the database spells it, or as `migrate --table` folds it, to lower case. Without
+it such a table is a drop like any other.
 
 Privileges are compared with `--grants` and owners with `--ownership`.
 
@@ -113,14 +115,22 @@ flagged step and an error annotation for each object that cannot be planned.
 | security       | Can widen access                                                        | `--allow-security`    |
 
 Dropping an index or a constraint loses no data and needs no flag, so `apply` runs it as it is, a unique index
-included. There is no rename detection: a renamed column is a drop and an add.
+included. There is no rename detection: a renamed column is a drop and an add. Adding an identity to an existing column
+is flagged destructive, as its new sequence starts over among the values already there.
+
+The statements run with `TimeZone = 'UTC'` and `DateStyle = 'ISO, YMD'`. A column type change whose conversion may
+depend on `TimeZone`, `DateStyle` or `IntervalStyle`, such as `timestamp` to `timestamptz`, shows as a `DO` block that
+resets the three to what the `apply` session started with, from the database, the role and the connection. Check that
+this is what the existing values were written under. Other values computed for existing rows, such as the default of a
+new column, are computed in UTC.
 
 ## What apply does
 
 1. Refuses a plan with objects that cannot be planned, other session settings, or a step that is not allowed, before
    connecting.
 2. Sets `lock_timeout` (`--lock-timeout`, 10 seconds by default, `0` waits forever) and takes an advisory lock.
-3. Refuses when the server's major version differs or the live catalog no longer has the plan's fingerprint.
+3. Refuses when the server's major version differs, the live catalog no longer has the plan's fingerprint, or a step
+   revokes a privilege on an object whose owner the connecting role is not a member of, which the server would not do.
 4. Runs the steps PostgreSQL does not allow in a transaction with what uses them (new enum values), committing each.
 5. Runs all other steps in one transaction.
 

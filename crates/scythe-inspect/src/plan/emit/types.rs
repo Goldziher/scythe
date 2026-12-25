@@ -316,6 +316,9 @@ impl Emitter<'_> {
                     );
                     self.push(Role::Define, Phase::Types, object, Operation::Alter, sql)
                         .locking(check.validated);
+                    if old.iter().any(|other| other.name == check.name) {
+                        self.restore_check_comment(object, &check.name);
+                    }
                 }
                 Some(false) if check.validated => {
                     let sql = format!("ALTER DOMAIN {name} VALIDATE CONSTRAINT {}", ident(&check.name));
@@ -324,6 +327,16 @@ impl Emitter<'_> {
                 }
                 Some(_) => {}
             }
+        }
+    }
+
+    // A check that is dropped and added again loses its comment, which is no
+    // change when the desired one says the same.
+    fn restore_check_comment(&mut self, domain: &ObjectRef, check: &str) {
+        let object = object_ref(ObjectKind::Type, &domain.schema, &domain.name, check);
+        let find = |catalog: &ObjectCatalog| catalog.comments.iter().find(|c| c.object == object).cloned();
+        if let Some(comment) = find(self.desired).filter(|desired| find(self.live).as_ref() == Some(desired)) {
+            self.comment(&object, Some(&comment.text), Operation::Alter);
         }
     }
 

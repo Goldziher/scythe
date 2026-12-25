@@ -375,7 +375,7 @@ fn ends_untracked_construct(sql: &str, token: &Token) -> bool {
 
 // Where each line starts. With `lone_cr`, a carriage return that no line feed
 // follows ends a line too.
-fn line_starts(sql: &str, lone_cr: bool) -> Vec<usize> {
+pub(crate) fn line_starts(sql: &str, lone_cr: bool) -> Vec<usize> {
     let bytes = sql.as_bytes();
     let ends_line = |index: usize| {
         bytes[index] == b'\n' || (lone_cr && bytes[index] == b'\r' && bytes.get(index + 1) != Some(&b'\n'))

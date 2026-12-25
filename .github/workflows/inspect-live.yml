@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths:
       - "crates/scythe-inspect/**"
+      # Splits and cuts the schema files `scythe plan` runs.
+      - "crates/scythe-core/**"
       - "Cargo.toml"
       - "Cargo.lock"
       # Drift-rule default severities live here, and the live drift suite
@@ -31,10 +33,16 @@ on:
       - "crates/scythe-cli/tests/migrate_runner_mysql_live.rs"
       - "crates/scythe-cli/src/commands/migrate_run*"
       - "crates/scythe-cli/tests/check_mixed_engine_integration.rs"
+      - "crates/scythe-cli/tests/system_catalog_sqlx_live.rs"
+      # The built-in system catalog, which the live suites compare with a server, and the codegen
+      # rules for its internal types, which `system_catalog_sqlx_live` compiles against one.
+      - "crates/scythe-codegen/src/system_types.rs"
       - ".github/workflows/inspect-live.yml"
   pull_request:
     paths:
       - "crates/scythe-inspect/**"
+      # Splits and cuts the schema files `scythe plan` runs.
+      - "crates/scythe-core/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "crates/scythe-lint/src/rules/drift.rs"
@@ -54,6 +62,10 @@ on:
       - "crates/scythe-cli/tests/migrate_runner_mysql_live.rs"
       - "crates/scythe-cli/src/commands/migrate_run*"
       - "crates/scythe-cli/tests/check_mixed_engine_integration.rs"
+      - "crates/scythe-cli/tests/system_catalog_sqlx_live.rs"
+      # The built-in system catalog, which the live suites compare with a server, and the codegen
+      # rules for its internal types, which `system_catalog_sqlx_live` compiles against one.
+      - "crates/scythe-codegen/src/system_types.rs"
       - ".github/workflows/inspect-live.yml"
   workflow_dispatch:
 
@@ -401,4 +413,4 @@ jobs:
           SCYTHE_TEST_DATABASE_URL: postgres://scythe:scythe@localhost:5432/scythe_cli_live_test
           SCYTHE_TEST_SHADOW_DATABASE_URL: postgres://scythe:scythe@localhost:5433/scythe_cli_shadow
           SCYTHE_TEST_MYSQL_DATABASE_URL: mysql://root:scythe@127.0.0.1:3306/
-        run: cargo test -p scythe-cli --features live-tests --test lint_live --test check_mixed_engine_integration --test migrate_runner_live --test migrate_runner_mysql_live --test history_table_live --test schema_external_live --test plan_apply_live -- --test-threads=1
+        run: cargo test -p scythe-cli --features live-tests --test lint_live --test check_mixed_engine_integration --test migrate_runner_live --test migrate_runner_mysql_live --test history_table_live --test schema_external_live --test plan_apply_live --test system_catalog_sqlx_live -- --test-threads=1

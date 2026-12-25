@@ -9,9 +9,10 @@ use crate::snapshot::fetch::{NOT_VALID, collation_name, index_definition, not_ex
 
 use super::super::{
     ColumnObject, ColumnReference, ConstraintObject, ConstraintType, GeneratedColumn, IdentityColumn, IndexObject,
-    PartitionOf, QualifiedName, SequenceObject, SequenceSettings, TableObject, TableSecurity, ViewObject,
+    OutsidePartition, PartitionOf, QualifiedName, SequenceObject, SequenceSettings, TableObject, TableSecurity,
+    ViewObject,
 };
-use super::{COLUMN_OPTIONS, Reader, deparsed, expression, owned_in_scope};
+use super::{COLUMN_OPTIONS, Reader, deparsed, expression, in_scope, owned_in_scope};
 
 // `reloptions` in a fixed order: the server keeps the order they were set in.
 // Those of a table's TOAST relation are the table's `toast.` parameters.
@@ -80,6 +81,39 @@ fn column(row: &Row) -> Result<ColumnObject, InspectError> {
 }
 
 impl Reader<'_> {
+    pub(super) async fn outside_partitions(&self) -> Result<Vec<OutsidePartition>, InspectError> {
+        let sql = format!(
+            "WITH RECURSIVE below(schema, name, oid) AS ( \
+                 SELECT n.nspname::text, c.relname::text, c.oid \
+                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE c.relkind = 'p' AND {tables} \
+                 UNION ALL \
+                 SELECT b.schema, b.name, i.inhrelid FROM below b JOIN pg_inherits i ON i.inhparent = b.oid \
+             ) \
+             SELECT b.schema, b.name, n.nspname::text AS partition_schema, c.relname::text AS partition_name \
+             FROM below b \
+             JOIN pg_class c ON c.oid = b.oid \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE NOT ({scope})",
+            tables = owned_in_scope("pg_class", "c.oid"),
+            scope = in_scope()
+        );
+        let rows = self.rows("outside-partitions", &sql).await?;
+        Ok(rows
+            .iter()
+            .map(|row| OutsidePartition {
+                table: QualifiedName {
+                    schema: row.get("schema"),
+                    name: row.get("name"),
+                },
+                partition: QualifiedName {
+                    schema: row.get("partition_schema"),
+                    name: row.get("partition_name"),
+                },
+            })
+            .collect())
+    }
+
     pub(super) async fn tables(&self) -> Result<(Vec<TableObject>, Vec<TableSecurity>), InspectError> {
         let sql = format!(
             "SELECT n.nspname::text AS schema, c.relname::text AS name, \

@@ -977,3 +977,127 @@ COMMENT ON FUNCTION f() IS 'one';
         .collect();
     assert!(again.is_empty(), "{plan}");
 }
+
+#[tokio::test]
+async fn should_refuse_to_revoke_a_grant_another_role_made() {
+    let suite = suite().await;
+    let live = "CREATE TABLE t (id integer); \
+                GRANT SELECT ON t TO plan_owner WITH GRANT OPTION; \
+                SET ROLE plan_owner; GRANT SELECT ON t TO plan_reader; RESET ROLE";
+    let (target, client) = suite.target("plan_delegated", live).await;
+    let desired = "CREATE TABLE t (id integer); GRANT SELECT ON t TO plan_owner WITH GRANT OPTION;";
+
+    let comparison = compare(&target, desired, &everything()).await.expect("compare");
+    let plan = Plan::new(&comparison, &everything());
+
+    suite.drop("plan_delegated", client).await;
+    let kinds: Vec<&str> = plan.unsupported.iter().map(|u| u.kind.as_str()).collect();
+    assert_eq!(kinds, ["revoke of a grant another role made"], "{plan}");
+    assert_eq!(plan.steps, [], "{plan}");
+}
+
+#[tokio::test]
+async fn should_convert_data_under_the_settings_of_the_database() {
+    let suite = suite().await;
+    let live = "CREATE TABLE t (at timestamp, day date); \
+                INSERT INTO t VALUES ('2024-06-01 12:00', '2024-01-02'); \
+                ALTER DATABASE plan_conversion SET timezone = 'Europe/Berlin'; \
+                ALTER DATABASE plan_conversion SET datestyle = 'SQL, DMY'";
+    let (target, client) = suite.target("plan_conversion", live).await;
+    let desired = "CREATE TABLE t (at timestamptz, day text);";
+
+    let comparison = compare(&target, desired, &defaults()).await.expect("compare");
+    let plan = Plan::new(&comparison, &defaults());
+    assert_eq!(plan.unsupported, [], "{plan}");
+    apply(&target, &plan, &ALLOW_ALL).await.expect("apply");
+    // Database settings reach the sessions opened after they were set.
+    let session = connect(&target).await;
+    let row = session
+        .query_one(
+            "SELECT to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI'), day FROM t",
+            &[],
+        )
+        .await
+        .expect("read the row");
+
+    drop(session);
+    suite.drop("plan_conversion", client).await;
+    assert_eq!(row.get::<_, String>(0), "2024-06-01 10:00", "{plan}");
+    assert_eq!(row.get::<_, String>(1), "02/01/2024", "{plan}");
+}
+
+#[tokio::test]
+async fn should_rename_a_table_that_keeps_the_name_of_its_key() {
+    const OLD: &str = "\
+CREATE TABLE a (id integer CONSTRAINT things_pkey PRIMARY KEY, v integer CONSTRAINT things_v UNIQUE);
+CREATE TABLE c (a_id integer CONSTRAINT c_a REFERENCES a);
+";
+    let new = OLD
+        .replace("TABLE a ", "TABLE b ")
+        .replace("REFERENCES a", "REFERENCES b");
+    round_trip("plan_edge_rename", OLD, &new, &defaults()).await;
+}
+
+#[tokio::test]
+async fn should_keep_the_comment_of_a_domain_check_it_adds_again() {
+    const OLD: &str = "\
+CREATE DOMAIN d AS integer CONSTRAINT pos CHECK (VALUE > 0);
+COMMENT ON CONSTRAINT pos ON DOMAIN d IS 'why';
+";
+    let new = OLD.replace("VALUE > 0", "VALUE > 1");
+    round_trip("plan_edge_domain_comment", OLD, &new, &defaults()).await;
+}
+
+#[tokio::test]
+async fn should_not_drop_partitions_of_schemas_that_were_not_selected() {
+    let suite = suite().await;
+    let live = "CREATE SCHEMA s; CREATE SCHEMA o; \
+                CREATE TABLE s.p (k integer) PARTITION BY LIST (k); \
+                CREATE TABLE o.p1 PARTITION OF s.p FOR VALUES IN (1); \
+                CREATE TABLE s.p2 PARTITION OF s.p FOR VALUES IN (2) PARTITION BY LIST (k); \
+                CREATE TABLE o.p2a PARTITION OF s.p2 FOR VALUES IN (2)";
+    let (target, client) = suite.target("plan_outside_partition", live).await;
+    let options = CompareOptions {
+        schemas: vec!["s".into()],
+        ..defaults()
+    };
+
+    let comparison = compare(&target, "CREATE SCHEMA s; CREATE TABLE s.z (i integer);", &options)
+        .await
+        .expect("compare");
+    let plan = Plan::new(&comparison, &options);
+
+    suite.drop("plan_outside_partition", client).await;
+    let found: Vec<String> = plan
+        .unsupported
+        .iter()
+        .map(|u| format!("{}: {}.{}", u.kind, u.schema, u.name))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            "partition of a dropped table outside the selected schemas: o.p1",
+            "partition of a dropped table outside the selected schemas: o.p2a",
+        ],
+        "{plan}"
+    );
+    assert_eq!(plan.steps, [], "{plan}");
+}
+
+#[tokio::test]
+async fn should_refuse_to_drop_a_function_an_unchanged_domain_check_calls() {
+    let suite = suite().await;
+    let old = "CREATE FUNCTION f(a integer) RETURNS integer IMMUTABLE LANGUAGE sql AS 'SELECT a'; \
+               CREATE DOMAIN d AS integer CHECK (f(VALUE) > 0); CREATE TABLE t (x d)";
+    // The added argument is a new function, and the check's text stays.
+    let new = "CREATE FUNCTION f(a integer, b integer DEFAULT 0) RETURNS integer IMMUTABLE LANGUAGE sql AS 'SELECT a'; \
+               CREATE DOMAIN d AS integer CHECK (f(VALUE) > 0); CREATE TABLE t (x d);";
+    let (target, client) = suite.target("plan_domain_function", old).await;
+
+    let comparison = compare(&target, new, &defaults()).await.expect("compare");
+    let plan = Plan::new(&comparison, &defaults());
+
+    suite.drop("plan_domain_function", client).await;
+    let kinds: Vec<&str> = plan.unsupported.iter().map(|u| u.kind.as_str()).collect();
+    assert_eq!(kinds, ["drop of a function a domain check uses"], "{plan}");
+}
