@@ -37,10 +37,18 @@ const SUITE_LOCK: i64 = 0x5C17_4E02;
 // Held for the life of the test: the connection owns the advisory lock.
 async fn suite_lock() -> Client {
     let client = connect().await;
-    client
-        .batch_execute(&format!("SELECT pg_advisory_lock({SUITE_LOCK})"))
+    // Polled, not `pg_advisory_lock`: a statement waiting for the lock holds a
+    // snapshot, and `DETACH PARTITION ... CONCURRENTLY` in the test that has the
+    // lock waits for every such snapshot.
+    let attempt = format!("SELECT pg_try_advisory_lock({SUITE_LOCK})");
+    while !client
+        .query_one(&attempt, &[])
         .await
-        .expect("test setup: suite lock");
+        .expect("test setup: suite lock")
+        .get::<_, bool>(0)
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     client
 }
 
