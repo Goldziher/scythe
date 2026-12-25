@@ -17,10 +17,11 @@ use super::{COLUMN_OPTIONS, Reader, deparsed, in_scope, owned_in_scope};
 // another object is named as that object: a constraint's index as the
 // constraint, an identity sequence as its table, a range's constructor functions
 // as the range. A partition's copies of indexes, constraints and triggers are
-// left out, as they are from the lists.
+// left out, as they are from the lists. What is folded into a table, and every
+// index, belongs to an extension when its table does, as in the lists.
 const OBJECTS: &str = "\
 raw(classid, objid, member_class, member_id, kind, schema, name, member) AS ( \
-    SELECT 'pg_class'::regclass::oid, c.oid, 'pg_class'::regclass::oid, c.oid, \
+    SELECT 'pg_class'::regclass::oid, c.oid, 'pg_class'::regclass::oid, coalesce(t.oid, ix.indrelid, c.oid), \
            CASE WHEN con.oid IS NOT NULL THEN 'constraint' WHEN ids.refobjid IS NOT NULL THEN 'table' \
                 WHEN c.relkind IN ('r', 'p', 'f') THEN 'table' WHEN c.relkind IN ('v', 'm') THEN 'view' \
                 WHEN c.relkind = 'S' THEN 'sequence' WHEN c.relkind = 'c' THEN 'type' ELSE 'index' END, \
@@ -31,6 +32,7 @@ raw(classid, objid, member_class, member_id, kind, schema, name, member) AS ( \
     LEFT JOIN pg_depend ids ON c.relkind = 'S' AND ids.classid = 'pg_class'::regclass AND ids.objid = c.oid \
       AND ids.refclassid = 'pg_class'::regclass AND ids.deptype = 'i' \
     LEFT JOIN pg_class t ON t.oid = coalesce(con.conrelid, ids.refobjid) \
+    LEFT JOIN pg_index ix ON ix.indexrelid = c.oid \
     WHERE c.relkind IN ('r', 'p', 'f', 'v', 'm', 'S', 'c', 'i', 'I') \
       AND NOT (c.relkind IN ('i', 'I') AND EXISTS (SELECT 1 FROM pg_inherits ih WHERE ih.inhrelid = c.oid)) \
     UNION ALL \

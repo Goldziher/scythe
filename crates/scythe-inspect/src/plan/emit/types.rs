@@ -412,14 +412,15 @@ impl Emitter<'_> {
         let Some(found) = find_sequence(self.live, object) else {
             return;
         };
-        // A sequence goes with the column that owns it.
+        // A sequence goes with the column that owns it. A column of a table
+        // that is not listed, such as an extension's, is not dropped by the plan.
         let goes_along = found.owned_by.as_ref().is_some_and(|c| {
-            let table = self
-                .desired
-                .tables
-                .iter()
-                .find(|t| t.schema == c.schema && t.name == c.table);
-            !table.is_some_and(|t| t.columns.iter().any(|column| column.name == c.column))
+            let listed = |catalog: &ObjectCatalog| {
+                catalog.tables.iter().any(|t| {
+                    t.schema == c.schema && t.name == c.table && t.columns.iter().any(|column| column.name == c.column)
+                })
+            };
+            listed(self.live) && !listed(self.desired)
         });
         if goes_along {
             return;

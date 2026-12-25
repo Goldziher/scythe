@@ -1,8 +1,9 @@
 use crate::objects::{
-    ColumnObject, CommentObject, ConstraintObject, ConstraintType, DependencyEdge, FunctionObject, GeneratedColumn,
-    GrantObject, GrantTarget, Grantee, IdentityColumn, IndexObject, ObjectCatalog, ObjectKind, ObjectRef, PartitionOf,
-    PolicyCommand, PolicyObject, QualifiedName, RoutineKind, SchemaObject, TableObject, TableSecurity, TriggerObject,
-    TriggerState, TypeDefinition, TypeObject, UnsupportedObject, ViewObject,
+    ColumnObject, ColumnReference, CommentObject, ConstraintObject, ConstraintType, DependencyEdge, FunctionObject,
+    GeneratedColumn, GrantObject, GrantTarget, Grantee, IdentityColumn, IndexObject, ObjectCatalog, ObjectKind,
+    ObjectRef, PartitionOf, PolicyCommand, PolicyObject, QualifiedName, RoutineKind, SchemaObject, SequenceObject,
+    SequenceSettings, TableObject, TableSecurity, TriggerObject, TriggerState, TypeDefinition, TypeObject,
+    UnsupportedObject, ViewObject,
 };
 
 use super::super::{
@@ -243,6 +244,36 @@ fn should_put_what_a_default_calls_before_it_and_what_uses_a_dropped_object_firs
         remove.steps.iter().map(|s| s.destructive).collect::<Vec<_>>(),
         [true, true, false]
     );
+}
+
+#[test]
+fn should_drop_a_sequence_owned_by_a_column_of_an_unlisted_table() {
+    let mut live = catalog();
+    live.sequences.push(SequenceObject {
+        schema: "public".into(),
+        name: "s".into(),
+        owner: "owner".into(),
+        settings: SequenceSettings {
+            data_type: "bigint".into(),
+            start: "1".into(),
+            increment: "1".into(),
+            minimum: "1".into(),
+            maximum: "9".into(),
+            cache: "1".into(),
+            cycle: false,
+        },
+        // An extension's table is not listed, so the plan cannot drop it.
+        owned_by: Some(ColumnReference {
+            schema: "public".into(),
+            table: "owned".into(),
+            column: "id".into(),
+        }),
+    });
+
+    let plan = plan(live, catalog());
+
+    let sql: Vec<_> = plan.steps.iter().map(|s| s.sql.as_str()).collect();
+    assert_eq!(sql, [r#"DROP SEQUENCE "public"."s""#]);
 }
 
 #[test]

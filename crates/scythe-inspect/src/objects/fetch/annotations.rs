@@ -7,6 +7,7 @@ use crate::snapshot::fetch::{collation_name, not_extension_member};
 use super::super::{CommentObject, ExtensionState, ObjectRef};
 use super::behaviour::NOT_INTERNAL_FUNCTION;
 use super::dependencies::object_kind;
+use super::relations::OPTIONS;
 use super::{COLUMN_COMPRESSION, COLUMN_OPTIONS, COLUMN_STORAGE, Reader, deparsed, in_scope};
 
 impl Reader<'_> {
@@ -60,43 +61,51 @@ impl Reader<'_> {
              FROM {relations} {table} JOIN pg_index i ON i.indrelid = c.oid \
              JOIN pg_class ic ON ic.oid = i.indexrelid WHERE {scope} \
              UNION ALL \
+             SELECT x.extname::text AS extension, n.nspname::text, c.relname::text, 'parameter', \
+                    split_part(param, '=', 1), param \
+             FROM {relations} {table} CROSS JOIN LATERAL unnest({OPTIONS}) param \
+             WHERE c.relkind IN ('r', 'p', 'v', 'm') AND {scope} \
+             UNION ALL \
              SELECT x.extname::text AS extension, n.nspname::text, c.relname::text, 'owner', '', pg_get_userbyid(c.relowner)::text \
              FROM {relations} {table} WHERE c.relowner <> x.extowner AND c.relowner <> 10 AND {scope} \
              UNION ALL \
              SELECT x.extname::text AS extension, n.nspname::text, p.proname::text, 'function', oidvectortypes(p.proargtypes), \
                     concat_ws(' ', CASE WHEN p.prosecdef THEN 'SECURITY DEFINER' END, \
-                        (SELECT string_agg(s, ' ' ORDER BY s) FROM unnest(p.proconfig) s), \
+                        'SET ' || array_to_json(CASE WHEN p.proconfig IS NOT NULL THEN ARRAY( \
+                            SELECT s FROM unnest(p.proconfig) s ORDER BY s COLLATE \"C\") END)::text, \
                         CASE WHEN p.proowner <> x.extowner AND p.proowner <> 10 \
                              THEN 'OWNER ' || pg_get_userbyid(p.proowner)::text END) \
              FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace {function} \
              WHERE (p.prosecdef OR p.proconfig IS NOT NULL OR (p.proowner <> x.extowner AND p.proowner <> 10)) \
                AND {scope} \
              UNION ALL \
-             SELECT x.extname::text AS extension, n.nspname::text, c.relname::text, 'comment', coalesce(a.attname::text, ''), d.description \
+             SELECT x.extname::text AS extension, n.nspname::text, c.relname::text, \
+                    CASE WHEN a.attname IS NULL THEN 'relation comment' ELSE 'column comment' END, \
+                    coalesce(a.attname::text, ''), d.description \
              FROM {relations} {table} \
              JOIN pg_description d ON d.classoid = 'pg_class'::regclass AND d.objoid = c.oid \
              LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = d.objsubid AND d.objsubid > 0 \
              WHERE {scope} \
              UNION ALL \
-             SELECT x.extname::text AS extension, n.nspname::text, p.proname::text, 'comment', oidvectortypes(p.proargtypes), d.description \
+             SELECT x.extname::text AS extension, n.nspname::text, p.proname::text, 'function comment', oidvectortypes(p.proargtypes), d.description \
              FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace {function} \
              JOIN pg_description d ON d.classoid = 'pg_proc'::regclass AND d.objoid = p.oid WHERE {scope} \
              UNION ALL \
-             SELECT x.extname::text AS extension, n.nspname::text, c.relname::text, 'comment', con.conname::text, d.description \
+             SELECT x.extname::text AS extension, n.nspname::text, c.relname::text, 'constraint comment', con.conname::text, d.description \
              FROM {relations} {table} JOIN pg_constraint con ON con.conrelid = c.oid \
              JOIN pg_description d ON d.classoid = 'pg_constraint'::regclass AND d.objoid = con.oid \
              WHERE {scope} \
              UNION ALL \
-             SELECT x.extname::text AS extension, n.nspname::text, c.relname::text, 'comment', ic.relname::text, d.description \
+             SELECT x.extname::text AS extension, n.nspname::text, c.relname::text, 'index comment', ic.relname::text, d.description \
              FROM {relations} {table} JOIN pg_index i ON i.indrelid = c.oid \
              JOIN pg_class ic ON ic.oid = i.indexrelid \
              JOIN pg_description d ON d.classoid = 'pg_class'::regclass AND d.objoid = ic.oid WHERE {scope} \
              UNION ALL \
-             SELECT x.extname::text AS extension, n.nspname::text, t.typname::text, 'comment', '', d.description \
+             SELECT x.extname::text AS extension, n.nspname::text, t.typname::text, 'type comment', '', d.description \
              FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace {data_type} \
              JOIN pg_description d ON d.classoid = 'pg_type'::regclass AND d.objoid = t.oid WHERE {scope} \
              UNION ALL \
-             SELECT x.extname::text AS extension, '', n.nspname::text, 'comment', '', d.description \
+             SELECT x.extname::text AS extension, '', n.nspname::text, 'schema comment', '', d.description \
              FROM pg_namespace n {namespace} \
              JOIN pg_description d ON d.classoid = 'pg_namespace'::regclass AND d.objoid = n.oid WHERE {scope}"
         );

@@ -96,9 +96,12 @@ pub struct ExtensionState {
     pub schema: String,
     /// The table, view or function.
     pub name: String,
-    /// `column`, `constraint`, `index`, `function`, `owner` or `comment`.
+    /// `column`, `constraint`, `index`, `parameter`, `function` or `owner`; a
+    /// comment is `relation comment`, `column comment` and so on, after what it
+    /// is on.
     pub kind: String,
-    /// The column, constraint or index name, or a function's signature.
+    /// The column, constraint, index or storage parameter name, or a
+    /// function's signature.
     pub member: String,
     pub definition: String,
 }

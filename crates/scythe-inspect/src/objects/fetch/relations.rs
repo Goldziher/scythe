@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use tokio_postgres::Row;
 
 use crate::error::InspectError;
-use crate::snapshot::fetch::{NOT_VALID, collation_name, index_definition, not_extension_member, view_query};
+use crate::snapshot::fetch::{NOT_VALID, collation_name, index_definition, view_query};
 
 use super::super::{
     ColumnObject, ColumnReference, ConstraintObject, ConstraintType, GeneratedColumn, IdentityColumn, IndexObject,
@@ -18,7 +18,7 @@ use super::{
 
 // `reloptions` in a fixed order: the server keeps the order they were set in.
 // Those of a table's TOAST relation are the table's `toast.` parameters.
-const OPTIONS: &str = "ARRAY(SELECT o FROM unnest(c.reloptions || ARRAY( \
+pub(super) const OPTIONS: &str = "ARRAY(SELECT o FROM unnest(c.reloptions || ARRAY( \
          SELECT 'toast.' || x FROM pg_class tc, unnest(tc.reloptions) x WHERE tc.oid = c.reltoastrelid)) o \
      ORDER BY o COLLATE \"C\")";
 
@@ -315,12 +315,11 @@ impl Reader<'_> {
              JOIN pg_namespace n ON n.oid = c.relnamespace \
              LEFT JOIN pg_depend d ON d.classid = 'pg_class'::regclass AND d.objid = c.oid \
                AND d.refclassid = 'pg_class'::regclass AND d.deptype = 'a' AND d.refobjsubid > 0 \
-             LEFT JOIN pg_class t ON t.oid = d.refobjid AND {} \
+             LEFT JOIN pg_class t ON t.oid = d.refobjid \
              LEFT JOIN pg_namespace tn ON tn.oid = t.relnamespace \
              LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = d.refobjsubid \
              WHERE NOT EXISTS (SELECT 1 FROM pg_depend i WHERE i.classid = 'pg_class'::regclass \
                                AND i.objid = c.oid AND i.deptype = 'i') AND {}",
-            not_extension_member("pg_class", "t.oid"),
             owned_in_scope("pg_class", "c.oid")
         );
         let rows = self.rows("sequences", &sql).await?;

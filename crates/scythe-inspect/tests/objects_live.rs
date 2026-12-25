@@ -1310,7 +1310,7 @@ async fn should_read_what_a_user_can_change_on_an_extension_object() {
         "obj_xst",
         "DROP EXTENSION IF EXISTS citext CASCADE;
          CREATE EXTENSION citext SCHEMA obj_xst;
-         CREATE TABLE owned (id int);
+         CREATE TABLE owned (id int, note text);
          ALTER EXTENSION citext ADD TABLE owned;",
     )
     .await;
@@ -1319,7 +1319,12 @@ async fn should_read_what_a_user_can_change_on_an_extension_object() {
         .batch_execute(
             "ALTER TABLE owned ADD COLUMN extra int DEFAULT 1;
              ALTER TABLE owned ADD CONSTRAINT owned_check CHECK (id > 0);
+             ALTER TABLE owned SET (fillfactor = 70, toast.autovacuum_enabled = false);
              ALTER FUNCTION citext_cmp(citext, citext) SECURITY DEFINER;
+             ALTER FUNCTION citext_cmp(citext, citext) SET app.a = 'x app.b=y';
+             ALTER FUNCTION citext_eq(citext, citext) SET app.a = 'x';
+             ALTER FUNCTION citext_eq(citext, citext) SET app.b = 'y';
+             COMMENT ON TABLE owned IS 'table';
              COMMENT ON CONSTRAINT owned_check ON owned IS 'mine';
              COMMENT ON TYPE citext IS 'changed'",
         )
@@ -1341,13 +1346,68 @@ async fn should_read_what_a_user_can_change_on_an_extension_object() {
     assert_eq!(
         added,
         vec![
-            ("comment", "", "changed"),
-            ("function", "obj_xst.citext, obj_xst.citext", "SECURITY DEFINER"),
+            ("type comment", "", "changed"),
+            (
+                "function",
+                "obj_xst.citext, obj_xst.citext",
+                r#"SECURITY DEFINER SET ["app.a=x app.b=y"]"#
+            ),
+            (
+                "function",
+                "obj_xst.citext, obj_xst.citext",
+                r#"SET ["app.a=x","app.b=y"]"#
+            ),
             ("column", "extra", "integer 1"),
-            ("comment", "owned_check", "mine"),
             ("constraint", "owned_check", "CHECK ((id > 0))"),
+            ("constraint comment", "owned_check", "mine"),
+            ("parameter", "fillfactor", "fillfactor=70"),
+            (
+                "parameter",
+                "toast.autovacuum_enabled",
+                "toast.autovacuum_enabled=false"
+            ),
+            ("relation comment", "", "table"),
         ]
     );
+}
+
+#[tokio::test]
+async fn should_keep_user_objects_on_an_extension_table_consistent() {
+    let _lock = suite_lock().await;
+    let client = fixture(
+        "obj_xidx",
+        "DROP EXTENSION IF EXISTS citext CASCADE;
+         CREATE EXTENSION citext SCHEMA obj_xidx;
+         CREATE TABLE owned (id int);
+         ALTER EXTENSION citext ADD TABLE owned;
+         CREATE INDEX owned_idx ON owned (id);
+         CREATE SEQUENCE counter OWNED BY owned.id;",
+    )
+    .await;
+    let catalog = read(&["obj_xidx"], false).await;
+    client
+        .batch_execute("DROP EXTENSION citext CASCADE")
+        .await
+        .expect("cleanup extension");
+    drop_schemas(&["obj_xidx"]).await;
+
+    let unlisted: Vec<_> = catalog
+        .dependencies
+        .iter()
+        .chain(&catalog.column_dependencies)
+        .flat_map(|edge| [&edge.dependent, &edge.referenced])
+        .filter(|node| node.name == "owned_idx" || node.name == "owned")
+        .collect();
+    assert!(unlisted.is_empty(), "{unlisted:#?}");
+    let owners: Vec<_> = catalog
+        .sequences
+        .iter()
+        .map(|s| {
+            let by = s.owned_by.as_ref().map(|c| (c.table.as_str(), c.column.as_str()));
+            (s.name.as_str(), by)
+        })
+        .collect();
+    assert_eq!(owners, [("counter", Some(("owned", "id")))]);
 }
 
 #[tokio::test]
