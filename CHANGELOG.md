@@ -33,7 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `[lint.rules]` entry that names no rule was silently ignored: a mistyped id left its rule on, and
   `SC-ALLOW01` / `SC-ALLOW02`, whose severity is fixed, could not be switched off. `scythe check`,
   `scythe lint` and `scythe audit` now warn once on stderr, naming the id and the closest known id.
-  The exit code of a config with such an entry is unchanged.
+  The exit code of a config with such an entry is unchanged. An
+  `[audit] extra_rules` file that does not load is named beside the unknown ids.
 - A placeholder under nested casts inside `= ANY(...)` (`$1::bigint[]::oid[]`) is bound instead of reported as unbound.
 - The CLI now tells the analyzer which `engine` a schema is for, views in the schema included; before, every engine of
   the PostgreSQL dialect was analyzed as PostgreSQL itself. Redshift and DuckDB queries no longer resolve

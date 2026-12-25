@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 
 use tempfile::TempDir;
 
-const SCHEMA: &str = "CREATE TABLE users (id INT NOT NULL PRIMARY KEY, name TEXT NOT NULL);\n";
+const SCHEMA: &str = "CREATE TABLE users (id BIGINT NOT NULL PRIMARY KEY, name TEXT NOT NULL);\n";
 
 const QUERIES: &str = "-- @name GetUser\n-- @returns :one\nSELECT id, name FROM users WHERE id = $1;\n";
 
@@ -33,8 +33,20 @@ fn append(config: &Path, extra: &str) {
     std::fs::write(config, text).unwrap();
 }
 
-const USER_RULE: &str = "id = \"X-CUSTOM01\"\nname = \"custom\"\nseverity = \"warn\"\ndescription = \"d\"\nmessage = \"m\"\n\
+const USER_RULE: &str = "id = \"USER-CUSTOM01\"\nname = \"custom\"\nseverity = \"warn\"\ndescription = \"d\"\nmessage = \"m\"\n\
      matcher = \"function_name_in_set\"\n\n";
+
+/// Writes `rules.toml`, an `[audit] extra_rules` file holding one rule with `id`.
+fn write_rule_file(dir: &Path, id: &str) {
+    let rule = USER_RULE
+        .replace("USER-CUSTOM01", id)
+        .replace("id =", "schema_version = 1\n\n[[rule]]\nid =");
+    std::fs::write(
+        dir.join("rules.toml"),
+        rule + "[rule.matcher_args]\nfunctions = [\"dump\"]\n",
+    )
+    .unwrap();
+}
 
 fn occurrences(text: &str, needle: &str) -> usize {
     text.matches(needle).count()
@@ -109,6 +121,7 @@ fn the_fixed_severity_allow_rules_say_so() {
             assert!(text.contains(id), "{args:?}: {text}");
             assert!(text.contains("severity is fixed"), "{args:?}: {text}");
             assert!(!text.contains("unknown rule id"), "{args:?}: {text}");
+            assert!(!text.contains("@allow"), "{args:?}: {text}");
         }
     }
 }
@@ -164,10 +177,10 @@ fn an_unknown_rule_id_in_a_config_with_strict_set_is_an_error() {
 #[test]
 fn a_user_defined_audit_rule_id_is_known() {
     let dir = TempDir::new().unwrap();
-    let config = project(dir.path(), "\"X-CUSTOM01\" = \"warn\"\n");
+    let config = project(dir.path(), "\"USER-CUSTOM01\" = \"warn\"\n");
     let mut text = std::fs::read_to_string(&config).unwrap();
     text.push_str(
-        "\n[[audit.rule]]\nid = \"X-CUSTOM01\"\nname = \"custom\"\nseverity = \"warn\"\ndescription = \"d\"\n\
+        "\n[[audit.rule]]\nid = \"USER-CUSTOM01\"\nname = \"custom\"\nseverity = \"warn\"\ndescription = \"d\"\n\
          message = \"m\"\nmatcher = \"function_name_in_set\"\n\n[audit.rule.matcher_args]\nfunctions = [\"dump\"]\n",
     );
     std::fs::write(&config, text).unwrap();
@@ -175,6 +188,7 @@ fn a_user_defined_audit_rule_id_is_known() {
     let output = run(&["audit"], &config);
 
     let text = stderr(&output);
+    assert!(output.status.success(), "{text}");
     assert!(!text.contains("unknown rule id"), "{text}");
 }
 
@@ -182,26 +196,64 @@ fn a_user_defined_audit_rule_id_is_known() {
 fn a_user_defined_audit_rule_id_is_known_to_every_command() {
     for args in COMMANDS {
         let dir = TempDir::new().unwrap();
-        let config = project(dir.path(), "\"X-CUSTOM01\" = \"warn\"\n\"X-EXTRA01\" = \"warn\"\n");
+        let config = project(
+            dir.path(),
+            "\"USER-CUSTOM01\" = \"warn\"\n\"USER-EXTRA01\" = \"warn\"\n",
+        );
         append(
             &config,
             &format!(
                 "\n[audit]\nextra_rules = [\"rules.toml\"]\n\n[[audit.rule]]\n{USER_RULE}[audit.rule.matcher_args]\nfunctions = [\"dump\"]\n"
             ),
         );
-        std::fs::write(
-            dir.path().join("rules.toml"),
-            USER_RULE
-                .replace("X-CUSTOM01", "X-EXTRA01")
-                .replace("id =", "schema_version = 1\n\n[[rule]]\nid =")
-                + "[rule.matcher_args]\nfunctions = [\"dump\"]\n",
-        )
-        .unwrap();
+        write_rule_file(dir.path(), "USER-EXTRA01");
 
         let output = run(args, &config);
 
         let text = stderr(&output);
+        assert!(output.status.success(), "{args:?}: {text}");
         assert!(!text.contains("unknown rule id"), "{args:?}: {text}");
+    }
+}
+
+#[test]
+fn a_user_rule_id_without_the_user_prefix_is_not_known() {
+    for args in COMMANDS {
+        let dir = TempDir::new().unwrap();
+        let config = project(dir.path(), "\"SC-FOO\" = \"off\"\n\"SC-BAR\" = \"off\"\n");
+        let rule = USER_RULE.replace("USER-CUSTOM01", "SC-FOO");
+        append(
+            &config,
+            &format!(
+                "\n[audit]\nextra_rules = [\"rules.toml\"]\n\n[[audit.rule]]\n{rule}[audit.rule.matcher_args]\nfunctions = [\"dump\"]\n"
+            ),
+        );
+        write_rule_file(dir.path(), "SC-BAR");
+
+        let text = stderr(&run(args, &config));
+
+        assert!(text.contains("unknown rule id \"SC-FOO\""), "{args:?}: {text}");
+        assert!(text.contains("unknown rule id \"SC-BAR\""), "{args:?}: {text}");
+    }
+}
+
+#[test]
+fn an_extra_rules_file_that_does_not_load_is_named_with_the_unknown_id() {
+    for args in COMMANDS {
+        for content in [None, Some("not toml [")] {
+            let dir = TempDir::new().unwrap();
+            let config = project(dir.path(), "\"USER-EXTRA01\" = \"warn\"\n");
+            append(&config, "\n[audit]\nextra_rules = [\"broken-rules.toml\"]\n");
+            if let Some(content) = content {
+                std::fs::write(dir.path().join("broken-rules.toml"), content).unwrap();
+            }
+
+            let text = stderr(&run(args, &config));
+
+            assert!(text.contains("unknown rule id \"USER-EXTRA01\""), "{args:?}: {text}");
+            let named = text.contains("[audit] extra_rules did not load") && text.contains("broken-rules.toml");
+            assert!(named, "{args:?}: {text}");
+        }
     }
 }
 
@@ -327,6 +379,8 @@ fn the_fixed_severity_message_says_which_severity() {
         text.contains("\"SC-ALLOW02\" has no effect: its severity is fixed (warn)"),
         "{text}"
     );
+    assert!(text.contains("correct the malformed annotation"), "{text}");
+    assert!(text.contains("remove the unused annotation"), "{text}");
 }
 
 #[test]

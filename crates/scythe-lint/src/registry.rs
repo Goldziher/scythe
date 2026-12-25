@@ -129,8 +129,12 @@ pub struct UnknownRuleId {
 /// Why a `[lint.rules]` key is not honoured.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnknownRuleProblem {
-    /// `SC-ALLOW01` / `SC-ALLOW02`: real findings, but their severity is fixed.
-    FixedSeverity(&'static str),
+    /// `SC-ALLOW01` / `SC-ALLOW02`: real findings, but their severity is fixed, and `@allow`
+    /// cannot name them.
+    FixedSeverity {
+        severity: &'static str,
+        remedy: &'static str,
+    },
     /// An `SC-INS*` check: its severity is set under `[inspect.severity_overrides]`.
     InspectRule,
     /// An `SC-VER*`, `SC-CLUSTER*` or `SC-AUDIT00` finding, whose severity nothing configures.
@@ -142,10 +146,10 @@ pub enum UnknownRuleProblem {
 impl std::fmt::Display for UnknownRuleId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.problem {
-            UnknownRuleProblem::FixedSeverity(severity) => write!(
+            UnknownRuleProblem::FixedSeverity { severity, remedy } => write!(
                 f,
                 "\"{}\" has no effect: its severity is fixed ({severity}) and cannot be configured; \
-                 suppress a single finding with `-- @allow` instead",
+                 {remedy} instead",
                 self.id
             ),
             UnknownRuleProblem::InspectRule => write!(
@@ -190,14 +194,23 @@ pub fn unknown_rule_ids(config: &LintConfig, extra_known: &[String]) -> Vec<Unkn
         .filter(|id| !known.contains(&id.as_str()))
         .map(|id| {
             let problem = match id.as_str() {
-                crate::allow::INVALID_ALLOW_RULE_ID => UnknownRuleProblem::FixedSeverity("error"),
-                crate::allow::UNUSED_ALLOW_RULE_ID => UnknownRuleProblem::FixedSeverity("warn"),
-                _ if is_numbered(id, "SC-INS", 0..=27) || id == "SC-INS99" => UnknownRuleProblem::InspectRule,
+                crate::allow::INVALID_ALLOW_RULE_ID => UnknownRuleProblem::FixedSeverity {
+                    severity: "error",
+                    remedy: "correct the malformed annotation",
+                },
+                crate::allow::UNUSED_ALLOW_RULE_ID => UnknownRuleProblem::FixedSeverity {
+                    severity: "warn",
+                    remedy: "remove the unused annotation",
+                },
+                _ if is_numbered(id, "SC-INS", 1..=27) || is_numbered(id, "SC-INS-MY", 1..=4) => {
+                    UnknownRuleProblem::InspectRule
+                }
                 _ if is_numbered(id, "SC-VER", 1..=5) || is_numbered(id, "SC-CLUSTER", 1..=4) || id == "SC-AUDIT00" => {
                     UnknownRuleProblem::NotConfigurable
                 }
                 _ => UnknownRuleProblem::Unknown {
-                    suggestion: suggest(id, &known),
+                    // No inspect id is in `known`, so the nearest one would be an unrelated rule.
+                    suggestion: suggest(id, &known).filter(|_| !id.starts_with("SC-INS")),
                 },
             };
             UnknownRuleId {
@@ -437,9 +450,10 @@ mod tests {
     #[test]
     fn a_real_id_outside_the_registries_is_explained_and_never_redirected() {
         let ids = [
-            "SC-INS00",
+            "SC-INS01",
             "SC-INS27",
-            "SC-INS99",
+            "SC-INS-MY01",
+            "SC-INS-MY04",
             "SC-VER01",
             "SC-VER05",
             "SC-CLUSTER04",
@@ -455,6 +469,22 @@ mod tests {
                 "{id}: {problem:?}"
             );
             assert!(!found[0].to_string().contains("did you mean"), "{id}: {}", found[0]);
+        }
+    }
+
+    #[test]
+    fn a_nonexistent_inspect_id_is_unknown_without_a_suggestion() {
+        for id in ["SC-INS00", "SC-INS28", "SC-INS99", "SC-INS-MY00", "SC-INS-MY05"] {
+            let mut config = LintConfig::default();
+            config.rules.insert(id.to_string(), Severity::Off);
+
+            let found = unknown_rule_ids(&config, &[]);
+
+            assert_eq!(
+                found[0].problem,
+                UnknownRuleProblem::Unknown { suggestion: None },
+                "{id}"
+            );
         }
     }
 
@@ -832,8 +862,20 @@ mod tests {
         assert_eq!(
             summary,
             vec![
-                ("SC-ALLOW01", &UnknownRuleProblem::FixedSeverity("error")),
-                ("SC-ALLOW02", &UnknownRuleProblem::FixedSeverity("warn")),
+                (
+                    "SC-ALLOW01",
+                    &UnknownRuleProblem::FixedSeverity {
+                        severity: "error",
+                        remedy: "correct the malformed annotation"
+                    }
+                ),
+                (
+                    "SC-ALLOW02",
+                    &UnknownRuleProblem::FixedSeverity {
+                        severity: "warn",
+                        remedy: "remove the unused annotation"
+                    }
+                ),
                 (
                     "SC-S1",
                     &UnknownRuleProblem::Unknown {
