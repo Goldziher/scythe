@@ -4,25 +4,25 @@ version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = [
 {%- if driver == "psycopg3" %}
-  "psycopg[binary]>=3.1",
+  "psycopg[binary]>=3.3.11",
 {%- elif driver == "asyncpg" %}
-  "asyncpg>=0.29",
+  "asyncpg>=0.32.0",
 {%- elif driver == "aiomysql" %}
-  "aiomysql>=0.2",
+  "aiomysql>=0.3.2",
 {%- elif driver == "aiosqlite" %}
-  "aiosqlite>=0.20",
+  "aiosqlite>=0.22.1",
 {%- elif driver == "oracledb" %}
-  "oracledb>=2.0",
+  "oracledb>=26.2.0",
 {%- elif driver == "pyodbc" %}
-  "pyodbc>=5.1",
+  "pyodbc>=5.5.0",
 {%- elif driver == "duckdb" %}
-  "duckdb>=1.1",
+  "duckdb>=2.0.1",
 {%- elif driver == "snowflake" %}
-  "snowflake-connector-python>=3.0", "fakesnow>=0.9",
+  "snowflake-connector-python>=5.4.0", "fakesnow>=0.15.0",
 {%- endif %}
 {%- if options.row_type == "pydantic" %}
-  "pydantic>=2.0",
+  "pydantic>=2.14.4",
 {%- elif options.row_type == "msgspec" %}
-  "msgspec>=0.18",
+  "msgspec>=0.23.0",
 {%- endif %}
 ]

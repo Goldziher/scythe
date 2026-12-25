@@ -1,15 +1,18 @@
 use std::borrow::Cow;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 
-use sqlparser::ast::{self, BinaryOperator, Expr, InTarget, WindowType};
+use ahash::AHashSet;
+use sqlparser::ast::{self, BinaryOperator, Expr, InTarget, Visit, WindowType};
 use sqlparser::tokenizer::Span;
 
+use crate::dialect::SqlDialect;
 use crate::errors::{ErrorCode, ScytheError};
 use crate::parser::JSON_TYPED_PREFIX;
 
+use super::expressions::{MYSQL_ANY_WIDTH, MYSQL_INTEGER_DECIMAL};
 use super::helpers::*;
 use super::literal_input::input_error;
-use super::type_conversion::{datatype_to_neutral, is_internal_param_type};
+use super::type_conversion::{citext_type_of, datatype_to_neutral, is_recorded_param_type};
 use super::types::*;
 
 // The sources a join predicate can see: the first `base` sources of `scope`
@@ -85,8 +88,15 @@ impl<'a> Analyzer<'a> {
         let Some(sql_type) = sql_type.map(str::to_lowercase) else {
             return;
         };
-        if self.catalog.has_postgresql_system_catalog()
-            && is_internal_param_type(&sql_type)
+        let carried = if self.catalog.has_postgresql_system_catalog() {
+            citext_type_of(&sql_type, self.catalog)
+                .or_else(|| is_recorded_param_type(&sql_type).then(|| sql_type.clone()))
+        } else {
+            (self.catalog.dialect() == SqlDialect::MySQL
+                && (sql_type == "bigint unsigned" || sql_type == MYSQL_INTEGER_DECIMAL))
+                .then(|| sql_type.clone())
+        };
+        if let Some(sql_type) = carried
             && let Expr::Value(vws) = strip_nesting(expr)
             && let Some(placeholder) = value_is_placeholder(vws)
             && let Some(position) = self.resolve_placeholder_position(placeholder, vws.span)
@@ -104,6 +114,33 @@ impl<'a> Analyzer<'a> {
         source_relation: Option<String>,
     ) {
         self.register_param_with_evidence(position, name, neutral_type, nullable, source_relation, None);
+    }
+
+    /// Name and type the `LIKE` subjects that no other use of the placeholder did.
+    pub(super) fn apply_like_subject_fallbacks(&mut self) {
+        for (position, name) in std::mem::take(&mut self.like_subjects) {
+            // Derived tables can each contribute an entry for one position, and only
+            // the first survives deduplication, so it takes what the others know.
+            let uses: Vec<&ParamInfo> = self.params.iter().filter(|param| param.position == position).collect();
+            let known_name = uses.iter().find_map(|param| param.name.clone());
+            let (neutral_type, evidence) = uses
+                .iter()
+                .find_map(|param| Some((param.neutral_type.clone()?, param.literal_evidence.clone())))
+                .unwrap_or_else(|| ("string".to_string(), None));
+            let required = uses.iter().any(|param| param.required);
+            let nullable = !required && uses.iter().any(|param| param.nullable);
+            let source_relation = uses.iter().find_map(|param| param.source_relation.clone());
+            if let Some(param) = self.params.iter_mut().find(|param| param.position == position) {
+                param.name.get_or_insert(known_name.unwrap_or(name));
+                param.required = required;
+                param.nullable = nullable;
+                param.source_relation = source_relation;
+                if param.neutral_type.is_none() {
+                    param.neutral_type = Some(neutral_type);
+                    param.literal_evidence = evidence;
+                }
+            }
+        }
     }
 
     /// Register a parameter whose type was taken from a literal and from
@@ -336,6 +373,15 @@ impl<'a> Analyzer<'a> {
                 // a LIKE pattern agree on what gets registered.
                 let name = expr_name(col_expr);
                 self.collect_named_param(pattern, Some("string"), name.as_deref(), false);
+                // Only a placeholder that is itself the operand is text: one
+                // inside a function call (`substr(email, $1)`) is typed by the call.
+                if let Some(position) = self.bare_placeholder_position(col_expr) {
+                    let name = column_name_of(pattern).unwrap_or_else(|| "subject".to_string());
+                    // A cast on the operand types it here; `string` is deferred.
+                    self.collect_named_param(col_expr, None, None, false);
+                    self.like_subjects.push((position, name));
+                }
+                self.collect_params_from_where(col_expr, scope);
             }
             Expr::In {
                 expr: col_expr,
@@ -508,12 +554,18 @@ impl<'a> Analyzer<'a> {
                     let compared = strip_nesting(col_side);
                     if is_literal_operand(compared) {
                         let evidence = LiteralEvidence::new(p, compared);
-                        self.register_literal_typed_param(pos, param_name, col_ti.neutral_type, nullable, evidence);
+                        // A placeholder has the literal's own width, not the one MySQL reads it at.
+                        let neutral = if col_ti.sql_type.as_deref() == Some(MYSQL_ANY_WIDTH) {
+                            "int32".to_string()
+                        } else {
+                            col_ti.param_neutral_type().to_string()
+                        };
+                        self.register_literal_typed_param(pos, param_name, neutral, nullable, evidence);
                     } else {
                         self.register_param(
                             pos,
                             param_name,
-                            Some(col_ti.neutral_type),
+                            Some(col_ti.param_neutral_type().to_string()),
                             nullable,
                             col_ti.source_relation,
                         );
@@ -654,7 +706,13 @@ impl<'a> Analyzer<'a> {
                 && let Some(p) = value_is_placeholder(vws)
                 && let Some(pos) = self.resolve_placeholder_position(p, vws.span)
             {
-                self.register_param(pos, col_name.clone(), Some(col_ti.neutral_type.clone()), false, None);
+                self.register_param(
+                    pos,
+                    col_name.clone(),
+                    Some(col_ti.param_neutral_type().to_string()),
+                    false,
+                    None,
+                );
             }
         }
     }
@@ -689,7 +747,7 @@ impl<'a> Analyzer<'a> {
         for (bound, name) in [(low, "start"), (high, "end")] {
             self.report_invalid_literal(bound, col_ti);
             self.note_param_sql_type(bound, col_ti.sql_type.as_deref());
-            self.collect_param_from_expr_with_type(bound, &col_ti.neutral_type, name);
+            self.collect_param_from_expr_with_type(bound, col_ti.param_neutral_type(), name);
         }
     }
 
@@ -811,6 +869,14 @@ impl<'a> Analyzer<'a> {
                 positions.extend(self.bare_placeholder_position(right));
             }
             _ => {}
+        }
+    }
+
+    /// Name the parameter `expr` writes unchanged into `column`. Binding it
+    /// (type, nullability) is left to the walk of the written value.
+    pub(super) fn name_written_param(&mut self, expr: &Expr, column: &str) {
+        if let Some(position) = self.bare_placeholder_position(expr) {
+            self.register_param(position, Some(column.to_string()), None, false, None);
         }
     }
 
@@ -944,7 +1010,7 @@ impl<'a> Analyzer<'a> {
                 if let Some(p) = value_is_placeholder(vws)
                     && let Some(pos) = self.resolve_placeholder_position(p, vws.span)
                 {
-                    let array_type = format!("array<{}>", left_ti.neutral_type);
+                    let array_type = format!("array<{}>", left_ti.param_neutral_type());
                     let array_sql_type = left_ti.sql_type.as_ref().map(|sql_type| format!("{sql_type}[]"));
                     self.note_param_sql_type(expr, array_sql_type.as_deref());
                     self.register_param(pos, left_name.map(pluralize), Some(array_type), false, None);
@@ -982,12 +1048,164 @@ impl<'a> Analyzer<'a> {
                         && let Some(pos) = self.resolve_placeholder_position(p, vws.span)
                     {
                         let name = left_name.map(|left| format!("{left}{}", i + 1));
-                        self.register_param(pos, name, Some(left_ti.neutral_type.clone()), false, None);
+                        self.register_param(pos, name, Some(left_ti.param_neutral_type().to_string()), false, None);
                     }
                 }
             }
             _ => {}
         }
+    }
+}
+
+/// The `$n` placeholders compared by an `AND`ed condition of the statement's
+/// own `WHERE`: with a NULL the condition is unknown for every row. Empty for
+/// a set operation, for a query whose `WITH` writes data, which runs whether
+/// or not the `WHERE` matches, and for one that returns a row even when no row
+/// matches (see [`yields_a_row_without_input`]).
+pub(super) fn filtering_placeholders(stmt: &ast::Statement) -> AHashSet<i64> {
+    let selection = match stmt {
+        ast::Statement::Query(query) => {
+            let writes = query.with.iter().flat_map(|with| &with.cte_tables).any(|cte| {
+                !matches!(
+                    cte.query.body.as_ref(),
+                    ast::SetExpr::Select(_) | ast::SetExpr::Values(_)
+                )
+            });
+            match query.body.as_ref() {
+                ast::SetExpr::Select(select) if !writes && !yields_a_row_without_input(query, select) => {
+                    select.selection.as_ref()
+                }
+                _ => None,
+            }
+        }
+        ast::Statement::Update(update) => update.selection.as_ref(),
+        ast::Statement::Delete(delete) => delete.selection.as_ref(),
+        _ => None,
+    };
+    let mut positions = AHashSet::new();
+    let mut conditions: Vec<&Expr> = selection.into_iter().collect();
+    while let Some(condition) = conditions.pop() {
+        match condition {
+            Expr::Nested(inner) => conditions.push(inner),
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::And,
+                right,
+            } => conditions.extend([left.as_ref(), right.as_ref()]),
+            Expr::BinaryOp {
+                left,
+                op:
+                    BinaryOperator::Eq
+                    | BinaryOperator::NotEq
+                    | BinaryOperator::Lt
+                    | BinaryOperator::LtEq
+                    | BinaryOperator::Gt
+                    | BinaryOperator::GtEq,
+                right,
+            } => positions.extend([left, right].into_iter().filter_map(|side| numbered_placeholder(side))),
+            _ => {}
+        }
+    }
+    positions
+}
+
+// Whether `select` can return a row, and so evaluate its select list, when its
+// `WHERE` matches nothing: under `HAVING`, under grouping sets that include the
+// empty one, or as an ungrouped aggregate.
+fn yields_a_row_without_input(query: &ast::Query, select: &ast::Select) -> bool {
+    if select.having.is_some() {
+        return true;
+    }
+    if let ast::GroupByExpr::Expressions(exprs, modifiers) = &select.group_by
+        && !(exprs.is_empty() && modifiers.is_empty())
+    {
+        return !modifiers.is_empty()
+            || exprs.iter().any(|expr| match expr {
+                Expr::Rollup(_) | Expr::Cube(_) | Expr::GroupingSets(_) => true,
+                Expr::Tuple(members) => members.is_empty(),
+                _ => false,
+            });
+    }
+    let mut finder = AggregateFinder { query_depth: 0 };
+    select.projection.iter().any(|item| item.visit(&mut finder).is_break())
+        || query.order_by.iter().any(|order| order.visit(&mut finder).is_break())
+}
+
+// Breaks on an aggregate call that belongs to the walked query itself, not to a
+// subquery or to a window.
+struct AggregateFinder {
+    query_depth: usize,
+}
+
+impl ast::Visitor for AggregateFinder {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &ast::Query) -> ControlFlow<()> {
+        self.query_depth += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &ast::Query) -> ControlFlow<()> {
+        self.query_depth -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if self.query_depth == 0
+            && let Expr::Function(func) = expr
+            && func.over.is_none()
+        {
+            let name = object_name_to_string(&func.name).to_lowercase();
+            if func.filter.is_some()
+                || !func.within_group.is_empty()
+                || is_aggregate_function_name(&name)
+                || OTHER_AGGREGATES.contains(&name.trim_start_matches("pg_catalog."))
+            {
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+// PostgreSQL aggregates that `is_aggregate_function_name` leaves out because it
+// also drives result typing.
+const OTHER_AGGREGATES: &[&str] = &[
+    "any_value",
+    "bit_and",
+    "bit_or",
+    "bit_xor",
+    "corr",
+    "covar_pop",
+    "covar_samp",
+    "json_arrayagg",
+    "json_objectagg",
+    "range_agg",
+    "range_intersect_agg",
+    "regr_avgx",
+    "regr_avgy",
+    "regr_count",
+    "regr_intercept",
+    "regr_r2",
+    "regr_slope",
+    "regr_sxx",
+    "regr_sxy",
+    "regr_syy",
+    "stddev",
+    "stddev_pop",
+    "stddev_samp",
+    "var_pop",
+    "var_samp",
+    "variance",
+    "xmlagg",
+];
+
+// The number of a `$n` placeholder, possibly cast or parenthesized.
+fn numbered_placeholder(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => numbered_placeholder(inner),
+        Expr::Value(vws) => parse_placeholder(value_is_placeholder(vws)?),
+        _ => None,
     }
 }
 

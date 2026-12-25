@@ -4,8 +4,8 @@ version = "1"
 [[sql]]
 name = "main"
 engine = "{{ engine }}"
-schema = ["{{ schema_dir }}/{{ schema_file }}"]
-queries = ["{{ queries_dir }}/*.sql"{% if backend == "typescript-kysely" and options.field_case == "camelCase" %}, "../sql/pg_camel/*.sql"{% endif %}]
+schema = ["{{ schema_dir }}/{{ schema_file }}"{% if runtime_checks %}, "../sql/pg_runtime/schema.sql"{% endif %}]
+queries = ["{{ queries_dir }}/*.sql"{% if backend == "typescript-kysely" and options.field_case == "camelCase" %}, "../sql/pg_camel/*.sql"{% endif %}{% if runtime_checks %}, "../sql/pg_runtime/queries.sql"{% endif %}]
 
 [[sql.gen]]
 backend = "{{ backend }}"

@@ -9,8 +9,10 @@ use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
 
 use crate::GeneratedCode;
+use crate::NestedStructDef;
 use crate::backend_options::reject_unknown_options;
 use crate::backend_trait::{CodegenBackend, GroupedQueryFn, ResolvedColumn, ResolvedParam};
+use crate::backends::list_params;
 use crate::backends::php_common::{
     RECORD_NOT_FOUND_EXCEPTION_CLASS, nested_json_column_expr, param_docblock_type,
     record_not_found_exception_class_def, write_promoted_property,
@@ -23,11 +25,43 @@ const DEFAULT_MANIFEST_MSSQL: &str = include_str!("../../manifests/php-pdo.mssql
 const DEFAULT_MANIFEST_REDSHIFT: &str = include_str!("../../manifests/php-pdo.redshift.toml");
 const DEFAULT_MANIFEST_SNOWFLAKE: &str = include_str!("../../manifests/php-pdo.snowflake.toml");
 
+/// The function mapped over a list's elements before [`list_params::PHP_PG_ARRAY_HELPER`]
+/// encodes them, when their PHP value is not their SQL text.
+///
+/// Only a list that accepts NULL elements guards against them: PHPStan rejects `?->` and a
+/// `=== null` test on a value its docblock types as non-null.
+fn php_array_element_conversion(element: &str, nullable: bool) -> Option<String> {
+    let access = if nullable { "?->" } else { "->" };
+    let guard = if nullable { "$v === null ? null : " } else { "" };
+    let body = if element.starts_with("composite::") {
+        format!("$v{access}toPgText()")
+    } else if element.starts_with("enum::") {
+        format!("$v{access}value")
+    } else if element == "json" {
+        format!("{guard}json_encode($v, JSON_THROW_ON_ERROR)")
+    } else if element == "bytes" {
+        format!(r"{guard}'\x' . bin2hex($v)")
+    } else {
+        return None;
+    };
+    Some(format!("static fn ($v) => {body}"))
+}
+
 fn php_param_value(param: &ResolvedParam, raw: &str) -> String {
-    if param.neutral_type.starts_with("composite::") {
-        format!("{raw}?->toPgText()")
+    if let Some(element) = list_params::element_type(&param.neutral_type) {
+        let nullable_elements = list_params::elements_nullable(&param.neutral_type);
+        let values = match php_array_element_conversion(element, nullable_elements) {
+            Some(convert) if param.nullable => format!("{raw} === null ? null : array_map({convert}, {raw})"),
+            Some(convert) => format!("array_map({convert}, {raw})"),
+            None => raw.to_string(),
+        };
+        format!("PgArrayLiteral::encode({values})")
+    } else if param.neutral_type.starts_with("composite::") {
+        let access = if param.nullable { "?->" } else { "->" };
+        format!("{raw}{access}toPgText()")
     } else if param.neutral_type.starts_with("enum::") {
-        format!("{raw}->value")
+        let access = if param.nullable { "?->" } else { "->" };
+        format!("{raw}{access}value")
     } else {
         raw.to_string()
     }
@@ -232,6 +266,19 @@ impl CodegenBackend for PhpPdoBackend {
         &mut self.manifest
     }
 
+    fn generate_support_defs(
+        &self,
+        _analyzed: &AnalyzedQuery,
+        _columns: &[ResolvedColumn],
+        params: &[ResolvedParam],
+    ) -> Result<Vec<NestedStructDef>, ScytheError> {
+        Ok(list_params::support_def(
+            params,
+            "PgArrayLiteral",
+            list_params::PHP_PG_ARRAY_HELPER,
+        ))
+    }
+
     fn supported_engines(&self) -> &[&str] {
         &[
             "postgresql",
@@ -328,24 +375,28 @@ impl CodegenBackend for PhpPdoBackend {
             &analyzed.optional_params,
             &analyzed.params,
         )?;
-        let sql = crate::sql_literal::escape_php_single_quoted(&super::rewrite_placeholders(
-            &cleaned_sql,
-            self.sql_dialect(),
-            |position| {
+        let sql = crate::sql_literal::escape_php_single_quoted(
+            &super::rewrite_casted_placeholders(&cleaned_sql, self.sql_dialect(), |position| {
                 let placeholder = format!(":p{position}");
                 let param = super::resolved_param_for_position(&analyzed.params, params, position);
                 if self.manifest.backend.engine == "postgresql" {
+                    if let Some(composite) = list_params::composite_element(&param.neutral_type) {
+                        let name = super::cast_type_name(&analyzed.params, position, composite);
+                        return format!("{placeholder}{}", list_params::text_array_cast(name));
+                    }
                     param
                         .neutral_type
                         .strip_prefix("composite::")
                         .map_or(placeholder.clone(), |sql_type| {
-                            format!("{placeholder}::text::{sql_type}")
+                            let name = super::cast_type_name(&analyzed.params, position, sql_type);
+                            format!("{placeholder}::text::{name}")
                         })
                 } else {
                     placeholder
                 }
-            },
-        ));
+            })
+            .0,
+        );
         let mut out = String::new();
 
         if matches!(analyzed.command, QueryCommand::Batch) {
@@ -561,20 +612,24 @@ impl CodegenBackend for PhpPdoBackend {
             &analyzed.optional_params,
             &analyzed.params,
         )?;
-        let sql = crate::sql_literal::escape_php_single_quoted(&super::rewrite_placeholders(
-            &cleaned_sql,
-            self.sql_dialect(),
-            |position| {
+        let sql = crate::sql_literal::escape_php_single_quoted(
+            &super::rewrite_casted_placeholders(&cleaned_sql, self.sql_dialect(), |position| {
                 let placeholder = format!(":p{position}");
                 let param = super::resolved_param_for_position(&analyzed.params, params, position);
+                if let Some(composite) = list_params::composite_element(&param.neutral_type) {
+                    let name = super::cast_type_name(&analyzed.params, position, composite);
+                    return format!("{placeholder}{}", list_params::text_array_cast(name));
+                }
                 param
                     .neutral_type
                     .strip_prefix("composite::")
                     .map_or(placeholder.clone(), |sql_type| {
-                        format!("{placeholder}::text::{sql_type}")
+                        let name = super::cast_type_name(&analyzed.params, position, sql_type);
+                        format!("{placeholder}::text::{name}")
                     })
-            },
-        ));
+            })
+            .0,
+        );
         let mut out = String::new();
 
         let param_list = params
@@ -677,6 +732,7 @@ impl CodegenBackend for PhpPdoBackend {
         let _ = writeln!(out, "enum {}: string {{", type_name);
         for value in &enum_info.values {
             let variant = enum_variant_name(value, &self.manifest.naming);
+            let value = crate::sql_literal::escape_kotlin_string(value);
             let _ = writeln!(out, "    case {} = \"{}\";", variant, value);
         }
         let _ = write!(out, "}}");

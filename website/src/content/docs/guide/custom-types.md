@@ -33,6 +33,9 @@ type = "string"
 
 Every column declared as `ltree` or `citext` in your schema will be mapped to the `string` neutral type, which each backend then converts to its language-specific string type.
 
+A `db_type` with a bare name also matches the schema-qualified spelling (`public.citext`) and the elements of an array
+(`citext[]`). An entry that names the full type wins over it.
+
 `db_type` matches against the column's already-resolved **neutral** type, not the raw DDL type name
 -- see [How Type Resolution Works](#how-type-resolution-works) below. `column` and `db_type` are not
 mutually exclusive: nothing rejects setting both on the same entry, and if both are set, `column`

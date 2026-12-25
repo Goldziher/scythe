@@ -1,7 +1,7 @@
 {
 	"name": "scythe-integration-test-{{ driver }}{% if options.row_type %}-{{ options.row_type }}{% endif %}{% if options.outer_join_unions %}-outer-join-unions{% endif %}{% if options.structs_only %}-structs-only{% endif %}",
 	"version": "0.1.0",
-	"packageManager": "pnpm@12.29.0",
+	"packageManager": "pnpm@12.30.1",
 	"private": true,
 	"type": "module",
 	"scripts": {
@@ -17,32 +17,32 @@
 		"pg": "^8.23.1"{% if options.row_type == "zod" %},
 		"zod": "^4.6.7"{% endif %}
 {%- elif driver == "kysely-pg" %}
-		"kysely": "^0.29.9",
+		"kysely": "^0.29.10",
 		"pg": "^8.23.1"
 {%- elif driver == "postgres" %}
 		"postgres": "^4.3.0"
 {%- elif driver == "mysql2" %}
-		"mysql2": "^3.26.6"
+		"mysql2": "^3.27.0"
 {%- elif driver == "kysely-mysql2" or driver == "kysely-mariadb" %}
-		"kysely": "^0.29.9",
-		"mysql2": "^3.26.6"
+		"kysely": "^0.29.10",
+		"mysql2": "^3.27.0"
 {%- elif driver == "better-sqlite3" %}
 		"better-sqlite3": "^13.2.0"
 {%- elif driver == "kysely-sqlite" %}
 		"better-sqlite3": "^13.2.0",
-		"kysely": "^0.29.9"
+		"kysely": "^0.29.10"
 {%- elif driver == "wasm-sqlite" %}
 		"@sqlite.org/sqlite-wasm": "^3.55.0-build1"
 {%- elif driver == "duckdb" %}
-		"@duckdb/node-api": "^2.0.1-r.1"
+		"@duckdb/node-api": "^2.0.1-r.2"
 {%- elif driver == "oracledb" %}
 		"oracledb": "^26.1.0"
 {%- elif driver == "mssql" %}
-		"mssql": "^12.8.4"
+		"mssql": "^12.8.9"
 {%- elif driver == "kysely-mssql" %}
-		"kysely": "^0.29.9",
+		"kysely": "^0.29.10",
 		"tarn": "^3.1.2",
-		"tedious": "^20.4.4"
+		"tedious": "^20.6.0"
 {%- elif driver == "snowflake" %}
 		"snowflake-sdk": "^3.5.0"
 {%- endif %}
@@ -59,11 +59,11 @@
 		"@types/node": "^26.6.12",
 {%- elif driver == "oracledb" %}
 		"@types/node": "^26.6.12",
-		"@types/oracledb": "^26.0.1",
+		"@types/oracledb": "^26.1.0",
 {%- else %}
 		"@types/node": "^26.6.12",
 {%- endif %}
-		"tsx": "^4.23.15",
-		"typescript": "^7.0.2"
+		"tsx": "^4.23.16",
+		"typescript": "^7.1.2"
 	}
 }

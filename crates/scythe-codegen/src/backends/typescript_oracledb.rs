@@ -38,7 +38,7 @@ const DEFAULT_MANIFEST_TOML: &str = include_str!("../../manifests/typescript-ora
 /// Anything that could have been written unquoted keeps the existing
 /// uppercase behaviour -- which is right for every such column that actually
 /// was, and unchanged for the ones that were not.
-fn oracle_row_key(column: &str) -> String {
+pub(crate) fn oracle_row_key(column: &str) -> String {
     if is_unquoted_oracle_identifier(column) {
         column.to_uppercase()
     } else {

@@ -1894,6 +1894,15 @@ fn a_placeholder_written_to_a_nullable_column_by_update_is_nullable() {
 }
 
 #[test]
+fn a_conflict_assignment_names_a_parameter_before_an_inserted_expression_reads_it() {
+    for source in ["VALUES ($1, upper($2))", "SELECT $1, upper($2)"] {
+        let sql = format!("INSERT INTO users (id, email) {source} ON CONFLICT (id) DO UPDATE SET name = $2;");
+        let names: Vec<String> = bound_params(&sql).into_iter().map(|(name, _, _)| name).collect();
+        assert_eq!(names, ["id", "name"], "{sql}");
+    }
+}
+
+#[test]
 fn ifnull_absorbs_the_null_of_a_placeholder_written_to_a_not_null_mysql_column() {
     let cases = [
         ("UPDATE users SET email = IFNULL(?, 'x') WHERE id = ?;", true),
@@ -2483,4 +2492,24 @@ fn a_delete_using_after_a_cte_binds_like_without_the_cte() {
     );
     assert_eq!(neutral_types(&with_cte), vec!["string"; 2]);
     assert_eq!(columns, control_columns);
+}
+
+#[test]
+fn a_parameter_written_as_is_is_named_after_that_column() {
+    let catalog = Catalog::from_ddl(&[
+        "CREATE TABLE gadgets (id uuid PRIMARY KEY, label text NOT NULL, serial uuid, epoch bigint NOT NULL);",
+    ])
+    .unwrap();
+    for body in [
+        "INSERT INTO gadgets (id, label, epoch, serial) VALUES ($1, concat('g/', $2::uuid, '.json'), 1, $2::uuid)",
+        "INSERT INTO gadgets (id, label, epoch, serial) VALUES ($1, concat('g/', $2, '.json'), 1, $2)",
+        "UPDATE gadgets SET label = concat('g/', $2::uuid), serial = $2::uuid WHERE id = $1",
+        "INSERT INTO gadgets (id, label, epoch) VALUES ($1, 'l', 1) \
+         ON CONFLICT (id) DO UPDATE SET label = concat('g/', $2::uuid), serial = $2::uuid",
+    ] {
+        let source = format!("-- @name Q\n-- @returns :exec\n{body};");
+        let analyzed = analyze(&catalog, &parse_query(&source).unwrap()).unwrap_or_else(|e| panic!("{body}: {e}"));
+        let names: Vec<&str> = analyzed.params.iter().map(|param| param.name.as_str()).collect();
+        assert_eq!(names, ["id", "serial"], "{body}");
+    }
 }

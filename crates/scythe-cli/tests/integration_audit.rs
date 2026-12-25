@@ -314,6 +314,28 @@ fn malformed_extra_rules_file_returns_error_with_path() {
 }
 
 #[test]
+fn builtin_session_mutation_fires_on_reset_session_authorization() {
+    let catalog = Catalog::from_ddl_with_dialect(&[], &SqlDialect::PostgreSQL).expect("empty catalog");
+    let findings = run_rules(
+        "reset.sql",
+        "RESET SESSION AUTHORIZATION;",
+        &SqlDialect::PostgreSQL,
+        &catalog,
+        &default_registry(),
+    );
+    let messages: Vec<&str> = findings
+        .iter()
+        .filter(|f| f.rule_id == "SC-SEC11")
+        .map(|f| f.message.as_str())
+        .collect();
+    assert_eq!(messages.len(), 1, "{findings:#?}");
+    assert!(
+        messages[0].starts_with("RESET SESSION AUTHORIZATION to default"),
+        "{messages:?}"
+    );
+}
+
+#[test]
 fn pg_only_rule_skipped_on_non_pg_dialect() {
     let catalog_pg = Catalog::from_ddl_with_dialect(&[], &SqlDialect::PostgreSQL).expect("empty catalog");
 

@@ -1019,3 +1019,75 @@ fn optional_rejects_a_placeholder_style_it_cannot_rewrite() {
         "{source}: {error}"
     );
 }
+
+fn function_catalog() -> Catalog {
+    Catalog::from_ddl(&[
+        "CREATE TABLE gadgets (id uuid PRIMARY KEY, label text NOT NULL, serial uuid, epoch bigint NOT NULL);",
+        "CREATE FUNCTION gadget_ready(p_id uuid, p_epoch bigint) RETURNS boolean LANGUAGE sql AS 'select true';",
+    ])
+    .unwrap()
+}
+
+fn function_params(body: &str) -> Vec<(String, String, bool)> {
+    let source = format!("-- @name Q\n-- @returns :exec\n{body};");
+    run(&function_catalog(), &source)
+        .unwrap_or_else(|error| panic!("{source}: {error}"))
+        .params
+        .into_iter()
+        .map(|param| (param.name, param.neutral_type, param.nullable))
+        .collect()
+}
+
+#[test]
+fn a_function_argument_stays_required_when_the_where_clause_compares_it() {
+    for body in [
+        "UPDATE gadgets SET label = 'y' WHERE id = $1 AND epoch = $2 AND gadget_ready($1, $2)",
+        "DELETE FROM gadgets WHERE gadget_ready($1, $2) AND ($1 = id AND epoch >= $2)",
+        "SELECT label FROM gadgets WHERE id = $1 AND epoch = $2::bigint AND gadget_ready($1, $2)",
+        "SELECT gadget_ready($1, $2) FROM gadgets WHERE id = $1 AND epoch = $2",
+    ] {
+        let nullable: Vec<bool> = function_params(body).into_iter().map(|(_, _, n)| n).collect();
+        assert_eq!(nullable, [false, false], "{body}");
+    }
+}
+
+#[test]
+fn a_function_argument_accepts_null_when_a_row_is_returned_without_a_match() {
+    for body in [
+        "SELECT gadget_ready($1, $2), count(*) FROM gadgets WHERE id = $1 AND epoch = $2",
+        "SELECT gadget_ready($1, $2) FROM gadgets WHERE id = $1 AND epoch = $2 ORDER BY max(epoch)",
+        "SELECT gadget_ready($1, $2) FROM gadgets WHERE id = $1 AND epoch = $2 HAVING true",
+        "SELECT gadget_ready($1, $2), count(*) FROM gadgets WHERE id = $1 AND epoch = $2 GROUP BY ROLLUP (label)",
+    ] {
+        let nullable: Vec<bool> = function_params(body).into_iter().map(|(_, _, n)| n).collect();
+        assert_eq!(nullable, [true, true], "{body}");
+    }
+}
+
+#[test]
+fn a_grouped_or_windowed_aggregate_keeps_a_compared_function_argument_required() {
+    for body in [
+        "SELECT gadget_ready($1, $2), count(*) FROM gadgets WHERE id = $1 AND epoch = $2 GROUP BY label",
+        "SELECT gadget_ready($1, $2), count(*) OVER () FROM gadgets WHERE id = $1 AND epoch = $2",
+        "SELECT gadget_ready($1, $2), (SELECT count(*) FROM gadgets) FROM gadgets WHERE id = $1 AND epoch = $2",
+    ] {
+        let nullable: Vec<bool> = function_params(body).into_iter().map(|(_, _, n)| n).collect();
+        assert_eq!(nullable, [false, false], "{body}");
+    }
+}
+
+#[test]
+fn a_function_argument_accepts_null_when_the_statement_can_still_match() {
+    for body in [
+        "SELECT gadget_ready($1, $2)",
+        "UPDATE gadgets SET label = 'y' WHERE gadget_ready($1, $2)",
+        "UPDATE gadgets SET label = 'y' WHERE (id = $1 AND epoch = $2) OR gadget_ready($1, $2)",
+        "UPDATE gadgets SET label = 'y' WHERE NOT (id = $1 AND epoch = $2) AND gadget_ready($1, $2)",
+        "SELECT gadget_ready($1, $2), (SELECT label FROM gadgets WHERE id = $1 AND epoch = $2)",
+        "SELECT gadget_ready($1, $2) FROM gadgets WHERE id = $1 AND epoch = $2 UNION ALL SELECT gadget_ready($1, $2)",
+        "WITH d AS (DELETE FROM gadgets WHERE gadget_ready($1, $2)) SELECT label FROM gadgets WHERE id = $1 AND epoch = $2",
+    ] {
+        let nullable: Vec<bool> = function_params(body).into_iter().map(|(_, _, n)| n).collect();
+        assert_eq!(nullable, [true, true], "{body}");
+    }
+}

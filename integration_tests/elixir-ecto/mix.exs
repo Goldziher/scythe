@@ -20,9 +20,9 @@ defmodule ScytheIntegrationTest.MixProject do
 
   defp deps do
     [
-      {:ecto_sql, "~> 3.14"},
-      {:postgrex, "~> 0.23.0"},
-      {:decimal, "~> 3.2"}
+      {:ecto_sql, "~> 3.15"},
+      {:postgrex, "~> 0.23.1"},
+      {:decimal, "~> 3.2 and >= 3.2.1"}
     ]
   end
 end

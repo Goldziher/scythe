@@ -1,4 +1,4 @@
-# scythe:provenance v=0.22.2 backend=python-psycopg3 engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:861cdfc5df3ece62 options=opt1:7b646550486abf0d  # noqa: E501
+# scythe:provenance v=0.22.2 backend=python-psycopg3 engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:9ff53cc56b9a2723 options=opt1:7b646550486abf0d  # noqa: E501
 import datetime  # noqa: F401
 import decimal  # noqa: F401
 import uuid  # noqa: F401
@@ -195,6 +195,164 @@ class GetUserOrdersAsJsonRowPayload(BaseModel):
             notes=obj["notes"],
             created_at=obj["created_at"],
         )
+
+
+class ListUserIdsByIdsRow(BaseModel):
+    """Row type for ListUserIdsByIds query."""
+
+    id: int
+
+
+async def list_user_ids_by_ids(conn: AsyncConnection, *, ids: list[int]) -> list[ListUserIdsByIdsRow]:
+    """Execute ListUserIdsByIds query."""
+    cur = await conn.execute(
+        """SELECT id FROM users WHERE id = ANY(%(ids)s) ORDER BY id""",
+        {"ids": ids},
+    )
+    rows = await cur.fetchall()
+    return [ListUserIdsByIdsRow(id=r[0]) for r in rows]
+
+
+class ListUserIdsByStatusesRow(BaseModel):
+    """Row type for ListUserIdsByStatuses query."""
+
+    id: int
+
+
+async def list_user_ids_by_statuses(conn: AsyncConnection, *, statuses: list[UserStatus]) -> list[ListUserIdsByStatusesRow]:
+    """Execute ListUserIdsByStatuses query."""
+    cur = await conn.execute(
+        """SELECT id FROM users WHERE status = ANY(%(statuses)s) ORDER BY id""",
+        {"statuses": statuses},
+    )
+    rows = await cur.fetchall()
+    return [ListUserIdsByStatusesRow(id=r[0]) for r in rows]
+
+
+class EncodeBigintListRow(BaseModel):
+    """Row type for EncodeBigintList query."""
+
+    encoded: str | None
+
+
+async def encode_bigint_list(conn: AsyncConnection, *, p1: list[int]) -> EncodeBigintListRow:
+    """Execute EncodeBigintList query."""
+    cur = await conn.execute(
+        """SELECT to_jsonb(%(p1)s::bigint[])::text AS encoded""",
+        {"p1": p1},
+    )
+    row = await cur.fetchone()
+    if row is None:
+        raise ScytheNoRowsError("EncodeBigintList: no rows returned")
+    return EncodeBigintListRow(encoded=row[0])
+
+
+class EncodeTextListRow(BaseModel):
+    """Row type for EncodeTextList query."""
+
+    encoded: str | None
+
+
+async def encode_text_list(conn: AsyncConnection, *, p1: list[str]) -> EncodeTextListRow:
+    """Execute EncodeTextList query."""
+    cur = await conn.execute(
+        """SELECT to_jsonb(%(p1)s::text[])::text AS encoded""",
+        {"p1": p1},
+    )
+    row = await cur.fetchone()
+    if row is None:
+        raise ScytheNoRowsError("EncodeTextList: no rows returned")
+    return EncodeTextListRow(encoded=row[0])
+
+
+class EncodeUuidListRow(BaseModel):
+    """Row type for EncodeUuidList query."""
+
+    encoded: str | None
+
+
+async def encode_uuid_list(conn: AsyncConnection, *, p1: list[uuid.UUID]) -> EncodeUuidListRow:
+    """Execute EncodeUuidList query."""
+    cur = await conn.execute(
+        """SELECT to_jsonb(%(p1)s::uuid[])::text AS encoded""",
+        {"p1": p1},
+    )
+    row = await cur.fetchone()
+    if row is None:
+        raise ScytheNoRowsError("EncodeUuidList: no rows returned")
+    return EncodeUuidListRow(encoded=row[0])
+
+
+class EncodeStatusListRow(BaseModel):
+    """Row type for EncodeStatusList query."""
+
+    encoded: str | None
+
+
+async def encode_status_list(conn: AsyncConnection, *, p1: list[UserStatus]) -> EncodeStatusListRow:
+    """Execute EncodeStatusList query."""
+    cur = await conn.execute(
+        """SELECT to_jsonb(%(p1)s::user_status[])::text AS encoded""",
+        {"p1": p1},
+    )
+    row = await cur.fetchone()
+    if row is None:
+        raise ScytheNoRowsError("EncodeStatusList: no rows returned")
+    return EncodeStatusListRow(encoded=row[0])
+
+
+class EncodeNullableBigintListRow(BaseModel):
+    """Row type for EncodeNullableBigintList query."""
+
+    encoded: str | None
+
+
+async def encode_nullable_bigint_list(conn: AsyncConnection, *, p1: list[int | None]) -> EncodeNullableBigintListRow:
+    """Execute EncodeNullableBigintList query."""
+    cur = await conn.execute(
+        """SELECT to_jsonb(%(p1)s::bigint[])::text AS encoded""",
+        {"p1": p1},
+    )
+    row = await cur.fetchone()
+    if row is None:
+        raise ScytheNoRowsError("EncodeNullableBigintList: no rows returned")
+    return EncodeNullableBigintListRow(encoded=row[0])
+
+
+class EncodeNullableTextListRow(BaseModel):
+    """Row type for EncodeNullableTextList query."""
+
+    encoded: str | None
+
+
+async def encode_nullable_text_list(conn: AsyncConnection, *, p1: list[str | None]) -> EncodeNullableTextListRow:
+    """Execute EncodeNullableTextList query."""
+    cur = await conn.execute(
+        """SELECT to_jsonb(%(p1)s::text[])::text AS encoded""",
+        {"p1": p1},
+    )
+    row = await cur.fetchone()
+    if row is None:
+        raise ScytheNoRowsError("EncodeNullableTextList: no rows returned")
+    return EncodeNullableTextListRow(encoded=row[0])
+
+
+class EncodeNullableStatusListRow(BaseModel):
+    """Row type for EncodeNullableStatusList query."""
+
+    encoded: str | None
+
+
+async def encode_nullable_status_list(conn: AsyncConnection, *, p1: list[UserStatus | None]) -> EncodeNullableStatusListRow:
+    """Execute EncodeNullableStatusList query."""
+    cur = await conn.execute(
+        """SELECT to_jsonb(%(p1)s::user_status[])::text AS encoded""",
+        {"p1": p1},
+    )
+    row = await cur.fetchone()
+    if row is None:
+        raise ScytheNoRowsError("EncodeNullableStatusList: no rows returned")
+    return EncodeNullableStatusListRow(encoded=row[0])
 
 
 class CreateOrderRow(BaseModel):

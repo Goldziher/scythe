@@ -34,7 +34,7 @@ Issues = "https://github.com/Goldziher/scythe/issues"
 scythe = "scythe_sql.cli:main"
 
 [build-system]
-requires = ["hatchling>=1.27"]
+requires = ["hatchling>=1.33.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.metadata.hooks.custom]
@@ -52,4 +52,4 @@ path = "hatch_build.py"
 exclude = ["*"]
 
 [dependency-groups]
-dev = ["pytest>=8.0.0"]
+dev = ["pytest>=9.2.0"]

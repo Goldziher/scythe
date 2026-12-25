@@ -219,7 +219,7 @@ fn java_jdbc_optional_param_produces_matching_marker_and_bind_counts() {
     assert_contains(
         "java-jdbc",
         &code,
-        "conn.prepareStatement(\"UPDATE t SET touched = true WHERE (? IS NULL OR name = ?)\")",
+        "conn.prepareStatement(\"UPDATE t SET touched = true WHERE (?::text IS NULL OR name = ?)\")",
     );
     let marker_count = code.matches('?').count();
     let bind_count = code.matches("ps.set").count();
@@ -242,7 +242,7 @@ fn kotlin_jdbc_optional_param_produces_matching_marker_and_bind_counts() {
     assert_contains(
         "kotlin-jdbc",
         &code,
-        "prepareStatement(\"UPDATE t SET touched = true WHERE (? IS NULL OR name = ?)\")",
+        "prepareStatement(\"UPDATE t SET touched = true WHERE (?::text IS NULL OR name = ?)\")",
     );
     assert_contains(
         "kotlin-jdbc",
@@ -258,7 +258,7 @@ fn kotlin_exposed_optional_param_produces_matching_marker_and_bind_counts() {
     assert_contains(
         "kotlin-exposed",
         &code,
-        "exec(\"UPDATE t SET touched = true WHERE (? IS NULL OR name = ?)\", listOf<Pair<IColumnType<*>, Any?>>(TextColumnType() to name, TextColumnType() to name))",
+        "exec(\"UPDATE t SET touched = true WHERE (?::text IS NULL OR name = ?)\", listOf<Pair<IColumnType<*>, Any?>>(TextColumnType() to name, TextColumnType() to name))",
     );
 }
 
@@ -269,6 +269,6 @@ fn php_amphp_optional_param_produces_matching_marker_and_bind_counts() {
     assert_contains(
         "php-amphp",
         &code,
-        "$pool->prepare('UPDATE t SET touched = true WHERE (? IS NULL OR name = ?)')->execute([$name, $name]);",
+        "$pool->prepare('UPDATE t SET touched = true WHERE (?::text IS NULL OR name = ?)')->execute([$name, $name]);",
     );
 }

@@ -297,6 +297,23 @@ fn a_file_leaving_a_transaction_open_is_refused_and_not_recorded() {
     assert_eq!(fx.history_versions(), "");
 }
 
+/// A transaction with no change yet is not in `innodb_trx`, and the history row written inside
+/// it was lost when the connection closed.
+#[test]
+fn a_file_leaving_an_empty_transaction_open_is_refused() {
+    let fx = Fixture::new("empty_tx");
+    fx.write("001_open.sql", "CREATE TABLE t (id INT);\nSTART TRANSACTION;\n");
+
+    let failure = fx.run(&["apply"]).failure().code(1);
+
+    let message = stderr(&failure);
+    assert!(
+        message.contains("001_open.sql: the file left a transaction open"),
+        "{message}"
+    );
+    assert_eq!(fx.history_versions(), "");
+}
+
 #[test]
 fn a_held_lock_makes_the_runner_give_up() {
     let fx = Fixture::new("locked");

@@ -138,3 +138,21 @@ kotlin|r2dbc-mysql-mariadb|testRoundTripUserAddress : no generated project wires
 kotlin|redshift|testRoundTripUserAddress : the Redshift compatibility fixture does not define PostgreSQL user-defined composites
 kotlin|snowflake|testRoundTripUserAddress : PostgreSQL user-defined composite parameters have no equivalent query or type in snowflake's fixture
 kotlin|sqlite|testRoundTripUserAddress : PostgreSQL user-defined composite parameters have no equivalent query or type in sqlite's fixture
+java|duckdb|testListParams : covers PostgreSQL array parameters, and this branch's fixture has no list query
+java|mariadb|testListParams : covers PostgreSQL array parameters, and this branch's fixture has no list query
+java|mssql|testListParams : covers PostgreSQL array parameters, and this branch's fixture has no list query
+java|mysql|testListParams : covers PostgreSQL array parameters, and this branch's fixture has no list query
+java|oracle|testListParams : covers PostgreSQL array parameters, and this branch's fixture has no list query
+java|r2dbc-mysql-mariadb|testListParams : covers PostgreSQL array parameters, and this branch's fixture has no list query
+java|redshift|testListParams : covers PostgreSQL array parameters, and this branch's fixture has no list query
+java|snowflake|testListParams : covers PostgreSQL array parameters, and this branch's fixture has no list query
+java|sqlite|testListParams : covers PostgreSQL array parameters, and this branch's fixture has no list query
+kotlin|duckdb|testListParams : covers PostgreSQL array parameters, and this branch's fixture has no list query
+kotlin|mariadb|testListParams : covers PostgreSQL array parameters, and this branch's fixture has no list query
+kotlin|mssql|testListParams : covers PostgreSQL array parameters, and this branch's fixture has no list query
+kotlin|mysql|testListParams : covers PostgreSQL array parameters, and this branch's fixture has no list query
+kotlin|oracle|testListParams : covers PostgreSQL array parameters, and this branch's fixture has no list query
+kotlin|r2dbc-mysql-mariadb|testListParams : covers PostgreSQL array parameters, and this branch's fixture has no list query
+kotlin|redshift|testListParams : covers PostgreSQL array parameters, and this branch's fixture has no list query
+kotlin|snowflake|testListParams : covers PostgreSQL array parameters, and this branch's fixture has no list query
+kotlin|sqlite|testListParams : covers PostgreSQL array parameters, and this branch's fixture has no list query

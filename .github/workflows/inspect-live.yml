@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths:
       - "crates/scythe-inspect/**"
+      # Splits and cuts the schema files `scythe plan` runs.
+      - "crates/scythe-core/**"
       - "Cargo.toml"
       - "Cargo.lock"
       # Drift-rule default severities live here, and the live drift suite
@@ -21,21 +23,34 @@ on:
       - "crates/scythe-cli/src/commands/inspect.rs"
       - "crates/scythe-cli/src/commands/snapshot.rs"
       - "crates/scythe-cli/src/commands/shared.rs"
+      - "crates/scythe-cli/src/commands/plan.rs"
+      - "crates/scythe-cli/src/main.rs"
+      - "crates/scythe-cli/tests/plan_apply_live.rs"
+      # plan_apply_live.rs runs the CI gate script of this guide.
+      - "website/src/content/docs/guide/plan-apply.md"
       - "crates/scythe-cli/tests/lint_live.rs"
       - "crates/scythe-cli/tests/migrate_runner_live.rs"
       - "crates/scythe-cli/tests/migrate_runner_mysql_live.rs"
       - "crates/scythe-cli/src/commands/migrate_run*"
       - "crates/scythe-cli/tests/check_mixed_engine_integration.rs"
       - "crates/scythe-cli/tests/system_catalog_sqlx_live.rs"
+      # `sqlx_query_fns_live` compiles and runs the `rust-sqlx` query functions against live
+      # servers, over its own shapes and the committed `integration_tests` projects.
+      - "crates/scythe-cli/tests/sqlx_query_fns_live.rs"
+      - "crates/scythe-codegen/src/**"
+      - "crates/scythe-codegen/manifests/rust-sqlx*"
+      - "crates/scythe-core/src/analyzer/**"
+      - "integration_tests/rust-sqlx*/**"
+      - "integration_tests/sql/**"
       # The built-in system catalog, which the live suites compare with a server, and the codegen
       # rules for its internal types, which `system_catalog_sqlx_live` compiles against one.
-      - "crates/scythe-core/src/catalog/pg_catalog.rs"
-      - "crates/scythe-core/src/analyzer/system_functions.rs"
       - "crates/scythe-codegen/src/system_types.rs"
       - ".github/workflows/inspect-live.yml"
   pull_request:
     paths:
       - "crates/scythe-inspect/**"
+      # Splits and cuts the schema files `scythe plan` runs.
+      - "crates/scythe-core/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "crates/scythe-lint/src/rules/drift.rs"
@@ -45,16 +60,27 @@ on:
       - "crates/scythe-cli/src/commands/inspect.rs"
       - "crates/scythe-cli/src/commands/snapshot.rs"
       - "crates/scythe-cli/src/commands/shared.rs"
+      - "crates/scythe-cli/src/commands/plan.rs"
+      - "crates/scythe-cli/src/main.rs"
+      - "crates/scythe-cli/tests/plan_apply_live.rs"
+      # plan_apply_live.rs runs the CI gate script of this guide.
+      - "website/src/content/docs/guide/plan-apply.md"
       - "crates/scythe-cli/tests/lint_live.rs"
       - "crates/scythe-cli/tests/migrate_runner_live.rs"
       - "crates/scythe-cli/tests/migrate_runner_mysql_live.rs"
       - "crates/scythe-cli/src/commands/migrate_run*"
       - "crates/scythe-cli/tests/check_mixed_engine_integration.rs"
       - "crates/scythe-cli/tests/system_catalog_sqlx_live.rs"
+      # `sqlx_query_fns_live` compiles and runs the `rust-sqlx` query functions against live
+      # servers, over its own shapes and the committed `integration_tests` projects.
+      - "crates/scythe-cli/tests/sqlx_query_fns_live.rs"
+      - "crates/scythe-codegen/src/**"
+      - "crates/scythe-codegen/manifests/rust-sqlx*"
+      - "crates/scythe-core/src/analyzer/**"
+      - "integration_tests/rust-sqlx*/**"
+      - "integration_tests/sql/**"
       # The built-in system catalog, which the live suites compare with a server, and the codegen
       # rules for its internal types, which `system_catalog_sqlx_live` compiles against one.
-      - "crates/scythe-core/src/catalog/pg_catalog.rs"
-      - "crates/scythe-core/src/analyzer/system_functions.rs"
       - "crates/scythe-codegen/src/system_types.rs"
       - ".github/workflows/inspect-live.yml"
   workflow_dispatch:
@@ -92,6 +118,20 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
+      # The separate server plan_live.rs runs schema files on.
+      postgres-shadow:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_USER: scythe
+          POSTGRES_PASSWORD: scythe
+          POSTGRES_DB: scythe_inspect_shadow
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
       # mysql_live.rs sits beside the PostgreSQL live tests and gates on the
       # same `live-tests` feature, so this job compiles and runs it too. With
       # no MySQL service its env-requiring tests panic on a missing
@@ -123,16 +163,19 @@ jobs:
           workspaces: . -> target
           cache-on-failure: true
 
-      # Runs pg_live.rs (catalog checks), verify_live.rs (query verification),
-      # schema_diff_live.rs (schema drift) and snapshot_live.rs (`scythe
-      # snapshot`) in one pass. All four gate on the `live-tests` feature plus
+      # Runs every live test file of the package in one pass: pg_live.rs (catalog
+      # checks), verify_live.rs (query verification), schema_diff_live.rs (schema
+      # drift), snapshot_live.rs (`scythe snapshot`), objects_live.rs (object
+      # introspection), plan_live.rs (shadow database and comparison, which needs
+      # the second server) and the others. All gate on the `live-tests` feature plus
       # $SCYTHE_TEST_DATABASE_URL, so they compile away entirely wherever no
       # postgres service exists. `--test-threads=1` keeps them to one database
-      # session at a time: snapshot_live.rs also holds an advisory lock, but
+      # session at a time: some also hold an advisory lock, but
       # the others share the database and its extensions.
       - name: Run scythe-inspect live tests
         env:
           SCYTHE_TEST_DATABASE_URL: postgres://scythe:scythe@localhost:5432/scythe_inspect_test
+          SCYTHE_TEST_SHADOW_DATABASE_URL: postgres://scythe:scythe@localhost:5433/scythe_inspect_shadow
           SCYTHE_TEST_MYSQL_DATABASE_URL: mysql://root:scythe@127.0.0.1:3306/
         run: cargo test -p scythe-inspect --features live-tests -- --test-threads=1
 
@@ -329,6 +372,20 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
+      # The separate server plan_apply_live.rs runs schema files on.
+      postgres-shadow:
+        image: postgres:19-alpine
+        env:
+          POSTGRES_USER: scythe
+          POSTGRES_PASSWORD: scythe
+          POSTGRES_DB: scythe_cli_shadow
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
       mysql:
         image: mysql:9.7
         env:
@@ -337,6 +394,17 @@ jobs:
           - 3306:3306
         options: >-
           --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -pscythe"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+      mariadb:
+        image: mariadb:11
+        env:
+          MARIADB_ROOT_PASSWORD: scythe
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 10
@@ -360,14 +428,18 @@ jobs:
       # migrate_runner_mysql_live.rs (the same runner against MySQL),
       # history_table_live.rs and schema_external_live.rs (`scythe check` drift
       # against a live schema; they seed fixed table names, hence the single
-      # test thread). They gate
+      # test thread) and plan_apply_live.rs (`scythe plan` and `scythe apply`,
+      # which needs the second server). They gate
       # on the `live-tests` feature plus $SCYTHE_TEST_DATABASE_URL (the MySQL
       # one on $SCYTHE_TEST_MYSQL_DATABASE_URL), so they compile away entirely wherever no
       # postgres service exists -- see `lint_integration.rs`'s
       # `lint_without_db_url_emits_zero_inspect_findings` for the DB-free
-      # coverage that already ran without this job.
+      # coverage that already ran without this job. `sqlx_query_fns_live` also
+      # needs the MariaDB server ($SCYTHE_TEST_MARIADB_DATABASE_URL).
       - name: Run scythe-cli live tests
         env:
           SCYTHE_TEST_DATABASE_URL: postgres://scythe:scythe@localhost:5432/scythe_cli_live_test
+          SCYTHE_TEST_SHADOW_DATABASE_URL: postgres://scythe:scythe@localhost:5433/scythe_cli_shadow
           SCYTHE_TEST_MYSQL_DATABASE_URL: mysql://root:scythe@127.0.0.1:3306/
-        run: cargo test -p scythe-cli --features live-tests --test lint_live --test check_mixed_engine_integration --test migrate_runner_live --test migrate_runner_mysql_live --test history_table_live --test schema_external_live --test system_catalog_sqlx_live -- --test-threads=1
+          SCYTHE_TEST_MARIADB_DATABASE_URL: mysql://root:scythe@127.0.0.1:3307/
+        run: cargo test -p scythe-cli --features live-tests --test lint_live --test check_mixed_engine_integration --test migrate_runner_live --test migrate_runner_mysql_live --test history_table_live --test schema_external_live --test plan_apply_live --test system_catalog_sqlx_live --test sqlx_query_fns_live -- --test-threads=1

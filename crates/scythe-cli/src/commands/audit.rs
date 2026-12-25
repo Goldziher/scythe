@@ -21,7 +21,10 @@ use scythe_core::catalog::Catalog;
 use scythe_core::dialect::SqlDialect;
 use scythe_core::fragments::FragmentLibrary;
 use scythe_core::maintenance::{MaintenanceKind, classify_maintenance_statement};
-use scythe_core::parser::{Annotations, rewrite_postgres_row_locks};
+use scythe_core::parser::{
+    Annotations, read_annotation, rewrite_postgres_row_locks, rewrite_postgres_trigger_arguments,
+};
+use scythe_core::sql_scan::{SqlSpanKind, tokenize_sql};
 use scythe_lint::audit::lock_table::{Rewrite, StatementLock};
 use scythe_lint::reporters::{Finding, Format};
 use scythe_lint::rules::parse::{UnanalysedStatement, UnparseableQuery};
@@ -858,8 +861,9 @@ fn audit_from_config(config_path: &str, ignore_suppressions: bool) -> Result<Vec
             parse_severities,
             file_options: file_options.clone(),
         };
+        let schema_run = run.for_schema_file();
         for (path, content) in schema_files.iter().zip(schema_contents.iter()) {
-            findings.extend(run_security_rules_over_sql(path, content, &run, &|line| line));
+            findings.extend(run_security_rules_over_sql(path, content, &schema_run, &|line| line));
         }
 
         let BlockSources { query_files, sources } = load_block_sources(
@@ -926,7 +930,11 @@ pub(crate) fn audit_explicit_files(
     let blocks = read_sql_blocks(config.as_ref(), config_path)?;
     let selector = SchemaSelector::new(&blocks, base_dir);
     let selected = selector.select_all(files, sql_dialect);
+    // `--dialect` says which engine runs the queries, whatever engine the
+    // block that supplies the schema names.
+    let unenforced_keys = engine == "redshift" || sql_dialect == SqlDialect::Snowflake;
     let mut catalogs = BTreeMap::new();
+    let mut schema_paths = HashSet::new();
     for (path, index) in files.iter().zip(&selected) {
         let Some(index) = *index else {
             continue;
@@ -936,7 +944,13 @@ pub(crate) fn audit_explicit_files(
             eprintln!("{}", dialect_mismatch_warning(path, &schema, engine));
         }
         if let Entry::Vacant(slot) = catalogs.entry(index) {
-            slot.insert(schema.load(base_dir)?.loaded.catalog);
+            let resolved = schema.load(base_dir)?;
+            schema_paths.extend(resolved.files.iter().map(|file| canonical_path(file)));
+            let mut catalog = resolved.loaded.catalog;
+            if unenforced_keys {
+                catalog = catalog.with_unenforced_primary_keys();
+            }
+            slot.insert(catalog);
         }
     }
 
@@ -963,7 +977,11 @@ pub(crate) fn audit_explicit_files(
         let catalog = selection
             .and_then(|index| catalogs.get(&index))
             .unwrap_or(&empty_catalog);
-        findings.extend(audit_query_file(&library, &file, &run.with_catalog(catalog))?);
+        let mut run = run.with_catalog(catalog);
+        if schema_paths.contains(&canonical_path(path)) {
+            run = run.for_schema_file();
+        }
+        findings.extend(audit_query_file(&library, &file, &run)?);
     }
     Ok(findings)
 }
@@ -1182,6 +1200,14 @@ pub(crate) struct AuditRun<'a> {
 }
 
 impl<'a> AuditRun<'a> {
+    /// The same run over a file of the schema.
+    fn for_schema_file(&self) -> Self {
+        Self {
+            file_options: self.file_options.clone().for_schema_file(),
+            ..self.clone()
+        }
+    }
+
     /// The same run audited against `catalog`.
     fn with_catalog(&self, catalog: &'a Catalog) -> Self {
         Self {
@@ -1323,14 +1349,14 @@ fn parse_statements_lenient(dialect: &SqlDialect, sql: &str) -> LenientParse {
     use sqlparser::tokenizer::Token;
 
     let parser_dialect = dialect.to_sqlparser_dialect();
-    // The same PostgreSQL-only syntax `scythe generate` accepts (`FOR NO KEY
-    // UPDATE`, `FOR KEY SHARE`) is made readable here. The rewrite keeps the
+    // PostgreSQL syntax sqlparser does not know (`FOR NO KEY UPDATE`,
+    // `FOR KEY SHARE`, trigger arguments) is made readable here. The rewrites keep the
     // text's byte length and line breaks, so byte offsets found in it are valid
     // in `sql`. A column is a character count, though, and a multibyte
     // character inside a blanked comment shrinks to several spaces: line and
     // column locations are only valid in `parse_sql`.
     let parse_sql = match dialect {
-        SqlDialect::PostgreSQL => rewrite_postgres_row_locks(sql),
+        SqlDialect::PostgreSQL => rewrite_postgres_trigger_arguments(&rewrite_postgres_row_locks(sql)),
         _ => sql.to_string(),
     };
     let mut parser = match Parser::new(parser_dialect.as_ref()).try_with_sql(&parse_sql) {
@@ -1646,6 +1672,7 @@ pub(crate) fn run_security_rules_over_sql(
         starts,
     } = parse_statements_lenient(dialect, sql);
     let suppressions = SuppressionSet::from_statement_starts(sql, &starts, dialect);
+    let uncommented = blank_comments(sql, *dialect);
     let mut file = build_file_context(sql, file_options.clone().for_dialect(*dialect), &starts, &statements);
     if !ignore_suppressions {
         file = file.with_suppressions(suppressions.clone());
@@ -1667,6 +1694,12 @@ pub(crate) fn run_security_rules_over_sql(
     }
 
     let empty_annotations = Annotations::default();
+    // Stands for a query with an `@optional` parameter, whose comparisons a
+    // rule must not read as restricting the rows.
+    let optional_annotations = Annotations {
+        optional_params: vec!["*".to_string()],
+        ..Annotations::default()
+    };
     let empty_analyzed = AnalyzedQuery::default();
     let audited = AuditedFile {
         path,
@@ -1712,9 +1745,14 @@ pub(crate) fn run_security_rules_over_sql(
             }
         };
 
+        let annotations = if declares_optional_parameter(sql, &uncommented, &starts, idx) {
+            &optional_annotations
+        } else {
+            &empty_annotations
+        };
         for (rule, severity) in *rules {
             let violations = rule.check_query(
-                &LintContext::new(rule_sql, stmt, &empty_analyzed, catalog, &empty_annotations, *dialect)
+                &LintContext::new(rule_sql, stmt, &empty_analyzed, catalog, annotations, *dialect)
                     .with_file(file.scope(idx)),
             );
             for violation in violations {
@@ -1750,6 +1788,55 @@ pub(crate) fn run_security_rules_over_sql(
 fn statement_source<'a>(sql: &'a str, starts: &[usize], idx: usize) -> &'a str {
     let end = starts.get(idx + 1).copied().unwrap_or(sql.len());
     sql.get(starts[idx]..end).unwrap_or(sql)
+}
+
+/// `sql` with its comments blanked byte for byte, line breaks kept, so a line
+/// holds only comments exactly where it is blank here.
+fn blank_comments(sql: &str, dialect: SqlDialect) -> String {
+    tokenize_sql(sql, dialect)
+        .into_iter()
+        .map(|(kind, text)| match kind {
+            SqlSpanKind::LineComment | SqlSpanKind::BlockComment => text
+                .bytes()
+                .map(|byte| if byte == b'\n' { '\n' } else { ' ' })
+                .collect(),
+            _ => text,
+        })
+        .collect()
+}
+
+/// Whether statement `idx` is annotated `@optional`: in the comment lines above
+/// it, or inside it. The text up to the next statement ends with that
+/// statement's comment lines, which are not this one's. `uncommented` is `sql`
+/// through [`blank_comments`].
+fn declares_optional_parameter(sql: &str, uncommented: &str, starts: &[usize], idx: usize) -> bool {
+    let marks = |line: &str| read_annotation(line).is_some_and(|(keyword, _)| keyword == "optional");
+    let is_comment_or_blank = |(_, code): &(&str, &str)| code.trim().is_empty();
+    let start = starts[idx];
+    let end = starts.get(idx + 1).copied().unwrap_or(sql.len());
+    let lines = |range: std::ops::Range<usize>| {
+        let text = sql.get(range.clone()).unwrap_or_default();
+        let code = uncommented.get(range).unwrap_or_default();
+        text.lines().zip(code.lines()).collect::<Vec<_>>()
+    };
+    // Backwards and lazily: collecting everything before each statement is
+    // quadratic in the size of the file.
+    let above = sql
+        .get(..start)
+        .unwrap_or_default()
+        .lines()
+        .rev()
+        .zip(uncommented.get(..start).unwrap_or_default().lines().rev());
+    let mut body = lines(start..end);
+    if idx + 1 < starts.len() {
+        while body.last().is_some_and(is_comment_or_blank) {
+            body.pop();
+        }
+    }
+    above
+        .take_while(is_comment_or_blank)
+        .chain(body)
+        .any(|(line, _)| marks(line))
 }
 
 /// The per-file migration context: transaction state, search path and

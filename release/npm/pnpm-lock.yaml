@@ -189,8 +189,8 @@ importers:
         specifier: ^9.1.0
         version: 9.1.0
       tar:
-        specifier: ^8.1.7
-        version: 8.1.8
+        specifier: ^8.2.0
+        version: 8.2.0
       yauzl:
         specifier: ^3.4.0
         version: 3.4.0
@@ -229,8 +229,8 @@ packages:
       kerberos:
         optional: true
 
-  tar@8.1.8:
-    resolution: {integrity: sha512-VXHSeNtzzt82VTI7WeGKcCtH1KiYYYcGk6aghfJpVlIlqxzM6TV9oI7cgJede3gEOkUMDHXBQZ8vnvr7ztvSLw==}
+  tar@8.2.0:
+    resolution: {integrity: sha512-vxGfN5kBxjZVoLlDE+kbbPdhK1rwJNuY4mnltxJwXEaaxm4lxL6NfAmPdZtfPfSFnzfx61PRypIhthZrjI+U8g==}
     engines: {node: '>=22'}
 
   yauzl@3.4.0:
@@ -260,7 +260,7 @@ snapshots:
 
   proxy-agent-negotiate@1.1.0: {}
 
-  tar@8.1.8: {}
+  tar@8.2.0: {}
 
   yauzl@3.4.0:
     dependencies:

@@ -8,6 +8,7 @@
 #![cfg(feature = "live-tests")]
 
 use std::fs;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use assert_cmd::Command;
 use tempfile::TempDir;
@@ -21,6 +22,12 @@ fn url() -> String {
         "SCYTHE_TEST_DATABASE_URL must be set for live-tests (e.g. \
          postgres://postgres:postgres@localhost/postgres)",
     )
+}
+
+/// The tests drop and create the same tables, so they take turns.
+fn exclusive_database() -> MutexGuard<'static, ()> {
+    static DATABASE: Mutex<()> = Mutex::new(());
+    DATABASE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Create the declared table, an undeclared table and the migration history table in the live database.
@@ -83,6 +90,7 @@ output = "generated"
 
 #[test]
 fn check_drift_reports_undeclared_tables_but_not_the_migration_history_table() {
+    let _database = exclusive_database();
     let url = url();
     seed_database(&url);
     let dir = TempDir::new().expect("tempdir");
@@ -117,6 +125,7 @@ fn check_drift_reports_undeclared_tables_but_not_the_migration_history_table() {
 
 #[test]
 fn snapshot_writes_undeclared_tables_but_not_the_migration_history_table() {
+    let _database = exclusive_database();
     let url = url();
     seed_database(&url);
     let dir = TempDir::new().expect("tempdir");

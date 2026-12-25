@@ -24,8 +24,8 @@ jobs:
       id-token: write
     with:
       setup-rust: true
-      # Match the pin in mise.toml; the shared workflow defaults to an older release. ~keep
-      poly-version: "v0.38.0"
+      # Match the pin in mise.toml. ~keep
+      poly-version: "v0.40.0"
 
   toolchain:
     name: "Validate: Toolchain"
@@ -672,13 +672,8 @@ jobs:
             echo "::error::Generated-type-checking tools not installed:$missing."
             exit 1
           fi
-      # pyrefly, not mypy: this repo's own Python type checker (see poly's
-      # engine table -- ruff for lint/format, pyrefly for types) is pyrefly.
-      # `poly lint` was tried first and rejected: run against both a clean
-      # generated file and one with a deliberately wrong return-type
-      # annotation, it reports only ruff findings in either case -- pyrefly
-      # is not reachable through `poly lint` in the installed poly version,
-      # so it is invoked directly here.
+      # pyrefly, not mypy, invoked directly: poly's only Python type checker
+      # is ty, so `poly lint` does not run pyrefly.
       #
       # `-p strict` is not optional. pyrefly's default preset with no
       # `pyrefly.toml` present (`basic`) does not check return-type

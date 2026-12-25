@@ -1942,7 +1942,9 @@ fn check_file_level_type_name_collisions(
                 )?;
             }
         } else if let Some(ref table_name) = analyzed.source_table {
-            if let Some(ref body) = result.code.model_struct {
+            // ~keep `model_struct` also ends with the composites this query reaches, which are
+            // checked by their own names below.
+            if let Some(body) = result.code.table_model() {
                 let name = scythe_codegen::model_struct_name(table_name, naming);
                 record_type_declaration(
                     &mut declared,
@@ -1980,7 +1982,20 @@ fn check_file_level_type_name_collisions(
             }
         }
 
-        if let Some(ref body) = result.code.model_struct {
+        for def in &result.code.composite_defs {
+            for (name, is_type) in exported_names(&def.code) {
+                let declarations = if is_type { &mut declared } else { &mut declared_fns };
+                record_type_declaration(
+                    declarations,
+                    name,
+                    format!("the composite type '{}'", def.name),
+                    &def.code,
+                    "@name, @row, or the composite type's name",
+                )?;
+            }
+        }
+
+        if let Some(body) = result.code.table_model() {
             // The composite types a query reaches are declared next to its model: a type of the
             // same name from another query (`@row Address` against a composite `address`) would
             // merge into one interface instead of failing here. The model's own name is recorded
@@ -2263,6 +2278,14 @@ fn assemble_body(backend: &dyn CodegenBackend, results: &[QueryResult]) -> Strin
         }
     }
 
+    let mut seen_composites = AHashSet::new();
+    let mut unique_composite_defs: Vec<String> = Vec::new();
+    for def in results.iter().flat_map(|result| &result.code.composite_defs) {
+        if seen_composites.insert(def.name.as_str()) {
+            unique_composite_defs.push(def.code.clone());
+        }
+    }
+
     let mut output_parts: Vec<String> = Vec::new();
 
     let generated: Vec<scythe_codegen::GeneratedCode> = results.iter().map(|result| result.code.clone()).collect();
@@ -2274,15 +2297,17 @@ fn assemble_body(backend: &dyn CodegenBackend, results: &[QueryResult]) -> Strin
     for def in &unique_enum_defs {
         output_parts.push(def.clone());
     }
+    // Before the models and rows that name them, which Python requires.
+    output_parts.extend(unique_composite_defs);
 
     let python_models_first = backend.manifest().backend.language == "python";
     let mut seen_model_structs: AHashSet<&str> = AHashSet::new();
     if python_models_first {
         for result in results {
-            if let Some(ref definition) = result.code.model_struct
-                && seen_model_structs.insert(definition.as_str())
+            if let Some(definition) = result.code.table_model()
+                && seen_model_structs.insert(definition)
             {
-                output_parts.push(definition.clone());
+                output_parts.push(definition.to_string());
             }
         }
     }
@@ -2304,24 +2329,9 @@ fn assemble_body(backend: &dyn CodegenBackend, results: &[QueryResult]) -> Strin
         }
     }
 
-    // `model_struct` carries a table's `SELECT *` model and/or the composite
-    // type declarations reachable from this query, rendered as one text blob
-    // per query (see `generate_with_backend_and_overrides` in
-    // `scythe-codegen`). Two queries that select the same composite column,
-    // or that both `SELECT *` from the same table with the same projection,
-    // render byte-identical text -- `generate_composite_def` /
-    // `generate_model_struct` are pure functions of the composite/table
-    // shape, not of which query asked for them. Unlike `enum_def` and
-    // `nested_struct_defs` above, there is no per-item name to key a dedup
-    // on here, only the assembled text; deduping on that text is exact
-    // (never merges two declarations that happen to differ) and is what
-    // stops a language whose compiler rejects a redeclared type -- Java's
-    // `record ... is already defined`, Kotlin's `redeclaration:`, plus Rust,
-    // Go, C#, and PHP, which reject a duplicate struct/type/record/class the
-    // same way -- from ever seeing this file (board #166).
-    //
-    // A row struct is deduplicated on its rendered text the same way: queries that name one row
-    // type (`-- @row`) each carry the identical declaration, and the file declares it once.
+    // A table's `SELECT *` model and a row struct are deduplicated on their rendered text:
+    // both are pure functions of the table or row shape, so queries that select one `*`
+    // projection, or that name one row type (`-- @row`), carry identical declarations.
     // `check_file_level_type_name_collisions` has already rejected two *different* bodies under
     // one name, so text equality here cannot merge two distinct types.
     let mut seen_row_structs: AHashSet<&str> = AHashSet::new();
@@ -2329,10 +2339,10 @@ fn assemble_body(backend: &dyn CodegenBackend, results: &[QueryResult]) -> Strin
     if class_header.is_empty() {
         for result in results {
             if !python_models_first
-                && let Some(ref s) = result.code.model_struct
-                && seen_model_structs.insert(s.as_str())
+                && let Some(s) = result.code.table_model()
+                && seen_model_structs.insert(s)
             {
-                output_parts.push(s.clone());
+                output_parts.push(s.to_string());
             }
             if let Some(ref s) = result.code.row_struct
                 && seen_row_structs.insert(s.as_str())
@@ -2346,10 +2356,10 @@ fn assemble_body(backend: &dyn CodegenBackend, results: &[QueryResult]) -> Strin
     } else {
         for result in results {
             if !python_models_first
-                && let Some(ref s) = result.code.model_struct
-                && seen_model_structs.insert(s.as_str())
+                && let Some(s) = result.code.table_model()
+                && seen_model_structs.insert(s)
             {
-                output_parts.push(s.clone());
+                output_parts.push(s.to_string());
             }
             if let Some(ref s) = result.code.row_struct
                 && seen_row_structs.insert(s.as_str())
@@ -2402,6 +2412,7 @@ fn shared_view(result: &QueryResult, named_row: bool) -> QueryResult {
 fn file_view(result: &QueryResult, named_row: bool) -> QueryResult {
     let mut code = result.code.clone();
     code.model_struct = None;
+    code.composite_defs.clear();
     code.nested_struct_defs.clear();
     code.support_defs.clear();
     if named_row {
@@ -2967,14 +2978,7 @@ fn build_query_results(
                     nested_enum_names.push(info.sql_name.clone());
                     return true;
                 }
-                analyzed
-                    .columns
-                    .iter()
-                    .any(|col| col.neutral_type.strip_prefix("enum::") == Some(info.sql_name.as_str()))
-                    || analyzed
-                        .params
-                        .iter()
-                        .any(|param| param.neutral_type.strip_prefix("enum::") == Some(info.sql_name.as_str()))
+                scythe_codegen::type_referenced_by_columns(analyzed, "enum::", &info.sql_name)
             })
             .cloned()
             .collect();

@@ -22,6 +22,7 @@ pub(crate) mod jvm_common;
 pub(crate) mod kotlin_exposed;
 pub(crate) mod kotlin_jdbc;
 pub(crate) mod kotlin_r2dbc;
+pub(crate) mod list_params;
 pub(crate) mod php_amphp;
 pub(crate) mod php_common;
 pub(crate) mod php_pdo;
@@ -63,6 +64,7 @@ use scythe_backend::naming::NamingConfig;
 use scythe_core::SqlDialect;
 use scythe_core::analyzer::{AnalyzedParam, AnalyzedQuery};
 use scythe_core::errors::{ErrorCode, ScytheError};
+use scythe_core::parser::JSON_TYPED_PREFIX;
 use scythe_core::sql_scan::{SqlSpanKind, continues_word_char, tokenize_sql};
 use scythe_core::variants::validate_spec;
 
@@ -259,7 +261,7 @@ fn clean_sql_lines(sql: &str, dialect: SqlDialect) -> Vec<String> {
 /// The `@optional` rewrite lives in `scythe-core` next to the analysis that
 /// rejects an annotation it cannot apply, so both agree on which predicates
 /// are rewritable (#319), and it re-checks the placement before rewriting.
-pub(crate) use scythe_core::analyzer::{rewrite_optional_params, rewrite_optional_params_pg};
+pub(crate) use scythe_core::analyzer::{cast_citext_params, rewrite_optional_params, rewrite_optional_params_pg};
 
 /// Clean SQL under `dialect` and apply optional parameter rewriting, failing
 /// where an optional parameter sits where it cannot be applied.
@@ -274,17 +276,6 @@ pub(crate) fn clean_sql_with_optional_dialect(
 ) -> Result<String, ScytheError> {
     let cleaned = clean_sql_dialect(sql, dialect);
     rewrite_optional_params(&cleaned, dialect, optional_params, params)
-}
-
-/// PostgreSQL [`clean_sql_with_optional_dialect`]: types the placeholder it
-/// introduces so `IS NULL` does not leave it untyped (#298).
-pub(crate) fn clean_sql_with_optional_pg(
-    sql: &str,
-    optional_params: &[String],
-    params: &[AnalyzedParam],
-) -> Result<String, ScytheError> {
-    let cleaned = clean_sql_dialect(sql, SqlDialect::PostgreSQL);
-    rewrite_optional_params_pg(&cleaned, optional_params, params)
 }
 
 /// [`clean_sql_with_optional_dialect`] with the lines joined by spaces, for
@@ -604,6 +595,15 @@ pub(crate) fn resolved_param_for_position<'a>(
     &resolved[idx]
 }
 
+/// The name a cast has to use for the enum or composite `key` bound at `position`.
+pub(crate) fn cast_type_name<'a>(analyzed_params: &'a [AnalyzedParam], position: u32, key: &'a str) -> &'a str {
+    analyzed_params
+        .iter()
+        .find(|param| param.position == i64::from(position))
+        .and_then(|param| param.sql_type.as_deref())
+        .unwrap_or(key)
+}
+
 /// Fail when the bare `?` placeholders the code generators rewrite in
 /// `analyzed.sql` are not the positional parameters the analyzer numbered.
 ///
@@ -714,18 +714,229 @@ pub(crate) fn rewrite_pg_typed_placeholders(
     cast_enums: bool,
     formatter: impl Fn(u32) -> String,
 ) -> (String, Vec<u32>) {
-    rewrite_placeholders_indexed(sql, SqlDialect::PostgreSQL, |position| {
+    rewrite_pg_casted_placeholders(sql, |position| {
         let mut placeholder = formatter(position);
         let param = resolved_param_for_position(analyzed_params, resolved_params, position);
-        if cast_enums && let Some(enum_type) = param.neutral_type.strip_prefix("enum::") {
+        if cast_enums && let Some(name) = list_params::enum_element(&param.neutral_type) {
+            placeholder.push_str(&list_params::text_array_cast(cast_type_name(
+                analyzed_params,
+                position,
+                name,
+            )));
+        } else if cast_enums && let Some(enum_type) = param.neutral_type.strip_prefix("enum::") {
             placeholder.push_str("::");
-            placeholder.push_str(enum_type);
+            placeholder.push_str(cast_type_name(analyzed_params, position, enum_type));
         } else if let Some(composite_type) = param.neutral_type.strip_prefix("composite::") {
             placeholder.push_str("::text::");
-            placeholder.push_str(composite_type);
+            placeholder.push_str(cast_type_name(analyzed_params, position, composite_type));
         }
         placeholder
     })
+}
+
+/// [`rewrite_pg_casted_placeholders`] where `dialect` is PostgreSQL, a plain rewrite elsewhere.
+pub(crate) fn rewrite_casted_placeholders(
+    sql: &str,
+    dialect: SqlDialect,
+    replacement: impl Fn(u32) -> String,
+) -> (String, Vec<u32>) {
+    if dialect == SqlDialect::PostgreSQL {
+        rewrite_pg_casted_placeholders(sql, replacement)
+    } else {
+        rewrite_placeholders_indexed(sql, dialect, replacement)
+    }
+}
+
+/// Rewrite each `$N` to what `replacement` returns for it, a placeholder with
+/// the casts it needs, leaving out the casts the SQL already writes after that
+/// occurrence: `$1::mood[]` needs only the `::text[]` in front.
+pub(crate) fn rewrite_pg_casted_placeholders(sql: &str, replacement: impl Fn(u32) -> String) -> (String, Vec<u32>) {
+    let written = casts_after_placeholders(sql);
+    let occurrence = std::cell::Cell::new(0);
+    rewrite_placeholders_indexed(sql, SqlDialect::PostgreSQL, |position| {
+        let index = occurrence.replace(occurrence.get() + 1);
+        without_written_casts(replacement(position), written.get(index).map_or(&[], Vec::as_slice))
+    })
+}
+
+/// The casts written after each `$N` of `sql`, one entry per occurrence.
+fn casts_after_placeholders(sql: &str) -> Vec<Vec<String>> {
+    let mut casts = Vec::new();
+    let mut offset = 0;
+    for (kind, text) in tokenize_sql(sql, SqlDialect::PostgreSQL) {
+        if kind == SqlSpanKind::Code {
+            let chars: Vec<char> = text.chars().collect();
+            let mut byte = offset;
+            for (index, ch) in chars.iter().enumerate() {
+                byte += ch.len_utf8();
+                if is_dollar_placeholder_start(&chars, index) {
+                    casts.push(leading_casts(
+                        sql[byte..].trim_start_matches(|c: char| c.is_ascii_digit()),
+                    ));
+                }
+            }
+        }
+        offset += text.len();
+    }
+    casts
+}
+
+/// The type names of the `::type` casts `sql` starts with, unquoted ones in
+/// lower case and each followed by its `[]`.
+fn leading_casts(mut sql: &str) -> Vec<String> {
+    let mut casts = Vec::new();
+    while let Some(rest) = sql.trim_start().strip_prefix("::") {
+        let mut rest = rest.trim_start();
+        let mut name = String::new();
+        loop {
+            if let Some((quoted, after)) = rest.strip_prefix('"').and_then(|quoted| quoted.split_once('"')) {
+                name.push_str(quoted);
+                rest = after;
+            } else {
+                let end = rest
+                    .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .unwrap_or(rest.len());
+                name.push_str(&rest[..end].to_ascii_lowercase());
+                rest = &rest[end..];
+            }
+            let Some(after) = rest.strip_prefix('.') else { break };
+            name.push('.');
+            rest = after;
+        }
+        while let Some(after) = rest.trim_start().strip_prefix("[]") {
+            name.push_str("[]");
+            rest = after;
+        }
+        casts.push(name);
+        sql = rest;
+    }
+    casts
+}
+
+/// Drop from the end of `replacement` the casts that `written` starts with.
+fn without_written_casts(replacement: String, written: &[String]) -> String {
+    let Some(start) = replacement.find("::") else {
+        return replacement;
+    };
+    let ours = leading_casts(&replacement[start..]);
+    let repeated = (1..=ours.len().min(written.len()))
+        .rev()
+        .find(|&count| ours[ours.len() - count..] == written[..count]);
+    let Some(repeated) = repeated else {
+        return replacement;
+    };
+    let mut kept = replacement[..start].to_string();
+    for cast in replacement[start + 2..].split("::").take(ours.len() - repeated) {
+        kept.push_str("::");
+        kept.push_str(cast);
+    }
+    kept
+}
+
+/// `analyzed` with each placeholder of a composite, or a list of one, cast to its type, or `None`
+/// where there is none. `column = $1` compares records, so the server would type `$1` as `record`,
+/// which no driver can send. Backends that send text add `::text` in front.
+pub(crate) fn with_typed_composite_placeholders(
+    analyzed: &AnalyzedQuery,
+    backend: &dyn CodegenBackend,
+) -> Option<AnalyzedQuery> {
+    let cast = |param: &AnalyzedParam| {
+        let position = u32::try_from(param.position).ok()?;
+        if let Some(element) = list_params::composite_element(&param.neutral_type) {
+            return Some(format!("{}[]", cast_type_name(&analyzed.params, position, element)));
+        }
+        let name = param.neutral_type.strip_prefix("composite::")?;
+        Some(cast_type_name(&analyzed.params, position, name).to_string())
+    };
+    // ~keep postgres.js writes these casts into its own bind expressions.
+    if matches!(backend.name(), "typescript-postgres" | "javascript-postgres")
+        || backend.sql_dialect() != SqlDialect::PostgreSQL
+        || !analyzed.params.iter().any(|param| cast(param).is_some())
+    {
+        return None;
+    }
+    let written = casts_after_placeholders(&analyzed.sql);
+    let occurrence = std::cell::Cell::new(0);
+    let (sql, _) = rewrite_placeholders_indexed(&analyzed.sql, SqlDialect::PostgreSQL, |position| {
+        let index = occurrence.replace(occurrence.get() + 1);
+        analyzed
+            .params
+            .iter()
+            .find(|param| param.position == i64::from(position))
+            .and_then(cast)
+            .filter(|_| written.get(index).is_none_or(Vec::is_empty))
+            .map_or_else(|| format!("${position}"), |name| format!("${position}::{name}"))
+    });
+    let mut typed = analyzed.clone();
+    typed.sql = sql;
+    Some(typed)
+}
+
+/// `analyzed` with the placeholders PostgreSQL would read wrongly typed, or `None` where there is
+/// nothing to type: every `citext` parameter is cast, and the `@optional` rewrite is applied with
+/// the placeholder of each `IS NULL` test typed, since PostgreSQL cannot infer a type from that
+/// test (#298). The result has no optional parameters left, so no backend rewrites it again.
+pub(crate) fn with_typed_optional_placeholders(
+    analyzed: &AnalyzedQuery,
+    backend: &dyn CodegenBackend,
+) -> Result<Option<AnalyzedQuery>, ScytheError> {
+    // ~keep DuckDB reads the PostgreSQL dialect, but infers these types and has no `jsonb`.
+    if backend.sql_dialect() != SqlDialect::PostgreSQL || backend.manifest().backend.engine == "duckdb" {
+        return Ok(None);
+    }
+    let sql = cast_citext_params(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+    if analyzed.optional_params.is_empty() {
+        return Ok((sql != analyzed.sql).then(|| {
+            let mut typed = analyzed.clone();
+            typed.sql = sql;
+            typed
+        }));
+    }
+    let params: Vec<AnalyzedParam> = analyzed
+        .params
+        .iter()
+        .cloned()
+        .map(|mut param| {
+            // ~keep postgres.js casts a composite in its bind expression, so the guard adds only
+            // the `::text` that tests a scalar one.
+            if matches!(backend.name(), "typescript-postgres" | "javascript-postgres") {
+                if list_params::composite_element(&param.neutral_type).is_some() {
+                    param.neutral_type = "unknown".to_string();
+                } else if param.neutral_type.starts_with("composite::") {
+                    param.neutral_type = "string".to_string();
+                }
+            }
+            // ~keep Redshift has no `jsonb` (or `json`) type to cast to.
+            if backend.manifest().backend.engine == "redshift"
+                && (param.neutral_type == "json" || param.neutral_type.starts_with(JSON_TYPED_PREFIX))
+            {
+                param.neutral_type = "string".to_string();
+            }
+            // ~keep `sql_type` spells an enum or composite declared with a quoted name.
+            if let Some(name) = &param.sql_type {
+                for prefix in ["enum::", "composite::"] {
+                    if let Some(start) = param.neutral_type.find(prefix) {
+                        let end = param.neutral_type[start..]
+                            .find('>')
+                            .map_or(param.neutral_type.len(), |length| start + length);
+                        param.neutral_type.replace_range(start + prefix.len()..end, name);
+                    }
+                }
+            }
+            // ~keep The guard names a composite array as a driver that binds it natively
+            // needs, which is how an enum is cast. A scalar composite is tested as text.
+            // Backends that send its text form add `::text` in front when they rewrite
+            // the placeholders.
+            if !param.neutral_type.starts_with("composite::") {
+                param.neutral_type = param.neutral_type.replace("composite::", "enum::");
+            }
+            param
+        })
+        .collect();
+    let mut typed = analyzed.clone();
+    typed.sql = rewrite_optional_params_pg(&sql, &analyzed.optional_params, &params)?;
+    typed.optional_params.clear();
+    Ok(Some(typed))
 }
 
 /// Whether `text` (a `Code`-span substring, guaranteed free of strings and
@@ -1458,10 +1669,6 @@ mod tests {
                 "{dialect:?}"
             );
         }
-        assert_eq!(
-            clean_sql_with_optional_pg(sql, &optional, &params).unwrap(),
-            "SELECT * FROM users WHERE ($1::text IS NULL OR status = $1)"
-        );
     }
 
     /// MySQL has no `$N` placeholders, so the rewrite refuses it rather than

@@ -206,6 +206,16 @@ mod tests {
     }
 
     #[test]
+    fn register_user_rules_accepts_a_session_mutation_rule_for_only_reset_session_authorization() {
+        let mut spec = user_spec("USER-002", "session_mutation");
+        spec.matcher_args.insert(
+            "kinds".to_string(),
+            toml::Value::Array(vec![toml::Value::String("reset_session_authorization".to_string())]),
+        );
+        register(&[spec]).expect("the kind is recognised");
+    }
+
+    #[test]
     fn register_user_rules_rejects_a_duplicate_id() {
         let specs = [
             user_spec("USER-001", "truncate_table"),

@@ -34,9 +34,10 @@ scythe-core = { path = "../scythe-core", version = "0.22.2" }
 scythe-lint = { path = "../scythe-lint", version = "0.22.2" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 sqlparser = { version = "0.64", features = ["visitor"] }
 thiserror = "2"
-tokio = { version = "1", features = ["rt"] }
+tokio = { version = "1", features = ["macros", "rt", "sync"] }
 # postgres/connection.rs tells TLS and I/O failures apart by the `Display` text of
 # `tokio_postgres::Error` (the driver exposes no error kind); its tests pin those
 # strings, so check them when this version range moves.
@@ -49,4 +50,4 @@ webpki-roots = "1"
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tempfile = "3"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }

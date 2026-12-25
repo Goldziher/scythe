@@ -17,7 +17,7 @@ public static async Task<CreateOrderRow> CreateOrder(NpgsqlConnection conn, int 
     await using var cmd = new NpgsqlCommand(@"INSERT INTO orders (user_id, total, notes) VALUES (@p1, @p2, @p3) RETURNING id, user_id, total, notes, created_at", conn);
     cmd.Parameters.AddWithValue("p1", user_id);
     cmd.Parameters.AddWithValue("p2", total);
-    cmd.Parameters.AddWithValue("p3", notes);
+    cmd.Parameters.Add((object?)notes is { } bound3 ? new NpgsqlParameter("p3", bound3) : new NpgsqlParameter("p3", NpgsqlTypes.NpgsqlDbType.Unknown) { Value = DBNull.Value });
     await using var reader = await cmd.ExecuteReaderAsync();
     if (!await reader.ReadAsync()) throw new InvalidOperationException("CreateOrder expected exactly one row but found none");
     return new CreateOrderRow(
@@ -126,7 +126,7 @@ public record CreateUserRow(
 public static async Task<CreateUserRow> CreateUser(NpgsqlConnection conn, string name, string? email, string status) {
     await using var cmd = new NpgsqlCommand(@"INSERT INTO users (name, email, status) VALUES (@p1, @p2, @p3) RETURNING id, name, email, status, created_at", conn);
     cmd.Parameters.AddWithValue("p1", name);
-    cmd.Parameters.AddWithValue("p2", email);
+    cmd.Parameters.Add((object?)email is { } bound2 ? new NpgsqlParameter("p2", bound2) : new NpgsqlParameter("p2", NpgsqlTypes.NpgsqlDbType.Unknown) { Value = DBNull.Value });
     cmd.Parameters.AddWithValue("p3", status);
     await using var reader = await cmd.ExecuteReaderAsync();
     if (!await reader.ReadAsync()) throw new InvalidOperationException("CreateUser expected exactly one row but found none");
@@ -141,7 +141,7 @@ public static async Task<CreateUserRow> CreateUser(NpgsqlConnection conn, string
 
 public static async Task UpdateUserEmail(NpgsqlConnection conn, string? email, int id) {
     await using var cmd = new NpgsqlCommand(@"UPDATE users SET email = @p1 WHERE id = @p2", conn);
-    cmd.Parameters.AddWithValue("p1", email);
+    cmd.Parameters.Add((object?)email is { } bound1 ? new NpgsqlParameter("p1", bound1) : new NpgsqlParameter("p1", NpgsqlTypes.NpgsqlDbType.Unknown) { Value = DBNull.Value });
     cmd.Parameters.AddWithValue("p2", id);
     await cmd.ExecuteNonQueryAsync();
 }

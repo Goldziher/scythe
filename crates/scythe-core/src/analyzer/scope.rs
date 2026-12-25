@@ -3,11 +3,12 @@ use std::rc::Rc;
 
 use sqlparser::ast::{self, JoinConstraint, JoinOperator, TableFactor};
 
-use crate::catalog::FunctionReturn;
+use crate::catalog::{Column, FunctionReturn, RelationKind};
 use crate::errors::ScytheError;
 
 use super::expressions::{
     array_element_type, catalog_call_arguments_from_args, catalog_function_return_neutral, match_catalog_function,
+    same_name,
 };
 use super::helpers::{
     UNRESOLVED_EXPR_MARKER, function_arg_exprs, join_constraint, object_name_to_string, table_factor_name,
@@ -68,6 +69,31 @@ fn definition_list_columns(alias: &ast::TableAlias, catalog: &Catalog) -> Option
 fn record_join_on<'q>(joins: &mut Vec<JoinOn<'q>>, operator: &'q JoinOperator, sources: Range<usize>) {
     if let Some(JoinConstraint::On(predicate)) = join_constraint(operator) {
         joins.push(JoinOn { predicate, sources });
+    }
+}
+
+/// Record on the sources at `joined_from` and later the columns the join's
+/// `USING` or `NATURAL` merges with those of the sources before them.
+fn mark_merged_columns(sources: &mut [ScopeSource], joined_from: usize, operator: &JoinOperator, fold_case: bool) {
+    let (before, joined) = sources.split_at_mut(joined_from);
+    for source in joined {
+        match join_constraint(operator) {
+            Some(JoinConstraint::Using(names)) => source
+                .merged
+                .extend(names.iter().map(|name| object_name_to_string(name).to_lowercase())),
+            Some(JoinConstraint::Natural) => {
+                let common = source.columns.iter().filter(|column| {
+                    before.iter().any(|other| {
+                        other
+                            .columns
+                            .iter()
+                            .any(|c| same_name(&c.name, &column.name, fold_case))
+                    })
+                });
+                source.merged = common.map(|column| column.name.clone()).collect();
+            }
+            _ => {}
+        }
     }
 }
 
@@ -175,7 +201,15 @@ impl<'a> Analyzer<'a> {
     ) -> Result<(), ScytheError> {
         for join in joins {
             let nullable_from_join = join_nullability(&mut scope.sources, &join.join_operator, false);
+            let joined_from = scope.sources.len();
             self.add_table_factor_to_scope(&join.relation, scope, recorded, nullable_from_join)?;
+            let fold_case = self.folds_column_case();
+            mark_merged_columns(
+                &mut scope.sources[group_start..],
+                joined_from - group_start,
+                &join.join_operator,
+                fold_case,
+            );
             record_join_on(recorded, &join.join_operator, group_start..scope.sources.len());
         }
         Ok(())
@@ -236,6 +270,8 @@ impl<'a> Analyzer<'a> {
                                 c.nullable,
                                 c.quoted,
                             )
+                            .with_database_not_null(table.kind == RelationKind::Table && !c.nullable)
+                            .with_label(self.catalog.column_spelling(&table_name, &c.name))
                         })
                         .collect()
                 } else if let Some(function_args) = args
@@ -331,10 +367,13 @@ impl<'a> Analyzer<'a> {
                     }
                 };
 
-                scope.sources.push(
-                    ScopeSource::new(alias_name, table_name, scope_cols, nullable_from_join)
-                        .with_implicit_columns(implicit_columns),
-                );
+                let source = ScopeSource::new(alias_name, table_name, scope_cols, nullable_from_join)
+                    .with_implicit_columns(implicit_columns);
+                scope.sources.push(if args.is_some() {
+                    source.built_by_function()
+                } else {
+                    source
+                });
             }
             TableFactor::Derived {
                 lateral,
@@ -350,6 +389,7 @@ impl<'a> Analyzer<'a> {
                 // A derived table sees the queries enclosing the one it is in,
                 // and its FROM siblings only when it is LATERAL.
                 sub_analyzer.outer_scopes = self.outer_scopes.clone();
+                sub_analyzer.non_columns = Rc::clone(&self.non_columns);
                 if *lateral {
                     sub_analyzer.outer_scopes.push(scope.clone());
                 }
@@ -359,10 +399,14 @@ impl<'a> Analyzer<'a> {
                 self.type_errors.extend(sub_analyzer.type_errors);
                 self.internal_errors.extend(sub_analyzer.internal_errors);
                 self.nested_errors.extend(sub_analyzer.nested_errors);
+                self.column_errors
+                    .get_mut()
+                    .extend(sub_analyzer.column_errors.into_inner());
                 self.next_nested_id = sub_analyzer.next_nested_id;
                 self.pending_nested.extend(sub_analyzer.pending_nested);
                 self.resolved_placeholders.extend(sub_analyzer.resolved_placeholders);
                 self.param_sql_types.extend(sub_analyzer.param_sql_types);
+                self.like_subjects.extend(sub_analyzer.like_subjects);
 
                 let alias_name = alias
                     .as_ref()
@@ -386,7 +430,15 @@ impl<'a> Analyzer<'a> {
                 self.add_table_factor_to_scope(&table_with_joins.relation, scope, joins, nullable_from_join)?;
                 for join in &table_with_joins.joins {
                     let join_nullable = join_nullability(&mut scope.sources, &join.join_operator, nullable_from_join);
+                    let joined_from = scope.sources.len();
                     self.add_table_factor_to_scope(&join.relation, scope, joins, join_nullable)?;
+                    let fold_case = self.folds_column_case();
+                    mark_merged_columns(
+                        &mut scope.sources[group_start..],
+                        joined_from - group_start,
+                        &join.join_operator,
+                        fold_case,
+                    );
                     record_join_on(joins, &join.join_operator, group_start..scope.sources.len());
                 }
             }
@@ -395,12 +447,10 @@ impl<'a> Analyzer<'a> {
                     .as_ref()
                     .map(|a| a.name.value.to_lowercase())
                     .unwrap_or_else(|| "func".to_string());
-                scope.sources.push(ScopeSource::new(
-                    alias_name.clone(),
-                    alias_name,
-                    Vec::new(),
-                    nullable_from_join,
-                ));
+                scope.sources.push(
+                    ScopeSource::new(alias_name.clone(), alias_name, Vec::new(), nullable_from_join)
+                        .built_by_function(),
+                );
             }
             TableFactor::UNNEST {
                 alias,
@@ -464,12 +514,9 @@ impl<'a> Analyzer<'a> {
                     }
                 }
 
-                scope.sources.push(ScopeSource::new(
-                    alias_name.clone(),
-                    alias_name,
-                    columns,
-                    nullable_from_join,
-                ));
+                scope.sources.push(
+                    ScopeSource::new(alias_name.clone(), alias_name, columns, nullable_from_join).built_by_function(),
+                );
             }
             TableFactor::Function { alias, name, args, .. } => {
                 let alias_name = alias
@@ -540,12 +587,9 @@ impl<'a> Analyzer<'a> {
                     cols
                 };
 
-                scope.sources.push(ScopeSource::new(
-                    alias_name.clone(),
-                    alias_name,
-                    cols,
-                    nullable_from_join,
-                ));
+                scope.sources.push(
+                    ScopeSource::new(alias_name.clone(), alias_name, cols, nullable_from_join).built_by_function(),
+                );
             }
             _ => {}
         }
@@ -612,6 +656,8 @@ impl<'a> Analyzer<'a> {
                         c.nullable,
                         c.quoted,
                     )
+                    .with_database_not_null(table.kind == RelationKind::Table && !c.nullable)
+                    .with_label(self.catalog.column_spelling(table_name, &c.name))
                 })
                 .collect();
             let bare = table_name
@@ -627,29 +673,29 @@ impl<'a> Analyzer<'a> {
         Ok(scope)
     }
 
+    /// The column of `table_name` an `INSERT` column list or a `SET` target names, matched as a
+    /// column reference is: an exact spelling first, then any case where the engine folds it.
+    fn written_column(&self, table_name: &str, col_name: &str) -> Option<&Column> {
+        let columns = &self.catalog.get_table(table_name)?.columns;
+        let fold_case = self.folds_column_case();
+        columns
+            .iter()
+            .find(|c| c.name == col_name)
+            .or_else(|| columns.iter().find(|c| same_name(&c.name, col_name, fold_case)))
+    }
+
     pub(super) fn get_column_type(&self, table_name: &str, col_name: &str) -> Option<String> {
-        if let Some(table) = self.catalog.get_table(table_name)
-            && let Some(col) = table.columns.iter().find(|c| c.name == col_name)
-        {
-            return Some(sql_type_to_neutral(&col.sql_type, self.catalog).into_owned());
-        }
-        None
+        let column = self.written_column(table_name, col_name)?;
+        Some(sql_type_to_neutral(&column.sql_type, self.catalog).into_owned())
     }
 
     /// The declared SQL type of a column.
     pub(super) fn column_sql_type(&self, table_name: &str, col_name: &str) -> Option<String> {
-        let table = self.catalog.get_table(table_name)?;
-        let column = table.columns.iter().find(|c| c.name == col_name)?;
-        Some(column.sql_type.clone())
+        Some(self.written_column(table_name, col_name)?.sql_type.clone())
     }
 
     pub(super) fn is_column_nullable(&self, table_name: &str, col_name: &str) -> bool {
-        if let Some(table) = self.catalog.get_table(table_name)
-            && let Some(col) = table.columns.iter().find(|c| c.name == col_name)
-        {
-            return col.nullable;
-        }
-        false
+        self.written_column(table_name, col_name).is_some_and(|c| c.nullable)
     }
 
     /// Output columns of a set-returning function called with a column

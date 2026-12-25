@@ -138,6 +138,26 @@ fn typescript_pg_encodes_a_composite_param_as_postgres_text() {
     );
 }
 
+/// `javascript-pg` calls the same encoder, so its module has to declare it, without type syntax.
+#[test]
+fn javascript_pg_declares_the_composite_encoder_its_query_calls() {
+    let backend = get_backend("javascript-pg", "postgresql").expect("javascript-pg supports postgresql");
+    let query = composite_param_query();
+    let composite_def = backend
+        .generate_composite_def(&query.composites[0])
+        .expect("composite definition must be generated");
+
+    assert!(
+        composite_def.contains("export function encodeAddress(value) {"),
+        "expected an untyped encoder; got:\n{composite_def}"
+    );
+    assert!(
+        composite_def.contains("@param {Address | null} value"),
+        "got:\n{composite_def}"
+    );
+    assert!(!composite_def.contains("field: unknown"), "got:\n{composite_def}");
+}
+
 #[test]
 fn typescript_kysely_encodes_a_composite_param_as_postgres_text() {
     let backend = get_backend("typescript-kysely", "postgresql").expect("typescript-kysely supports postgresql");

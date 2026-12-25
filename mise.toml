@@ -15,7 +15,7 @@ java = "temurin-25.0.5+8.0.LTS"
 maven = "3.10.2"
 gradle = "9.9.4"
 ruby = "4.0.10"
-"github:polylint/polylint" = "0.38.0"
+"github:polylint/polylint" = "0.40.0"
 cargo-deny = "0.20.2"
 actionlint = "1.7.12"
 

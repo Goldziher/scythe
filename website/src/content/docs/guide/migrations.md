@@ -241,8 +241,8 @@ file.
 
 A file that leaves a transaction open (`START TRANSACTION` without `COMMIT`) or
 turns `autocommit` off is refused: the open transaction is rolled back and the
-file is not recorded. Seeing an open transaction needs the `PROCESS` privilege;
-without it only the `autocommit` check applies. Session settings a file changes
+file is not recorded. The server reports both in its replies, so this needs no
+privilege. Session settings a file changes
 (`SET sql_mode`, `SET foreign_key_checks`, ...) are not reset afterwards, because
 resetting the connection would also drop the lock: set them back at the end of
 the file.

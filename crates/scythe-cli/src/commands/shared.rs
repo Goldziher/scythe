@@ -111,6 +111,12 @@ impl fmt::Display for MigrationFormat {
 }
 
 impl MigrationFormat {
+    /// Whether a file holds more than its up migration, so that it cannot be
+    /// run as written.
+    pub(crate) fn has_sections(self) -> bool {
+        self.section_format().is_some()
+    }
+
     // The single-file section layout to extract the up section of, if any.
     fn section_format(self) -> Option<SectionFormat> {
         match self {
@@ -321,12 +327,17 @@ fn load_catalog(request: CatalogLoadRequest<'_>) -> Result<LoadedCatalog, Box<dy
                     Catalog::from_up_ddl_for_engine(&schema_refs, &request.dialect, request.engine)
                 }
             };
-            built.map_err(|error| {
+            let catalog = built.map_err(|error| {
                 format!(
                     "{} [{}] schema_source=parse engine `{}` failed to parse configured schema: {}",
                     request.command, request.config_name, request.engine, error
                 )
-            })?
+            })?;
+            if request.engine.eq_ignore_ascii_case("redshift") {
+                catalog.with_unenforced_primary_keys()
+            } else {
+                catalog
+            }
         }
         SchemaSource::Execute => {
             let paths = request

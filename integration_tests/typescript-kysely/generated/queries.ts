@@ -1,4 +1,4 @@
-// scythe:provenance v=0.22.2 backend=typescript-kysely engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:861cdfc5df3ece62 options=opt1:cbf29ce484222325
+// scythe:provenance v=0.22.2 backend=typescript-kysely engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:9ff53cc56b9a2723 options=opt1:cbf29ce484222325
 import { type QueryExecutorProvider, sql } from "kysely";
 
 
@@ -9,6 +9,99 @@ export const UserStatusValues = {
 } as const;
 
 export type UserStatus = typeof UserStatusValues[keyof typeof UserStatusValues];
+
+/** Composite type user_address. */
+export interface UserAddress {
+	street: string | null;
+	city: string | null;
+	zip: string | null;
+}
+
+// ~keep board #204: whatever driver this wraps has no adapter for a user-defined
+// composite -- it hands back the raw text form as a plain string.
+export function parseUserAddress(raw: unknown): UserAddress | null {
+	if (raw === null || raw === undefined) {
+		return null;
+	}
+	const f = parseUserAddressFields(raw as string);
+	return {
+		street: f[0] === null ? null : f[0] as string,
+		city: f[1] === null ? null : f[1] as string,
+		zip: f[2] === null ? null : f[2] as string,
+	};
+}
+
+function parseUserAddressFields(text: string): (string | null)[] {
+	// ~keep Splits a PostgreSQL composite's text form ("(a,b,c)") into its raw field
+	// tokens, honoring its escaping rules: an empty unquoted field is SQL NULL (returned as
+	// null); a field needing quoting (comma, paren, quote, backslash, leading/trailing
+	// space, or the empty string) is wrapped in double quotes; every other field is
+	// unquoted and taken literally. Inside a quoted field `record_out` writes a literal
+	// '"' as '""' and a literal '\\' as '\\\\' -- reading '""' as a closing quote both
+	// truncates the value and desynchronizes every field after it. Verified against
+	// PostgreSQL 16.
+	const fields: (string | null)[] = [];
+	const inner = text.slice(1, -1);
+	let i = 0;
+	const n = inner.length;
+	for (;;) {
+		let chars = "";
+		let isNull = false;
+		if (i < n && inner[i] === '"') {
+			i++;
+			while (i < n) {
+				const c = inner[i];
+				if (c === "\\" && i + 1 < n) {
+					chars += inner[i + 1];
+					i += 2;
+				} else if (c === '"' && i + 1 < n && inner[i + 1] === '"') {
+					chars += '"';
+					i += 2;
+				} else if (c === '"') {
+					i++;
+					break;
+				} else {
+					chars += c;
+					i++;
+				}
+			}
+		} else {
+			const start = i;
+			while (i < n && inner[i] !== ",") {
+				i++;
+			}
+			chars = inner.slice(start, i);
+			isNull = chars.length === 0;
+		}
+		fields.push(isNull ? null : chars);
+		if (i < n && inner[i] === ",") {
+			i++;
+			continue;
+		}
+		break;
+	}
+	return fields;
+}
+
+export function encodeUserAddress(value: UserAddress | null): string | null {
+	if (value === null) return null;
+	const encode = (field: unknown): string => {
+		if (field === null || field === undefined) return "";
+		const text = String(field);
+		if (text === "" || /[(),\"\\\s]/.test(text)) {
+			return `"${text.replaceAll("\\", "\\\\").replaceAll('\"', '\"\"')}"`;
+		}
+		return text;
+	};
+	return `(${encode(value.street)},${encode(value.city)},${encode(value.zip)})`;
+}
+
+/** JSON representation of composite type user_address. */
+export interface UserAddressJson {
+	street: string | null;
+	city: string | null;
+	zip: string | null;
+}
 
 /** JSON object produced for get_user_as_json_row_payload. */
 export interface GetUserAsJsonRowPayload {
@@ -40,6 +133,160 @@ export interface GetUserOrdersAsJsonRowPayload {
 	weight_kg: number | null;
 	notes: string | null;
 	created_at: string;
+}
+
+/** Row type for ListUserIdsByIds queries. */
+export interface ListUserIdsByIdsRow {
+	id: number;
+}
+
+/** Fetch all ListUserIdsByIdsRow rows. */
+export async function listUserIdsByIds(
+	db: QueryExecutorProvider,
+	ids: ReadonlyArray<number>,
+): Promise<ListUserIdsByIdsRow[]> {
+	const result = await sql<ListUserIdsByIdsRow>`SELECT id FROM users WHERE id = ANY(${ids}) ORDER BY id`.execute(db);
+	return result.rows;
+}
+
+/** Row type for ListUserIdsByStatuses queries. */
+export interface ListUserIdsByStatusesRow {
+	id: number;
+}
+
+/** Fetch all ListUserIdsByStatusesRow rows. */
+export async function listUserIdsByStatuses(
+	db: QueryExecutorProvider,
+	statuses: ReadonlyArray<UserStatus>,
+): Promise<ListUserIdsByStatusesRow[]> {
+	const result = await sql<ListUserIdsByStatusesRow>`SELECT id FROM users WHERE status = ANY(${statuses}) ORDER BY id`.execute(db);
+	return result.rows;
+}
+
+/** Row type for EncodeBigintList queries. */
+export interface EncodeBigintListRow {
+	encoded: string | null;
+}
+
+/** Fetch a single EncodeBigintListRow. */
+export async function encodeBigintList(
+	db: QueryExecutorProvider,
+	p1: ReadonlyArray<number>,
+): Promise<EncodeBigintListRow> {
+	const result = await sql<EncodeBigintListRow>`SELECT to_jsonb(${p1}::bigint[])::text AS encoded`.execute(db);
+	const row = result.rows[0];
+	if (row === undefined) {
+		throw new Error("no row found for query: EncodeBigintList");
+	}
+	return row;
+}
+
+/** Row type for EncodeTextList queries. */
+export interface EncodeTextListRow {
+	encoded: string | null;
+}
+
+/** Fetch a single EncodeTextListRow. */
+export async function encodeTextList(
+	db: QueryExecutorProvider,
+	p1: ReadonlyArray<string>,
+): Promise<EncodeTextListRow> {
+	const result = await sql<EncodeTextListRow>`SELECT to_jsonb(${p1}::text[])::text AS encoded`.execute(db);
+	const row = result.rows[0];
+	if (row === undefined) {
+		throw new Error("no row found for query: EncodeTextList");
+	}
+	return row;
+}
+
+/** Row type for EncodeUuidList queries. */
+export interface EncodeUuidListRow {
+	encoded: string | null;
+}
+
+/** Fetch a single EncodeUuidListRow. */
+export async function encodeUuidList(
+	db: QueryExecutorProvider,
+	p1: ReadonlyArray<string>,
+): Promise<EncodeUuidListRow> {
+	const result = await sql<EncodeUuidListRow>`SELECT to_jsonb(${p1}::uuid[])::text AS encoded`.execute(db);
+	const row = result.rows[0];
+	if (row === undefined) {
+		throw new Error("no row found for query: EncodeUuidList");
+	}
+	return row;
+}
+
+/** Row type for EncodeStatusList queries. */
+export interface EncodeStatusListRow {
+	encoded: string | null;
+}
+
+/** Fetch a single EncodeStatusListRow. */
+export async function encodeStatusList(
+	db: QueryExecutorProvider,
+	p1: ReadonlyArray<UserStatus>,
+): Promise<EncodeStatusListRow> {
+	const result = await sql<EncodeStatusListRow>`SELECT to_jsonb(${p1}::user_status[])::text AS encoded`.execute(db);
+	const row = result.rows[0];
+	if (row === undefined) {
+		throw new Error("no row found for query: EncodeStatusList");
+	}
+	return row;
+}
+
+/** Row type for EncodeNullableBigintList queries. */
+export interface EncodeNullableBigintListRow {
+	encoded: string | null;
+}
+
+/** Fetch a single EncodeNullableBigintListRow. */
+export async function encodeNullableBigintList(
+	db: QueryExecutorProvider,
+	p1: ReadonlyArray<number | null>,
+): Promise<EncodeNullableBigintListRow> {
+	const result = await sql<EncodeNullableBigintListRow>`SELECT to_jsonb(${p1}::bigint[])::text AS encoded`.execute(db);
+	const row = result.rows[0];
+	if (row === undefined) {
+		throw new Error("no row found for query: EncodeNullableBigintList");
+	}
+	return row;
+}
+
+/** Row type for EncodeNullableTextList queries. */
+export interface EncodeNullableTextListRow {
+	encoded: string | null;
+}
+
+/** Fetch a single EncodeNullableTextListRow. */
+export async function encodeNullableTextList(
+	db: QueryExecutorProvider,
+	p1: ReadonlyArray<string | null>,
+): Promise<EncodeNullableTextListRow> {
+	const result = await sql<EncodeNullableTextListRow>`SELECT to_jsonb(${p1}::text[])::text AS encoded`.execute(db);
+	const row = result.rows[0];
+	if (row === undefined) {
+		throw new Error("no row found for query: EncodeNullableTextList");
+	}
+	return row;
+}
+
+/** Row type for EncodeNullableStatusList queries. */
+export interface EncodeNullableStatusListRow {
+	encoded: string | null;
+}
+
+/** Fetch a single EncodeNullableStatusListRow. */
+export async function encodeNullableStatusList(
+	db: QueryExecutorProvider,
+	p1: ReadonlyArray<UserStatus | null>,
+): Promise<EncodeNullableStatusListRow> {
+	const result = await sql<EncodeNullableStatusListRow>`SELECT to_jsonb(${p1}::user_status[])::text AS encoded`.execute(db);
+	const row = result.rows[0];
+	if (row === undefined) {
+		throw new Error("no row found for query: EncodeNullableStatusList");
+	}
+	return row;
 }
 
 /** Row type for CreateOrder queries. */
@@ -282,99 +529,6 @@ export async function searchUsers(
 	return result.rows;
 }
 
-/** Composite type user_address. */
-export interface UserAddress {
-	street: string | null;
-	city: string | null;
-	zip: string | null;
-}
-
-// ~keep board #204: whatever driver this wraps has no adapter for a user-defined
-// composite -- it hands back the raw text form as a plain string.
-export function parseUserAddress(raw: unknown): UserAddress | null {
-	if (raw === null || raw === undefined) {
-		return null;
-	}
-	const f = parseUserAddressFields(raw as string);
-	return {
-		street: f[0] === null ? null : f[0] as string,
-		city: f[1] === null ? null : f[1] as string,
-		zip: f[2] === null ? null : f[2] as string,
-	};
-}
-
-function parseUserAddressFields(text: string): (string | null)[] {
-	// ~keep Splits a PostgreSQL composite's text form ("(a,b,c)") into its raw field
-	// tokens, honoring its escaping rules: an empty unquoted field is SQL NULL (returned as
-	// null); a field needing quoting (comma, paren, quote, backslash, leading/trailing
-	// space, or the empty string) is wrapped in double quotes; every other field is
-	// unquoted and taken literally. Inside a quoted field `record_out` writes a literal
-	// '"' as '""' and a literal '\\' as '\\\\' -- reading '""' as a closing quote both
-	// truncates the value and desynchronizes every field after it. Verified against
-	// PostgreSQL 16.
-	const fields: (string | null)[] = [];
-	const inner = text.slice(1, -1);
-	let i = 0;
-	const n = inner.length;
-	for (;;) {
-		let chars = "";
-		let isNull = false;
-		if (i < n && inner[i] === '"') {
-			i++;
-			while (i < n) {
-				const c = inner[i];
-				if (c === "\\" && i + 1 < n) {
-					chars += inner[i + 1];
-					i += 2;
-				} else if (c === '"' && i + 1 < n && inner[i + 1] === '"') {
-					chars += '"';
-					i += 2;
-				} else if (c === '"') {
-					i++;
-					break;
-				} else {
-					chars += c;
-					i++;
-				}
-			}
-		} else {
-			const start = i;
-			while (i < n && inner[i] !== ",") {
-				i++;
-			}
-			chars = inner.slice(start, i);
-			isNull = chars.length === 0;
-		}
-		fields.push(isNull ? null : chars);
-		if (i < n && inner[i] === ",") {
-			i++;
-			continue;
-		}
-		break;
-	}
-	return fields;
-}
-
-export function encodeUserAddress(value: UserAddress | null): string | null {
-	if (value === null) return null;
-	const encode = (field: unknown): string => {
-		if (field === null || field === undefined) return "";
-		const text = String(field);
-		if (text === "" || /[(),\"\\\s]/.test(text)) {
-			return `"${text.replaceAll("\\", "\\\\").replaceAll('\"', '\"\"')}"`;
-		}
-		return text;
-	};
-	return `(${encode(value.street)},${encode(value.city)},${encode(value.zip)})`;
-}
-
-/** JSON representation of composite type user_address. */
-export interface UserAddressJson {
-	street: string | null;
-	city: string | null;
-	zip: string | null;
-}
-
 /** Row type for GetUserProfile queries. */
 export interface GetUserProfileRow {
 	id: number;
@@ -409,7 +563,7 @@ export async function roundTripUserAddress(
 	address: UserAddress | null,
 ): Promise<RoundTripUserAddressRow> {
 	const result = await sql<RoundTripUserAddressRow>`INSERT INTO users (name, status, address)
-VALUES ('Composite Parameter Round Trip', 'active', (${encodeUserAddress(address)}))
+VALUES ('Composite Parameter Round Trip', 'active', (${encodeUserAddress(address)}::user_address))
 RETURNING address`.execute(db);
 	const row = result.rows[0];
 	if (row === undefined) {

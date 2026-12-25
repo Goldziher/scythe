@@ -5,7 +5,7 @@ description = "Development dependencies for scythe"
 requires-python = ">=3.12"
 
 [dependency-groups]
-dev = ["pyproject-fmt>=2.11.1", "ruff>=0.14.8"]
+dev = ["pyproject-fmt>=2.31.6", "ruff>=0.17.8"]
 
 [tool.uv]
 cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "Cargo.lock" }]

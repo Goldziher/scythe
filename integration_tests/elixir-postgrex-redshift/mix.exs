@@ -20,8 +20,8 @@ defmodule ScytheIntegrationTest.MixProject do
 
   defp deps do
     [
-      {:postgrex, "~> 0.23.0"},
-      {:decimal, "~> 3.2"}
+      {:postgrex, "~> 0.23.1"},
+      {:decimal, "~> 3.2 and >= 3.2.1"}
     ]
   end
 end

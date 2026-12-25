@@ -953,3 +953,34 @@ async fn leaves_the_connection_settings_alone() {
         .get(0);
     assert_eq!(read_only, "off", "the snapshot's transaction is closed");
 }
+
+#[tokio::test]
+async fn should_end_its_transaction_when_the_snapshot_is_dropped() {
+    let _lock = suite_lock().await;
+    let locker = client_with_schema(
+        "snap_drop",
+        "CREATE TABLE t (id int);
+         CREATE VIEW v AS SELECT id FROM t;",
+    )
+    .await;
+    // Deparsing the view waits for this lock, so the read cannot finish.
+    locker
+        .batch_execute("BEGIN; LOCK TABLE snap_drop.t IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("test setup: lock");
+    let client = connect().await;
+    let options = options_for("snap_drop");
+    let read = tokio::time::timeout(std::time::Duration::from_secs(2), snapshot_schema(&client, &options)).await;
+    assert!(read.is_err(), "the read was not interrupted");
+    locker.batch_execute("ROLLBACK").await.expect("release the lock");
+
+    let read_only: String = client
+        .query_one("SHOW transaction_read_only", &[])
+        .await
+        .expect("the connection is usable")
+        .get(0);
+    // A leaked transaction would hold its locks against the cleanup.
+    drop(client);
+    drop_extensions_and_schemas(&[], &["snap_drop"]).await;
+    assert_eq!(read_only, "off");
+}

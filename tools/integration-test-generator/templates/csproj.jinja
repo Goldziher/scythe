@@ -8,19 +8,19 @@
 
   <ItemGroup>
     {%- if engine == "postgresql" %}
-      <PackageReference Include="Npgsql" Version="10.0.3" />
+      <PackageReference Include="Npgsql" Version="11.0.0" />
     {%- elif engine == "mysql" or engine == "mariadb" %}
-      <PackageReference Include="MySqlConnector" Version="2.6.2" />
+      <PackageReference Include="MySqlConnector" Version="3.0.0" />
     {%- elif engine == "sqlite" %}
-      <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.12" />
+      <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.1" />
     {%- elif engine == "mssql" %}
-      <PackageReference Include="Microsoft.Data.SqlClient" Version="7.1.1" />
+      <PackageReference Include="Microsoft.Data.SqlClient" Version="8.0.0" />
     {%- elif driver == "oracle" %}
-      <PackageReference Include="Oracle.ManagedDataAccess.Core" Version="23.26.301" />
+      <PackageReference Include="Oracle.ManagedDataAccess.Core" Version="23.26.401" />
     {%- elif engine == "snowflake" %}
-      <PackageReference Include="Snowflake.Data" Version="6.3.0" />
+      <PackageReference Include="Snowflake.Data" Version="6.6.0" />
     {%- elif engine == "redshift" %}
-      <PackageReference Include="Npgsql" Version="10.0.3" />
+      <PackageReference Include="Npgsql" Version="11.0.0" />
     {%- endif %}
   </ItemGroup>
 </Project>

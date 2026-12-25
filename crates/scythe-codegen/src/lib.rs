@@ -4,6 +4,7 @@ pub mod backends;
 pub mod overrides;
 pub mod provenance;
 pub mod resolve;
+mod result_names;
 pub mod sql_literal;
 mod system_types;
 pub mod validation;
@@ -80,9 +81,33 @@ pub struct GeneratedCode {
     /// file, exactly like `nested_struct_defs`, so every query that needs the same helper
     /// can carry it and the file still declares it once.
     pub support_defs: Vec<NestedStructDef>,
+    /// The composite declarations `model_struct` ends with, one per type, named
+    /// by its SQL name. A file writer declares each once across its queries and
+    /// takes the rest of `model_struct` from [`Self::table_model`].
+    pub composite_defs: Vec<NestedStructDef>,
 }
 
 impl GeneratedCode {
+    /// `model_struct` without the composite declarations in `composite_defs`:
+    /// the `SELECT *` model of a table, if the query has one.
+    #[must_use]
+    pub fn table_model(&self) -> Option<&str> {
+        let model = self.model_struct.as_deref()?;
+        if self.composite_defs.is_empty() {
+            return Some(model);
+        }
+        let composites = join_defs(&self.composite_defs);
+        if model == composites {
+            return None;
+        }
+        Some(
+            model
+                .strip_suffix(composites.as_str())
+                .and_then(|rest| rest.strip_suffix("\n\n"))
+                .unwrap_or(model),
+        )
+    }
+
     /// Build a `GeneratedCode` from [`Default`], assigning fields inside
     /// `init`.
     ///
@@ -399,6 +424,12 @@ pub fn generate_with_backend_and_overrides_and_nested_composites(
 ) -> Result<GeneratedCode, ScytheError> {
     backends::reject_unbindable_optional(analyzed, backend)?;
     backends::reject_unsupported_variants(analyzed, backend)?;
+    let typed = backends::with_typed_optional_placeholders(analyzed, backend)?;
+    let analyzed = typed.as_ref().unwrap_or(analyzed);
+    let composites = backends::with_typed_composite_placeholders(analyzed, backend);
+    let analyzed = composites.as_ref().unwrap_or(analyzed);
+    let named = result_names::with_named_result_columns(analyzed, backend)?;
+    let analyzed = named.as_ref().unwrap_or(analyzed);
 
     let manifest = backend.manifest();
     let source_table = analyzed.source_table.as_deref().unwrap_or("");
@@ -469,7 +500,6 @@ pub fn generate_with_backend_and_overrides_and_nested_composites(
         }
     }
 
-    let mut extra_defs = String::new();
     let reachable_composites = reachable_composite_names(analyzed, &nested_refs);
     for comp in composites_in_dependency_order(&analyzed.composites) {
         // `analyzed.composites` covers types reachable from the top-level
@@ -486,16 +516,20 @@ pub fn generate_with_backend_and_overrides_and_nested_composites(
         }
         let from_nested = nested_refs.composites.contains(comp.sql_name.as_str())
             || nested_composite_names.contains(comp.sql_name.as_str());
-        if !extra_defs.is_empty() {
-            extra_defs.push_str("\n\n");
-        }
-        if from_nested {
-            extra_defs.push_str(&backend.generate_composite_def_for_nested(comp)?);
+        let code = if from_nested {
+            backend.generate_composite_def_for_nested(comp)?
         } else {
-            extra_defs.push_str(&backend.generate_composite_def(comp)?);
+            backend.generate_composite_def(comp)?
+        };
+        if !code.is_empty() {
+            result.composite_defs.push(NestedStructDef {
+                name: comp.sql_name.clone(),
+                code,
+            });
         }
     }
-    if !extra_defs.is_empty() {
+    if !result.composite_defs.is_empty() {
+        let extra_defs = join_defs(&result.composite_defs);
         if let Some(ref mut existing) = result.model_struct {
             existing.push_str("\n\n");
             existing.push_str(&extra_defs);
@@ -600,6 +634,11 @@ pub fn generate_with_backend_and_overrides_and_nested_composites(
     }
 
     Ok(result)
+}
+
+fn join_defs(defs: &[NestedStructDef]) -> String {
+    let code: Vec<&str> = defs.iter().map(|def| def.code.as_str()).collect();
+    code.join("\n\n")
 }
 
 /// Catalog types reachable from a nested-aggregate struct the backend
@@ -740,7 +779,7 @@ pub(crate) fn unwrap_containers(neutral: &str) -> &str {
 /// Matches the `prefix + sql_name` neutral type after [`unwrap_containers`],
 /// the same rule `generate_enum_defs_via_backend` uses, so "reachable from
 /// columns" means the same thing in both places.
-fn type_referenced_by_columns(analyzed: &AnalyzedQuery, prefix: &str, sql_name: &str) -> bool {
+pub fn type_referenced_by_columns(analyzed: &AnalyzedQuery, prefix: &str, sql_name: &str) -> bool {
     let neutral = format!("{prefix}{sql_name}");
     analyzed
         .columns
@@ -1132,7 +1171,7 @@ pub fn load_or_default_manifest() -> Result<BackendManifest, ScytheError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use scythe_core::analyzer::{AnalyzedColumn, AnalyzedParam, AnalyzedQuery, GroupByConfig, NestedFieldInfo};
     use scythe_core::parser::QueryCommand;
@@ -2626,7 +2665,7 @@ mod tests {
 
     /// Every backend `get_backend` recognizes, keyed by its canonical
     /// (first-listed) name in `backends::get_backend`'s match arms.
-    const ALL_BACKEND_NAMES: &[&str] = &[
+    pub(crate) const ALL_BACKEND_NAMES: &[&str] = &[
         "rust-sqlx",
         "rust-tokio-postgres",
         "python-psycopg3",

@@ -392,6 +392,15 @@ pub(super) fn table_factor_name(tf: &TableFactor) -> String {
 /// The SQL name an identifier denotes: a quoted identifier keeps its literal
 /// casing, an unquoted one is folded to lowercase. Shared by every path that
 /// turns an AST identifier into a column or parameter name (#296).
+/// Whether a reference and a column name it, under the dialect's case rules.
+/// Both are already folded as the dialect folds an unquoted identifier.
+pub(super) fn names_match(dialect: SqlDialect, name: &str, reference: &str) -> bool {
+    match dialect {
+        SqlDialect::MySQL | SqlDialect::SQLite | SqlDialect::MsSql => name.eq_ignore_ascii_case(reference),
+        _ => name == reference,
+    }
+}
+
 pub(super) fn quoted_sql_name(ident: &Ident) -> String {
     if ident.quote_style.is_some() {
         ident.value.clone()

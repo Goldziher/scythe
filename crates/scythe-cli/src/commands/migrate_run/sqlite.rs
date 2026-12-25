@@ -115,9 +115,14 @@ impl Session {
         Ok(())
     }
 
-    // Closing the file releases its lock.
+    // ~keep Unlock explicitly rather than only closing the file: the lock belongs
+    // to the open file description, which a child process shares between `fork`
+    // and `exec`, so closing this descriptor leaves it held until the child execs.
     fn release_file_lock(&self) {
-        self.lock_file.borrow_mut().take();
+        if let Some(file) = self.lock_file.borrow_mut().take() {
+            // Closing the file, which follows, releases the lock if this failed.
+            let _ = file.unlock();
+        }
     }
 
     fn exec(&self, sql: &str) -> Result<(), String> {
@@ -460,6 +465,22 @@ mod tests {
         second.take_lock(Duration::ZERO).unwrap();
         second.commit().unwrap();
         second.release_file_lock();
+    }
+
+    #[test]
+    fn releasing_the_lock_frees_it_while_a_copy_of_the_descriptor_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("app.db");
+        let first = session_on(&database);
+        let second = session_on(&database);
+        first.take_lock(Duration::from_secs(1)).unwrap();
+        first.commit().unwrap();
+        // What a child process holds between `fork` and `exec`.
+        let inherited = first.lock_file.borrow().as_ref().unwrap().try_clone().unwrap();
+        first.release_file_lock();
+
+        second.take_lock(Duration::ZERO).unwrap();
+        drop(inherited);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 [engines.python-types]
-backend = "pyrefly"
+backend = "ty"
 python_version = "3.12"
 src = ["src", "."]
 
@@ -9,7 +9,7 @@ src = ["src", "."]
 "build_wheels.py" = ["T201"]
 # ~keep hatchling is a build-time dependency and certifi only ships in the fallback wheel;
 # ~keep neither is installed in the lint environment.
-"hatch_build.py" = ["missing-import"]
-"src/scythe_sql/download.py" = ["missing-import"]
+"hatch_build.py" = ["import-not-found"]
+"src/scythe_sql/download.py" = ["import-not-found"]
 # ~keep pytest lives in the dev venv, which a hook's staged snapshot does not contain.
-"tests/**" = ["missing-import"]
+"tests/**" = ["import-not-found"]

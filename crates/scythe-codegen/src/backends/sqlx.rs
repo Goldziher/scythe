@@ -5,12 +5,15 @@ use scythe_backend::naming::{
 use std::fmt::Write;
 
 use scythe_core::SqlDialect;
-use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, EnumInfo};
+use scythe_core::analyzer::{
+    AnalyzedColumn, AnalyzedQuery, CompositeInfo, EnumInfo, ResultColumn, alias_result_columns, has_outer_join,
+};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
 
 use crate::backend_options::reject_unknown_options;
 use crate::backend_trait::{CodegenBackend, ResolvedColumn, ResolvedParam};
+use crate::backends::list_params;
 use crate::backends::typescript_common::parse_bool_option;
 
 /// Default embedded manifest TOML for rust-sqlx, used as fallback.
@@ -18,6 +21,8 @@ const DEFAULT_MANIFEST_TOML: &str = include_str!("../../manifests/rust-sqlx.toml
 const DEFAULT_MANIFEST_MYSQL: &str = include_str!("../../manifests/rust-sqlx.mysql.toml");
 const DEFAULT_MANIFEST_MARIADB: &str = include_str!("../../manifests/rust-sqlx.mariadb.toml");
 const DEFAULT_MANIFEST_REDSHIFT: &str = include_str!("../../manifests/rust-sqlx.redshift.toml");
+/// PostgreSQL cuts a column label off after this many bytes (`NAMEDATALEN - 1`).
+const MAX_LABEL_BYTES: usize = 63;
 const DEFAULT_MANIFEST_SQLITE: &str = include_str!("../../manifests/rust-sqlx.sqlite.toml");
 
 /// SqlxBackend generates Rust code targeting the sqlx crate.
@@ -71,6 +76,58 @@ impl SqlxBackend {
 }
 
 impl SqlxBackend {
+    /// The bind argument for `value`. The `query!` macros have no type for an
+    /// enum or composite, and need the Rust type named for a list whose elements
+    /// are one, or an `Option`.
+    fn macro_argument(&self, value: &str, param: &ResolvedParam) -> String {
+        if Self::needs_list_cast(param) {
+            let slice = &param.borrowed_type;
+            if param.nullable {
+                format!("{value}.as_deref() as {slice}")
+            } else {
+                format!("&{value}[..] as {slice}")
+            }
+        } else if let Some(name) = param.neutral_type.strip_prefix("enum::") {
+            let ty = enum_type_name(name, &self.manifest.naming);
+            if param.nullable {
+                format!("{value} as Option<&{ty}>")
+            } else {
+                format!("{value} as &{ty}")
+            }
+        } else if param.neutral_type.contains("enum::") || param.neutral_type.contains("composite::") {
+            // sqlx has no type for these, so `as _` leaves the check to the value's own `Encode`.
+            format!("{value} as _")
+        } else {
+            value.to_string()
+        }
+    }
+
+    fn needs_list_cast(param: &ResolvedParam) -> bool {
+        list_params::element_type(&param.neutral_type).is_some_and(|element| {
+            element.starts_with("enum::")
+                || element.starts_with("composite::")
+                || list_params::elements_nullable(&param.neutral_type)
+        })
+    }
+
+    /// [`Self::macro_argument`] for a `:batch` item, which owns its values: an
+    /// optional list is a `Vec` there and the macros expect a slice, and an
+    /// enum has to be borrowed. `borrowed` is whether `value` already is a
+    /// reference, as the item of a single-parameter batch is.
+    fn batch_argument(&self, value: &str, param: &ResolvedParam, borrowed: bool) -> String {
+        let is_list = list_params::element_type(&param.neutral_type).is_some();
+        let is_enum = param.neutral_type.starts_with("enum::");
+        if is_list && param.nullable && !Self::needs_list_cast(param) {
+            format!("{value}.as_deref()")
+        } else if is_enum && param.nullable {
+            self.macro_argument(&format!("{value}.as_ref()"), param)
+        } else if is_enum && !borrowed {
+            self.macro_argument(&format!("&{value}"), param)
+        } else {
+            self.macro_argument(value, param)
+        }
+    }
+
     /// Return true if this engine uses inline ENUMs (not named custom types).
     ///
     /// MySQL, MariaDB, and SQLite represent ENUMs as plain strings at the wire
@@ -97,6 +154,72 @@ impl SqlxBackend {
         } else {
             &col.full_type
         }
+    }
+
+    /// The type to name in a column's alias where the `query!` macros do not
+    /// reach the row field's type from what the database describes: enums,
+    /// composites, `Json<T>` wrappers, arrays with `NULL` elements, and every
+    /// SQLite column, which sqlx types by declaration or not at all.
+    fn type_override<'a>(&self, col: &'a ResolvedColumn) -> Option<&'a str> {
+        const UNMAPPED: [&str; 5] = ["enum::", "composite::", "json_nested<", "json_typed<", "nullable<"];
+        let sqlite = matches!(self.engine.as_str(), "sqlite" | "sqlite3");
+        // ~keep A nullable `INT` does not convert to the `Option<i64>` of a MySQL integer whose
+        // width only the server knows (`sql_type` "int"), so the column names its type.
+        let any_width = self.sql_dialect() == SqlDialect::MySQL
+            && col.nullable
+            && col.neutral_type == "int64"
+            && col.sql_type == "int";
+        // ~keep Nor does a nullable `TINYINT`, which sqlx reads as `i8` or `u8`, to the `Option` of
+        // the 16-bit type it is mapped to.
+        let tiny = self.sql_dialect() == SqlDialect::MySQL
+            && col.nullable
+            && col.neutral_type == "int16"
+            && col.sql_type.starts_with("tinyint");
+        if !sqlite && !any_width && !tiny && !UNMAPPED.iter().any(|kind| col.neutral_type.contains(kind)) {
+            return None;
+        }
+        // sqlx adds the `Option` itself.
+        Some(if self.uses_inline_enums() && col.neutral_type.starts_with("enum::") {
+            "String"
+        } else {
+            &col.lang_type
+        })
+    }
+
+    /// The `name!: Type` a column is selected as, or `None` to leave it as written.
+    fn column_alias(
+        &self,
+        column: &ResolvedColumn,
+        analyzed: &AnalyzedColumn,
+        outer_join: bool,
+        declarations: &mut Vec<String>,
+    ) -> Option<String> {
+        let type_override = self.type_override(column);
+        let nullability = match (column.nullable, type_override) {
+            (false, Some(_)) => "!",
+            (true, Some(_)) => "?",
+            (false, None) if analyzed.inferred_not_null || outer_join => "!",
+            (true, None) if column.join_group.is_some() => "?",
+            _ => "",
+        };
+        if column.field_name == column.name
+            && analyzed.origin.renamed_from.is_none()
+            && type_override.is_none()
+            && nullability.is_empty()
+        {
+            return None;
+        }
+        let label = format!("{}{nullability}", column.field_name);
+        let Some(type_name) = type_override else {
+            return Some(label);
+        };
+        let full = format!("{label}: {type_name}");
+        if full.len() <= MAX_LABEL_BYTES || self.sql_dialect() != SqlDialect::PostgreSQL {
+            return Some(full);
+        }
+        let short = format!("T{}", declarations.len() + 1);
+        declarations.push(format!("    type {short} = {type_name};"));
+        Some(format!("{label}: {short}"))
     }
 
     /// Return the sqlx pool type for the configured engine.
@@ -145,6 +268,77 @@ impl SqlxBackend {
             }
         }
         format!("#[derive({})]", derives.join(", "))
+    }
+}
+
+impl SqlxBackend {
+    /// Name every row column the way the `sqlx::query!`/`query_as!` macros have to
+    /// read it, rewriting only the spans of the statement that name it.
+    ///
+    /// `output::quote_query_as` (sqlx-macros-core 0.9.0, `query/output.rs:202`)
+    /// builds the record with `#out_ty { #ident: #var_name }`, where `#ident`
+    /// comes straight from `output::parse_ident` on the driver-reported column
+    /// name -- it never consults `#[sqlx(rename = "...")]` or `FromRow`. So a
+    /// column is renamed when:
+    ///
+    /// - its name is not the struct's field name (`"my col"`, `"widgetId"`), or
+    ///   scythe suffixed it because two columns share a name;
+    /// - [`Self::type_override`] applies to it;
+    /// - it is non-null only by scythe's inference (a cast or other expression, a
+    ///   view column, a set operation, `@nonnull`), or the statement has an outer
+    ///   join, where sqlx reads preserved `NOT NULL` columns as nullable. `!`
+    ///   asserts otherwise;
+    /// - an outer join widened it to nullable, which `?` asserts.
+    ///
+    /// sqlx accepts one alias clause per column, so these combine into
+    /// `AS "field_name!: Type"`.
+    ///
+    /// Returns the statement and the declarations the function body needs for it:
+    /// a `type` alias for each type too long to fit a PostgreSQL column label.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the statement refers to a renamed column where the rename cannot
+    /// be carried through.
+    fn rewrite_sql_for_row_columns<'a>(
+        &self,
+        sql: &str,
+        analyzed: &AnalyzedQuery,
+        columns: impl IntoIterator<Item = &'a ResolvedColumn>,
+    ) -> Result<(String, Vec<String>), ScytheError> {
+        let resolved: Vec<&ResolvedColumn> = columns.into_iter().collect();
+        let mut declarations = Vec::new();
+        let outer_join = has_outer_join(sql, self.sql_dialect());
+        let outputs: Vec<ResultColumn<'_>> = analyzed
+            .columns
+            .iter()
+            .map(|column| (column, resolved.iter().find(|resolved| resolved.name == column.name)))
+            .map(|(column, resolved)| ResultColumn {
+                name: &column.name,
+                alias: resolved.and_then(|resolved| self.column_alias(resolved, column, outer_join, &mut declarations)),
+                // ~keep The suffix also keeps the alias from naming an input column.
+                unnamed_alias: resolved.map(|resolved| {
+                    let nullability = if resolved.nullable { '?' } else { '!' };
+                    format!("{}{nullability}", resolved.field_name)
+                }),
+                shadows_input: column.shadows_input,
+                source_name: column.origin.renamed_from.as_deref().unwrap_or(&column.name),
+                wildcard: column
+                    .origin
+                    .wildcard
+                    .as_ref()
+                    .map(|(item, source)| (*item, source.as_str())),
+            })
+            .collect();
+        let lateral_aliases = self.engine == "redshift";
+        match alias_result_columns(sql, self.sql_dialect(), lateral_aliases, false, &outputs) {
+            Ok(rewritten) => Ok((rewritten.unwrap_or_else(|| sql.to_string()), declarations)),
+            Err(name) => Err(ScytheError::type_mismatch(format!(
+                "query \"{}\": rust-sqlx has to select column \"{name}\" under another name, and the statement \
+             refers to it where the reference cannot be rewritten; repeat the expression there instead",
+                analyzed.name
+            ))),
+        }
     }
 }
 
@@ -239,26 +433,32 @@ impl CodegenBackend for SqlxBackend {
             &analyzed.optional_params,
             &analyzed.params,
         )?;
-        let sql =
-            crate::sql_literal::escape_rust_string(&rewrite_sql_for_row_columns(&sql_raw, columns, &self.manifest));
+        // MariaDB describes no columns for `INSERT`/`DELETE ... RETURNING`, so the macros
+        // have nothing to check or to build the row from.
+        let unchecked = self.engine == "mariadb" && returns_written_rows(analyzed, &sql_raw);
+        let (sql, declarations) = if unchecked {
+            (sql_raw.clone(), Vec::new())
+        } else {
+            self.rewrite_sql_for_row_columns(&sql_raw, analyzed, columns)?
+        };
+        let sql = crate::sql_literal::escape_rust_string(&sql);
 
         let bind_params: String = analyzed
             .params
             .iter()
-            .map(|p| {
-                let param_name = to_snake_case(&p.name);
-                if p.neutral_type.starts_with("enum::") {
-                    let enum_name = p.neutral_type.strip_prefix("enum::").unwrap();
-                    let rust_type = enum_type_name(enum_name, &self.manifest.naming);
-                    format!(", {} as &{}", param_name, rust_type)
-                } else {
-                    format!(", {}", param_name)
-                }
-            })
+            .zip(params)
+            .map(|(_, resolved)| format!(", {}", self.macro_argument(&resolved.field_name, resolved)))
             .collect();
 
         if matches!(analyzed.command, QueryCommand::Batch) {
             let batch_fn_name = format!("{}_batch", func_name);
+            // `query!` has no `execute` for a statement that returns columns; the rows
+            // are fetched and dropped.
+            let run = if unchecked || analyzed.columns.is_empty() {
+                "execute"
+            } else {
+                "fetch_all"
+            };
 
             if params.len() > 1 {
                 let params_struct_name = format!("{}BatchParams", struct_name);
@@ -276,23 +476,21 @@ impl CodegenBackend for SqlxBackend {
                     batch_fn_name, pool_type, params_struct_name
                 );
                 let _ = writeln!(out, "    let mut tx = pool.begin().await?;");
+                for declaration in &declarations {
+                    let _ = writeln!(out, "{declaration}");
+                }
                 let _ = writeln!(out, "    for item in items {{");
 
                 let struct_bind_params: String = params
                     .iter()
                     .map(|p| {
-                        if p.neutral_type.starts_with("enum::") {
-                            let enum_name = p.neutral_type.strip_prefix("enum::").unwrap();
-                            let rust_type = enum_type_name(enum_name, &self.manifest.naming);
-                            format!(", item.{} as &{}", p.field_name, rust_type)
-                        } else {
-                            format!(", item.{}", p.field_name)
-                        }
+                        let value = format!("item.{}", p.field_name);
+                        format!(", {}", self.batch_argument(&value, p, false))
                     })
                     .collect();
 
                 let _ = writeln!(out, "        sqlx::query!(\"{}\"{})", sql, struct_bind_params);
-                let _ = writeln!(out, "            .execute(&mut *tx)");
+                let _ = writeln!(out, "            .{run}(&mut *tx)");
                 let _ = writeln!(out, "            .await?;");
                 let _ = writeln!(out, "    }}");
                 let _ = writeln!(out, "    tx.commit().await?;");
@@ -305,9 +503,13 @@ impl CodegenBackend for SqlxBackend {
                     batch_fn_name, pool_type, param.full_type
                 );
                 let _ = writeln!(out, "    let mut tx = pool.begin().await?;");
+                for declaration in &declarations {
+                    let _ = writeln!(out, "{declaration}");
+                }
                 let _ = writeln!(out, "    for item in items {{");
-                let _ = writeln!(out, "        sqlx::query!(\"{}\", item)", sql);
-                let _ = writeln!(out, "            .execute(&mut *tx)");
+                let argument = self.batch_argument("item", param, true);
+                let _ = writeln!(out, "        sqlx::query!(\"{}\", {})", sql, argument);
+                let _ = writeln!(out, "            .{run}(&mut *tx)");
                 let _ = writeln!(out, "            .await?;");
                 let _ = writeln!(out, "    }}");
                 let _ = writeln!(out, "    tx.commit().await?;");
@@ -319,9 +521,12 @@ impl CodegenBackend for SqlxBackend {
                     batch_fn_name, pool_type
                 );
                 let _ = writeln!(out, "    let mut tx = pool.begin().await?;");
+                for declaration in &declarations {
+                    let _ = writeln!(out, "{declaration}");
+                }
                 let _ = writeln!(out, "    for _ in 0..count {{");
                 let _ = writeln!(out, "        sqlx::query!(\"{}\")", sql);
-                let _ = writeln!(out, "            .execute(&mut *tx)");
+                let _ = writeln!(out, "            .{run}(&mut *tx)");
                 let _ = writeln!(out, "            .await?;");
                 let _ = writeln!(out, "    }}");
                 let _ = writeln!(out, "    tx.commit().await?;");
@@ -360,6 +565,9 @@ impl CodegenBackend for SqlxBackend {
             param_parts.join(", "),
             return_type
         );
+        for declaration in &declarations {
+            let _ = writeln!(out, "{declaration}");
+        }
 
         // `Opt` belongs here with `One`/`Many`: it returns rows, so it needs
         // `sqlx::query_as!` and the row struct. Omitting it is what made the
@@ -381,6 +589,8 @@ impl CodegenBackend for SqlxBackend {
             } else {
                 let _ = write!(out, "    let result = sqlx::query!(\"{}\"{})", sql, bind_params);
             }
+        } else if unchecked {
+            write_positional_query(&mut out, struct_name, &sql, params, columns);
         } else if has_row_struct && !analyzed.columns.is_empty() {
             let _ = write!(out, "    sqlx::query_as!({}, \"{}\"{})", struct_name, sql, bind_params);
         } else {
@@ -528,25 +738,15 @@ impl CodegenBackend for SqlxBackend {
             &analyzed.optional_params,
             &analyzed.params,
         )?;
-        let sql = crate::sql_literal::escape_rust_string(&rewrite_sql_for_row_columns(
-            &sql_raw,
-            parent_columns.iter().chain(child_columns.iter()),
-            &self.manifest,
-        ));
+        let (sql, declarations) =
+            self.rewrite_sql_for_row_columns(&sql_raw, analyzed, parent_columns.iter().chain(child_columns.iter()))?;
+        let sql = crate::sql_literal::escape_rust_string(&sql);
 
         let bind_params: String = analyzed
             .params
             .iter()
-            .map(|p| {
-                let pname = to_snake_case(&p.name);
-                if p.neutral_type.starts_with("enum::") {
-                    let enum_name = p.neutral_type.strip_prefix("enum::").unwrap();
-                    let rust_type = enum_type_name(enum_name, &self.manifest.naming);
-                    format!(", {pname} as &{rust_type}")
-                } else {
-                    format!(", {pname}")
-                }
-            })
+            .zip(params)
+            .map(|(_, resolved)| format!(", {}", self.macro_argument(&resolved.field_name, resolved)))
             .collect();
 
         let _ = writeln!(
@@ -555,6 +755,9 @@ impl CodegenBackend for SqlxBackend {
             param_parts.join(", ")
         );
 
+        for declaration in &declarations {
+            let _ = writeln!(out, "{declaration}");
+        }
         let _ = writeln!(out, "    let flat_rows = sqlx::query!(\"{sql}\"{bind_params})");
         let _ = writeln!(out, "        .fetch_all(pool)");
         let _ = writeln!(out, "        .await?;");
@@ -750,6 +953,7 @@ pub(crate) fn add_serde_to_enum(rendered: &str, enum_info: &EnumInfo, manifest: 
             Some(value) => {
                 let variant = enum_variant_name(value, &manifest.naming);
                 if variant != *value {
+                    let value = crate::sql_literal::escape_rust_string(value);
                     let _ = writeln!(out, "    #[serde(rename = \"{}\")]", value);
                 }
                 out.push_str(line);
@@ -779,100 +983,46 @@ fn write_sqlx_rename_attr(out: &mut String, col: &ResolvedColumn) {
     }
 }
 
-/// Alias every row column that needs one, folding an identifier rename and
-/// an enum type override into a single `AS "..."` clause when a column
-/// needs both.
-///
-/// Shared by `generate_query_fn` and `generate_grouped_query_fn`: both read
-/// their row(s) through the untyped `sqlx::query!`/`query_as!` macros, and
-/// `output::quote_query_as` (sqlx-macros-core 0.9.0, `query/output.rs:202`)
-/// builds the record with `#out_ty { #ident: #var_name }`, where `#ident`
-/// comes straight from `output::parse_ident` on the driver-reported column
-/// name -- it never consults `#[sqlx(rename = "...")]` or `FromRow` at all,
-/// so that attribute is inert on this path regardless of which of the two
-/// functions is generating the query. Two independent things can make the
-/// raw name unusable:
-///
-/// - **Identifier shape.** A column whose driver-reported name is not
-///   itself a valid Rust identifier (`"my col"`) makes `parse_ident`
-///   hard-error at compile time ("... is not a valid Rust identifier")
-///   before anything else is checked. A column whose name *is* a valid
-///   identifier but differs from this backend's own `field_name` (a case
-///   difference, or `sanitize_field_names` reshaping `"widgetId"` into
-///   `widget_id`) compiles, but against a struct-literal field that isn't
-///   there -- `parse_ident` does not know about `field_name`'s convention,
-///   it only validates shape.
-/// - **Enum decoding.** sqlx cannot infer a custom enum's Rust type without
-///   an explicit `: Type` override in the alias.
-///
-/// sqlx accepts only one alias clause per column, so a column needing both
-/// gets `AS "field_name: Type"` rather than two rewrite passes fighting
-/// over the same text.
-fn rewrite_sql_for_row_columns<'a>(
-    sql: &str,
-    columns: impl IntoIterator<Item = &'a ResolvedColumn>,
-    manifest: &BackendManifest,
-) -> String {
-    let mut result = sql.to_string();
-
-    for col in columns {
-        let type_override = col.neutral_type.strip_prefix("enum::").map(|enum_name| {
-            let rust_type = enum_type_name(enum_name, &manifest.naming);
-            if col.nullable {
-                format!("Option<{}>", rust_type)
-            } else {
-                rust_type
-            }
-        });
-
-        if col.field_name == col.name && type_override.is_none() {
-            continue;
-        }
-
-        let Some(from_pos) = result.to_uppercase().find(" FROM ") else {
-            continue;
-        };
-        let select_part = &result[..from_pos];
-        let rest = &result[from_pos..];
-
-        let alias_body = match &type_override {
-            Some(ty) => format!("{}: {}", col.field_name, ty),
-            None => col.field_name.clone(),
-        };
-        let alias = format!("\"{}\"", alias_body);
-
-        let quoted_name = format!("\"{}\"", col.name);
-        let new_select = if let Some(pos) = select_part.rfind(quoted_name.as_str()) {
-            let mut selected = select_part.to_string();
-            let replacement = format!("{} AS {}", quoted_name, alias);
-            selected.replace_range(pos..pos + quoted_name.len(), &replacement);
-            selected
-        } else {
-            let replacement = format!("{} AS {}", col.name, alias);
-            replace_column_in_select(select_part, &col.name, &replacement)
-        };
-        result = format!("{}{}", new_select, rest);
-    }
-
-    result
+/// Whether the query reads the rows an `INSERT`, `REPLACE` or `DELETE` returns.
+fn returns_written_rows(analyzed: &AnalyzedQuery, sql: &str) -> bool {
+    let verb = sql.split_whitespace().next().unwrap_or_default();
+    !analyzed.columns.is_empty()
+        && matches!(
+            analyzed.command,
+            QueryCommand::One | QueryCommand::Opt | QueryCommand::Many
+        )
+        && ["INSERT", "REPLACE", "DELETE"]
+            .iter()
+            .any(|written| verb.eq_ignore_ascii_case(written))
 }
 
-fn replace_column_in_select(select: &str, col_name: &str, replacement: &str) -> String {
-    let mut result = select.to_string();
-    let patterns = [format!(", {}", col_name), format!(" {}", col_name)];
-    for pattern in &patterns {
-        if let Some(pos) = result.rfind(pattern.as_str()) {
-            let after = pos + pattern.len();
-            let next_char = result[after..].chars().next();
-            if next_char.is_none() || matches!(next_char, Some(' ') | Some(',') | Some('\n')) {
-                let prefix = &result[..pos + pattern.len() - col_name.len()];
-                let suffix = &result[after..];
-                result = format!("{}{}{}", prefix, replacement, suffix);
-                break;
-            }
-        }
+/// A query the macros cannot check. Columns are read by position and unchecked,
+/// as `query_as!` reads them: the server labels them as written, not as the
+/// fields are named, and the rows are already written when decoding fails.
+fn write_positional_query(
+    out: &mut String,
+    struct_name: &str,
+    sql: &str,
+    params: &[ResolvedParam],
+    columns: &[ResolvedColumn],
+) {
+    let _ = write!(out, "    sqlx::query(\"{sql}\")");
+    for param in params {
+        let _ = write!(out, ".bind({})", param.field_name);
     }
-    result
+    let _ = writeln!(out);
+    let _ = writeln!(out, "        .try_map(|row: sqlx::mysql::MySqlRow| {{");
+    let _ = writeln!(out, "            use sqlx::Row as _;");
+    let _ = writeln!(out, "            Ok({struct_name} {{");
+    for (index, column) in columns.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "                {}: row.try_get_unchecked({index})?,",
+            column.field_name
+        );
+    }
+    let _ = writeln!(out, "            }})");
+    let _ = write!(out, "        }})");
 }
 
 #[cfg(test)]

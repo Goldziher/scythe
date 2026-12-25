@@ -1,5 +1,5 @@
 <?php
-// scythe:provenance v=0.22.2 backend=php-amphp engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:861cdfc5df3ece62 options=opt1:cbf29ce484222325
+// scythe:provenance v=0.22.2 backend=php-amphp engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:9ff53cc56b9a2723 options=opt1:cbf29ce484222325
 
 declare(strict_types=1);
 
@@ -76,6 +76,57 @@ enum UserStatus: string {
     case BANNED = "banned";
 }
 
+readonly class UserAddress {
+    public function __construct(
+        public ?string $street,
+        public ?string $city,
+        public ?string $zip,
+    ) {}
+
+    public static function fromText(?string $text): ?self {
+        if ($text === null) {
+            return null;
+        }
+        $f = ScytheCompositeText::parseCompositeFields($text);
+        return new self(
+            $f[0] === null ? null : (string) $f[0],
+            $f[1] === null ? null : (string) $f[1],
+            $f[2] === null ? null : (string) $f[2],
+        );
+    }
+
+    public function toPgText(): string {
+        return '(' . implode(',', [self::encodeCompositeField($this->street), self::encodeCompositeField($this->city), self::encodeCompositeField($this->zip)]) . ')';
+    }
+
+    private static function encodeCompositeField(mixed $value): string {
+        if ($value === null) {
+            return '';
+        }
+        if (is_object($value) && method_exists($value, 'toPgText')) {
+            $raw = $value->toPgText();
+        } elseif ($value instanceof \BackedEnum) {
+            $raw = (string) $value->value;
+        } elseif ($value instanceof \DateTimeInterface) {
+            $raw = $value->format('Y-m-d H:i:sP');
+        } else {
+            $raw = (string) $value;
+        }
+        if ($raw !== '' && strpbrk($raw, ',()"\\') === false && $raw === trim($raw)) {
+            return $raw;
+        }
+        return '"' . str_replace(['\\', '"'], ['\\\\', '""'], $raw) . '"';
+    }
+
+    public static function fromJson(array $value): self {
+        return new self(
+            $value['street'],
+            $value['city'],
+            $value['zip'],
+        );
+    }
+}
+
 readonly class GetUserAsJsonRowPayload {
     public function __construct(
         public int $id,
@@ -142,6 +193,114 @@ readonly class GetUserOrdersAsJsonRowPayload {
             weight_kg: $value['weight_kg'] !== null ? (float) $value['weight_kg'] : null,
             notes: $value['notes'] !== null ? (string) $value['notes'] : null,
             created_at: new \DateTimeImmutable($value['created_at']),
+        );
+    }
+}
+
+readonly class ListUserIdsByIdsRow {
+    public function __construct(
+        public int $id,
+    ) {}
+
+    public static function fromRow(array $row): self {
+        return new self(
+            id: (int) $row['id'],
+        );
+    }
+}
+
+readonly class ListUserIdsByStatusesRow {
+    public function __construct(
+        public int $id,
+    ) {}
+
+    public static function fromRow(array $row): self {
+        return new self(
+            id: (int) $row['id'],
+        );
+    }
+}
+
+readonly class EncodeBigintListRow {
+    public function __construct(
+        public ?string $encoded,
+    ) {}
+
+    public static function fromRow(array $row): self {
+        return new self(
+            encoded: $row['encoded'] !== null ? (string) $row['encoded'] : null,
+        );
+    }
+}
+
+readonly class EncodeTextListRow {
+    public function __construct(
+        public ?string $encoded,
+    ) {}
+
+    public static function fromRow(array $row): self {
+        return new self(
+            encoded: $row['encoded'] !== null ? (string) $row['encoded'] : null,
+        );
+    }
+}
+
+readonly class EncodeUuidListRow {
+    public function __construct(
+        public ?string $encoded,
+    ) {}
+
+    public static function fromRow(array $row): self {
+        return new self(
+            encoded: $row['encoded'] !== null ? (string) $row['encoded'] : null,
+        );
+    }
+}
+
+readonly class EncodeStatusListRow {
+    public function __construct(
+        public ?string $encoded,
+    ) {}
+
+    public static function fromRow(array $row): self {
+        return new self(
+            encoded: $row['encoded'] !== null ? (string) $row['encoded'] : null,
+        );
+    }
+}
+
+readonly class EncodeNullableBigintListRow {
+    public function __construct(
+        public ?string $encoded,
+    ) {}
+
+    public static function fromRow(array $row): self {
+        return new self(
+            encoded: $row['encoded'] !== null ? (string) $row['encoded'] : null,
+        );
+    }
+}
+
+readonly class EncodeNullableTextListRow {
+    public function __construct(
+        public ?string $encoded,
+    ) {}
+
+    public static function fromRow(array $row): self {
+        return new self(
+            encoded: $row['encoded'] !== null ? (string) $row['encoded'] : null,
+        );
+    }
+}
+
+readonly class EncodeNullableStatusListRow {
+    public function __construct(
+        public ?string $encoded,
+    ) {}
+
+    public static function fromRow(array $row): self {
+        return new self(
+            encoded: $row['encoded'] !== null ? (string) $row['encoded'] : null,
         );
     }
 }
@@ -328,57 +487,6 @@ readonly class SearchUsersRow {
     }
 }
 
-readonly class UserAddress {
-    public function __construct(
-        public ?string $street,
-        public ?string $city,
-        public ?string $zip,
-    ) {}
-
-    public static function fromText(?string $text): ?self {
-        if ($text === null) {
-            return null;
-        }
-        $f = ScytheCompositeText::parseCompositeFields($text);
-        return new self(
-            $f[0] === null ? null : (string) $f[0],
-            $f[1] === null ? null : (string) $f[1],
-            $f[2] === null ? null : (string) $f[2],
-        );
-    }
-
-    public function toPgText(): string {
-        return '(' . implode(',', [self::encodeCompositeField($this->street), self::encodeCompositeField($this->city), self::encodeCompositeField($this->zip)]) . ')';
-    }
-
-    private static function encodeCompositeField(mixed $value): string {
-        if ($value === null) {
-            return '';
-        }
-        if (is_object($value) && method_exists($value, 'toPgText')) {
-            $raw = $value->toPgText();
-        } elseif ($value instanceof \BackedEnum) {
-            $raw = (string) $value->value;
-        } elseif ($value instanceof \DateTimeInterface) {
-            $raw = $value->format('Y-m-d H:i:sP');
-        } else {
-            $raw = (string) $value;
-        }
-        if ($raw !== '' && strpbrk($raw, ',()"\\') === false && $raw === trim($raw)) {
-            return $raw;
-        }
-        return '"' . str_replace(['\\', '"'], ['\\\\', '""'], $raw) . '"';
-    }
-
-    public static function fromJson(array $value): self {
-        return new self(
-            $value['street'],
-            $value['city'],
-            $value['zip'],
-        );
-    }
-}
-
 readonly class GetUserProfileRow {
     public function __construct(
         public int $id,
@@ -446,6 +554,128 @@ readonly class GetUserOrdersAsJsonRow {
 }
 
 final class Queries {
+
+    /**
+     * @param \Amp\Sql\SqlExecutor $pool
+     * @param array<int> $ids
+     * @return \Generator<int, ListUserIdsByIdsRow, mixed, void>
+     */
+    public static function listUserIdsByIds(\Amp\Sql\SqlExecutor $pool, array $ids): \Generator {
+        $result = $pool->prepare('SELECT id FROM users WHERE id = ANY(?) ORDER BY id')->execute([$ids]);
+        foreach ($result as $row) {
+            yield ListUserIdsByIdsRow::fromRow($row);
+        }
+    }
+
+    /**
+     * @param \Amp\Sql\SqlExecutor $pool
+     * @param array<UserStatus> $statuses
+     * @return \Generator<int, ListUserIdsByStatusesRow, mixed, void>
+     */
+    public static function listUserIdsByStatuses(\Amp\Sql\SqlExecutor $pool, array $statuses): \Generator {
+        $result = $pool->prepare('SELECT id FROM users WHERE status = ANY(?) ORDER BY id')->execute([$statuses]);
+        foreach ($result as $row) {
+            yield ListUserIdsByStatusesRow::fromRow($row);
+        }
+    }
+
+    /**
+     * @param \Amp\Sql\SqlExecutor $pool
+     * @param array<int> $p1
+     * @return EncodeBigintListRow
+     * @throws RecordNotFoundException
+     */
+    public static function encodeBigintList(\Amp\Sql\SqlExecutor $pool, array $p1): EncodeBigintListRow {
+        $result = $pool->prepare('SELECT to_jsonb(?::bigint[])::text AS encoded')->execute([$p1]);
+        foreach ($result as $row) {
+            return EncodeBigintListRow::fromRow($row);
+        }
+        throw new RecordNotFoundException('encodeBigintList: no row found');
+    }
+
+    /**
+     * @param \Amp\Sql\SqlExecutor $pool
+     * @param array<string> $p1
+     * @return EncodeTextListRow
+     * @throws RecordNotFoundException
+     */
+    public static function encodeTextList(\Amp\Sql\SqlExecutor $pool, array $p1): EncodeTextListRow {
+        $result = $pool->prepare('SELECT to_jsonb(?::text[])::text AS encoded')->execute([$p1]);
+        foreach ($result as $row) {
+            return EncodeTextListRow::fromRow($row);
+        }
+        throw new RecordNotFoundException('encodeTextList: no row found');
+    }
+
+    /**
+     * @param \Amp\Sql\SqlExecutor $pool
+     * @param array<string> $p1
+     * @return EncodeUuidListRow
+     * @throws RecordNotFoundException
+     */
+    public static function encodeUuidList(\Amp\Sql\SqlExecutor $pool, array $p1): EncodeUuidListRow {
+        $result = $pool->prepare('SELECT to_jsonb(?::uuid[])::text AS encoded')->execute([$p1]);
+        foreach ($result as $row) {
+            return EncodeUuidListRow::fromRow($row);
+        }
+        throw new RecordNotFoundException('encodeUuidList: no row found');
+    }
+
+    /**
+     * @param \Amp\Sql\SqlExecutor $pool
+     * @param array<UserStatus> $p1
+     * @return EncodeStatusListRow
+     * @throws RecordNotFoundException
+     */
+    public static function encodeStatusList(\Amp\Sql\SqlExecutor $pool, array $p1): EncodeStatusListRow {
+        $result = $pool->prepare('SELECT to_jsonb(?::user_status[])::text AS encoded')->execute([$p1]);
+        foreach ($result as $row) {
+            return EncodeStatusListRow::fromRow($row);
+        }
+        throw new RecordNotFoundException('encodeStatusList: no row found');
+    }
+
+    /**
+     * @param \Amp\Sql\SqlExecutor $pool
+     * @param array<?int> $p1
+     * @return EncodeNullableBigintListRow
+     * @throws RecordNotFoundException
+     */
+    public static function encodeNullableBigintList(\Amp\Sql\SqlExecutor $pool, array $p1): EncodeNullableBigintListRow {
+        $result = $pool->prepare('SELECT to_jsonb(?::bigint[])::text AS encoded')->execute([$p1]);
+        foreach ($result as $row) {
+            return EncodeNullableBigintListRow::fromRow($row);
+        }
+        throw new RecordNotFoundException('encodeNullableBigintList: no row found');
+    }
+
+    /**
+     * @param \Amp\Sql\SqlExecutor $pool
+     * @param array<?string> $p1
+     * @return EncodeNullableTextListRow
+     * @throws RecordNotFoundException
+     */
+    public static function encodeNullableTextList(\Amp\Sql\SqlExecutor $pool, array $p1): EncodeNullableTextListRow {
+        $result = $pool->prepare('SELECT to_jsonb(?::text[])::text AS encoded')->execute([$p1]);
+        foreach ($result as $row) {
+            return EncodeNullableTextListRow::fromRow($row);
+        }
+        throw new RecordNotFoundException('encodeNullableTextList: no row found');
+    }
+
+    /**
+     * @param \Amp\Sql\SqlExecutor $pool
+     * @param array<?UserStatus> $p1
+     * @return EncodeNullableStatusListRow
+     * @throws RecordNotFoundException
+     */
+    public static function encodeNullableStatusList(\Amp\Sql\SqlExecutor $pool, array $p1): EncodeNullableStatusListRow {
+        $result = $pool->prepare('SELECT to_jsonb(?::user_status[])::text AS encoded')->execute([$p1]);
+        foreach ($result as $row) {
+            return EncodeNullableStatusListRow::fromRow($row);
+        }
+        throw new RecordNotFoundException('encodeNullableStatusList: no row found');
+    }
 
     /**
      * @param \Amp\Sql\SqlExecutor $pool

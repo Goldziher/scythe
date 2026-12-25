@@ -98,12 +98,21 @@ output = "src/generated"
 
 `INET4` and `INET6` have no type mapping. A column declared with either fails code generation.
 
-`UNSIGNED` integer columns map to the same-width signed neutral type -- there is no
-dedicated unsigned neutral type, and `BIGINT UNSIGNED` has no wider type to widen
-to. Values near the top of the unsigned range (for example, above `i16::MAX` for
-`SMALLINT UNSIGNED` or above `i64::MAX` for `BIGINT UNSIGNED`) need
-application-level handling in the generated code. This applies to MariaDB because
-it resolves to the same `SqlDialect::MySQL` type-resolution path as MySQL.
+`UNSIGNED` integer columns map to the same-width signed neutral type, as there is no unsigned neutral type.
+In result columns, `rust-sqlx`, `go-database-sql`, the Java and Kotlin JDBC and R2DBC backends,
+`csharp-mysqlconnector`, `php-pdo` and `php-amphp` use a type that holds every unsigned value. Parameters keep
+the signed type, so values above its range cannot be passed, except in `php-pdo` and `php-amphp`, where a
+`BIGINT UNSIGNED` parameter is `int|string`.
+
+A `decimal` that only holds integers, such as `SUM` of an integer column or a mix of signed and `BIGINT UNSIGNED`
+values, is `int64` in `go-database-sql`; a value outside that range is a scan error. A parameter compared with one
+is an integer in every backend. `typescript-mysql2` and `typescript-kysely` type
+them `number`, which is exact only up to 2^53.
+
+A `COALESCE`, `CASE`, `IF` or `UNION` that mixes signed and unsigned integers is `decimal`.
+
+A column written or declared with capitals is aliased to the lowercase name the generated code reads. `SELECT *`
+over a view is not: list its columns, or name them in lowercase in the view.
 
 ## Placeholder syntax
 

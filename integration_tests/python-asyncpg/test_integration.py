@@ -4,6 +4,7 @@ import asyncio
 import os
 import re
 import sys
+import uuid
 from decimal import Decimal
 from pathlib import Path
 
@@ -20,6 +21,14 @@ from generated.queries import (
     get_orders_by_user,
     get_user_by_id,
     list_active_users,
+    encode_bigint_list,
+    encode_nullable_bigint_list,
+    encode_nullable_status_list,
+    encode_status_list,
+    encode_text_list,
+    encode_uuid_list,
+    list_user_ids_by_ids,
+    list_user_ids_by_statuses,
     round_trip_user_address,
 )
 
@@ -179,6 +188,30 @@ async def test_get_orders_by_user(conn: asyncpg.Connection, user_id: int, order_
     assert any(o.id == order_id for o in orders), f"Expected order {order_id} in results, got {[o.id for o in orders]}"
     print("PASS: GetOrdersByUser")
 
+async def test_list_params(conn) -> None:
+    """Bind lists to PostgreSQL array parameters."""
+    statuses = [UserStatus.ACTIVE, UserStatus.BANNED]
+    user_ids = [row.id for row in await list_user_ids_by_statuses(conn, statuses=statuses)]
+    assert user_ids, "list_user_ids_by_statuses returned no rows"
+    assert [row.id for row in await list_user_ids_by_ids(conn, ids=user_ids)] == user_ids
+    assert await list_user_ids_by_ids(conn, ids=[]) == []
+    bigints = await encode_bigint_list(conn, p1=[1, -2, 9_223_372_036_854_775_807])
+    assert bigints.encoded == "[1, -2, 9223372036854775807]", bigints.encoded
+    texts = await encode_text_list(conn, p1=['a"b', "c\\d", "e,f", "{g}", "NULL", "", " h "])
+    assert texts.encoded == '["a\\"b", "c\\\\d", "e,f", "{g}", "NULL", "", " h "]', texts.encoded
+    uuids = await encode_uuid_list(
+        conn,
+        p1=[uuid.UUID("11111111-1111-1111-1111-111111111111"), uuid.UUID("22222222-2222-2222-2222-222222222222")],
+    )
+    assert uuids.encoded == '["11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"]', uuids.encoded
+    encoded_statuses = await encode_status_list(conn, p1=statuses)
+    assert encoded_statuses.encoded == '["active", "banned"]', encoded_statuses.encoded
+    nullable_statuses = await encode_nullable_status_list(conn, p1=[UserStatus.ACTIVE, None])
+    nullable_bigints = await encode_nullable_bigint_list(conn, p1=[1, None])
+    nullables = f"{nullable_statuses.encoded}{nullable_bigints.encoded}"
+    assert nullables == '["active", null][1, null]', nullables
+    print("PASS: ListParams")
+
 async def test_round_trip_user_address(conn) -> None:
     """Round-trip a nullable PostgreSQL composite through generated bindings."""
     address = UserAddress(street='12 "Main", Apt \\3', city="", zip="10115")
@@ -216,6 +249,7 @@ async def run_tests() -> None:
         order_id = await test_create_order(conn, user_id)
         await test_get_orders_by_user(conn, user_id, order_id)
         await test_round_trip_user_address(conn)
+        await test_list_params(conn)
         await test_delete_user(conn, user_id)
     finally:
         await conn.close()

@@ -1,25 +1,25 @@
 module scythe-integration/{{ backend_name }}
 
-{# ~keep Match each generated module's `go` directive to its resolved driver
-   graph: pgx, godror, DuckDB, MSSQL and Snowflake now need Go 1.26; the
-   MySQL and SQLite modules still build with 1.25.7. -#}
-go {% if driver == "pgx" or driver == "godror" or (driver == "database-sql" and (engine == "duckdb" or engine == "mssql" or engine == "snowflake")) %}1.26.0{% else %}1.25.7{% endif %}
+go 1.27
 
 require (
 {%- if driver == "pgx" %}
-  github.com/jackc/pgx/v5 v5.11.0
-  github.com/shopspring/decimal v1.4.0
+{%- if engine != "redshift" %}
+  github.com/google/uuid v1.6.0
+{%- endif %}
+  github.com/jackc/pgx/v5 v5.14.0
+  github.com/shopspring/decimal v1.6.0
 {%- elif driver == "database-sql" and (engine == "mysql" or engine == "mariadb") %}
-  github.com/go-sql-driver/mysql v1.10.1
+  github.com/go-sql-driver/mysql v1.11.0
 {%- elif driver == "database-sql" and engine == "sqlite" %}
-  github.com/mattn/go-sqlite3 v1.14.52
+  github.com/mattn/go-sqlite3 v1.14.55
 {%- elif driver == "database-sql" and engine == "duckdb" %}
   github.com/marcboeker/go-duckdb/v2 v2.4.3
 {%- elif driver == "database-sql" and engine == "mssql" %}
-  github.com/microsoft/go-mssqldb v1.11.2
+  github.com/microsoft/go-mssqldb v1.12.0
 {%- elif driver == "database-sql" and engine == "snowflake" %}
   github.com/snowflakedb/gosnowflake/v2 v2.4.1
 {%- elif driver == "godror" %}
-  github.com/godror/godror v0.51.5
+  github.com/godror/godror v0.54.0
 {%- endif %}
 )
