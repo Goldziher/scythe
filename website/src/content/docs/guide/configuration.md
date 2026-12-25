@@ -823,6 +823,22 @@ the globs matched; a count of zero means a glob matches nothing, usually a typo.
 
 See [Linting](/scythe/guide/linting/) for the full list of rules and categories.
 
+A `[lint.rules]` key that names no rule is reported once per run on stderr by `scythe check`,
+`scythe lint` and `scythe audit` (not by `audit --list-rules` or `--explain`), with the closest known id
+when one is near:
+
+```text
+scythe lint: warning: [lint.rules] unknown rule id "SC-S1", did you mean "SC-S01"?
+```
+
+The entry is ignored and the exit code is unchanged. `SC-ALLOW01` and `SC-ALLOW02` are reported too:
+their severity is fixed (error and warning) and cannot be configured, and `-- @allow` cannot name them.
+Correct the malformed annotation behind `SC-ALLOW01`; remove the unused one behind `SC-ALLOW02`. Ids of
+user-defined rules (`[[audit.rule]]` and the files in `[audit] extra_rules`) are known if `scythe audit`
+would accept them (they start with `USER-`); an `extra_rules` file that does not load is named beside the
+unknown ids. Under `scythe generate --strict` (or `strict = true` under `[scythe]`) an unknown id is an
+error: nothing is written and the exit code is 1.
+
 ### `[fmt]`
 
 ```toml
