@@ -638,6 +638,12 @@ impl TypeInfo {
         self
     }
 
+    /// This value with the SQL type `sql_type`, when one is known.
+    pub(super) fn with_sql_type(mut self, sql_type: Option<String>) -> Self {
+        self.sql_type = sql_type;
+        self
+    }
+
     pub(super) fn unknown() -> Self {
         Self::new("unknown", true)
     }
