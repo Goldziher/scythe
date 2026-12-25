@@ -23,7 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Splitting PostgreSQL SQL ends a `--` comment at a carriage return, as the server does. A file with CR line endings
-  was read as one comment.
+  was read as one comment. A migration marker after a lone carriage return is found the same way, so a down
+  section in such a file is left out rather than run.
 - `scythe inspect` no longer fails the unused-index (SC-INS15) or table-bloat (SC-INS25) check as a whole when an index
   or table is dropped while it runs.
 - A rejected `@optional` in a `SET` assignment now names `@nullable` as the annotation to use.
