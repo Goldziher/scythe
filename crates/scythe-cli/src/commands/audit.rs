@@ -900,7 +900,8 @@ pub(crate) fn audit_explicit_files(
     let sql_dialect = parse_engine_dialect(engine).map_err(|e| format!("audit: {e}"))?;
 
     let empty_catalog = Catalog::from_ddl_with_dialect(&[], &sql_dialect)
-        .unwrap_or_else(|_| Catalog::from_ddl_with_dialect(&[], &SqlDialect::PostgreSQL).expect("empty catalog"));
+        .unwrap_or_else(|_| Catalog::from_ddl_with_dialect(&[], &SqlDialect::PostgreSQL).expect("empty catalog"))
+        .with_engine(engine);
 
     // Loads `scythe.toml`'s `[lint]`/`[audit]` sections when `config_path`
     // exists, falling back to the canonical registry when it does not --

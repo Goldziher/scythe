@@ -802,6 +802,7 @@ mod tests {
                 nullable: true,
                 position: 1,
                 source_relation: None,
+                sql_type: None,
             }];
             query.composites = vec![composite.clone()];
         });

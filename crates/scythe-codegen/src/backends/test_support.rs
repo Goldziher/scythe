@@ -10,6 +10,7 @@ pub(super) fn id_param() -> AnalyzedParam {
         nullable: false,
         position: 1,
         source_relation: None,
+        sql_type: None,
     }
 }
 

@@ -643,6 +643,7 @@ mod tests {
                     nullable: false,
                     position: 1,
                     source_relation: None,
+                    sql_type: None,
                 },
                 scythe_core::analyzer::AnalyzedParam {
                     name: "total".to_string(),
@@ -650,6 +651,7 @@ mod tests {
                     nullable: false,
                     position: 2,
                     source_relation: None,
+                    sql_type: None,
                 },
                 scythe_core::analyzer::AnalyzedParam {
                     name: "notes".to_string(),
@@ -657,6 +659,7 @@ mod tests {
                     nullable: true,
                     position: 3,
                     source_relation: None,
+                    sql_type: None,
                 },
             ];
             aq.deprecated = None;

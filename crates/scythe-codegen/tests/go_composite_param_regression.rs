@@ -42,6 +42,7 @@ fn go_pgx_encodes_nullable_composite_params_as_text() {
             nullable: true,
             position: 1,
             source_relation: None,
+            sql_type: None,
         }];
         query.composites = vec![address_composite()];
     });

@@ -5199,6 +5199,7 @@ SELECT * FROM users WHERE id = $1;
                 nullable: false,
                 position: 1,
                 source_relation: Some("users".to_string()),
+                sql_type: None,
             }];
         });
         let overrides = vec![TypeOverride {
@@ -5228,6 +5229,7 @@ SELECT * FROM users WHERE id = $1;
                 nullable: false,
                 position: 1,
                 source_relation: Some("users".to_string()),
+                sql_type: None,
             }];
         });
         let overrides = vec![TypeOverride {
