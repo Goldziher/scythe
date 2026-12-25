@@ -5,10 +5,11 @@ use ahash::AHashSet;
 use sqlparser::ast::{self, BinaryOperator, Expr, InTarget, WindowType};
 use sqlparser::tokenizer::Span;
 
+use crate::dialect::SqlDialect;
 use crate::errors::{ErrorCode, ScytheError};
 use crate::parser::JSON_TYPED_PREFIX;
 
-use super::expressions::MYSQL_ANY_WIDTH;
+use super::expressions::{MYSQL_ANY_WIDTH, MYSQL_INTEGER_DECIMAL};
 use super::helpers::*;
 use super::literal_input::input_error;
 use super::type_conversion::{citext_type_of, datatype_to_neutral, is_internal_param_type};
@@ -87,9 +88,15 @@ impl<'a> Analyzer<'a> {
         let Some(sql_type) = sql_type.map(str::to_lowercase) else {
             return;
         };
-        if self.catalog.has_postgresql_system_catalog()
-            && let Some(sql_type) = citext_type_of(&sql_type, self.catalog)
+        let carried = if self.catalog.has_postgresql_system_catalog() {
+            citext_type_of(&sql_type, self.catalog)
                 .or_else(|| is_internal_param_type(&sql_type).then(|| sql_type.clone()))
+        } else {
+            (self.catalog.dialect() == SqlDialect::MySQL
+                && (sql_type == "bigint unsigned" || sql_type == MYSQL_INTEGER_DECIMAL))
+                .then(|| sql_type.clone())
+        };
+        if let Some(sql_type) = carried
             && let Expr::Value(vws) = strip_nesting(expr)
             && let Some(placeholder) = value_is_placeholder(vws)
             && let Some(position) = self.resolve_placeholder_position(placeholder, vws.span)
@@ -515,14 +522,14 @@ impl<'a> Analyzer<'a> {
                         let neutral = if col_ti.sql_type.as_deref() == Some(MYSQL_ANY_WIDTH) {
                             "int32".to_string()
                         } else {
-                            col_ti.neutral_type
+                            col_ti.param_neutral_type().to_string()
                         };
                         self.register_literal_typed_param(pos, param_name, neutral, nullable, evidence);
                     } else {
                         self.register_param(
                             pos,
                             param_name,
-                            Some(col_ti.neutral_type),
+                            Some(col_ti.param_neutral_type().to_string()),
                             nullable,
                             col_ti.source_relation,
                         );
@@ -663,7 +670,13 @@ impl<'a> Analyzer<'a> {
                 && let Some(p) = value_is_placeholder(vws)
                 && let Some(pos) = self.resolve_placeholder_position(p, vws.span)
             {
-                self.register_param(pos, col_name.clone(), Some(col_ti.neutral_type.clone()), false, None);
+                self.register_param(
+                    pos,
+                    col_name.clone(),
+                    Some(col_ti.param_neutral_type().to_string()),
+                    false,
+                    None,
+                );
             }
         }
     }
@@ -698,7 +711,7 @@ impl<'a> Analyzer<'a> {
         for (bound, name) in [(low, "start"), (high, "end")] {
             self.report_invalid_literal(bound, col_ti);
             self.note_param_sql_type(bound, col_ti.sql_type.as_deref());
-            self.collect_param_from_expr_with_type(bound, &col_ti.neutral_type, name);
+            self.collect_param_from_expr_with_type(bound, col_ti.param_neutral_type(), name);
         }
     }
 
@@ -961,7 +974,7 @@ impl<'a> Analyzer<'a> {
                 if let Some(p) = value_is_placeholder(vws)
                     && let Some(pos) = self.resolve_placeholder_position(p, vws.span)
                 {
-                    let array_type = format!("array<{}>", left_ti.neutral_type);
+                    let array_type = format!("array<{}>", left_ti.param_neutral_type());
                     let array_sql_type = left_ti.sql_type.as_ref().map(|sql_type| format!("{sql_type}[]"));
                     self.note_param_sql_type(expr, array_sql_type.as_deref());
                     self.register_param(pos, left_name.map(pluralize), Some(array_type), false, None);
@@ -999,7 +1012,7 @@ impl<'a> Analyzer<'a> {
                         && let Some(pos) = self.resolve_placeholder_position(p, vws.span)
                     {
                         let name = left_name.map(|left| format!("{left}{}", i + 1));
-                        self.register_param(pos, name, Some(left_ti.neutral_type.clone()), false, None);
+                        self.register_param(pos, name, Some(left_ti.param_neutral_type().to_string()), false, None);
                     }
                 }
             }

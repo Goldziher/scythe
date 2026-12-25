@@ -4,7 +4,7 @@ use scythe_backend::manifest::BackendManifest;
 use scythe_backend::naming::{NamingConfig, field_name, param_name};
 use scythe_backend::types::{resolve_param_type_pair, resolve_type_pair};
 
-use scythe_core::analyzer::{AnalyzedColumn, AnalyzedParam};
+use scythe_core::analyzer::{AnalyzedColumn, AnalyzedParam, MYSQL_INTEGER_DECIMAL};
 use scythe_core::errors::{ErrorCode, ScytheError};
 
 use crate::backend_trait::{ResolvedColumn, ResolvedParam};
@@ -36,21 +36,37 @@ fn is_plain_identifier(name: &str) -> bool {
         && chars.all(|character| character.is_ascii_alphanumeric() || character == '_')
 }
 
-/// The manifest's unsigned scalar for an unsigned integer column, where it declares one, else
-/// `neutral_type`. The statically typed backends do on MySQL and MariaDB: their signed type of the
-/// same width cannot hold every value, and `rust-sqlx` reads an `UNSIGNED` value into no signed type.
-fn unsigned_scalar<'a>(column: &AnalyzedColumn, neutral_type: &'a str, manifest: &BackendManifest) -> &'a str {
-    let unsigned = match neutral_type {
-        "int16" => "uint16",
-        "int32" => "uint32",
-        "int64" => "uint64",
+/// The manifest scalar that holds every value of `column`, where it declares one, else
+/// `neutral_type`. On MySQL and MariaDB the statically typed backends declare an unsigned type for
+/// each width, since the signed type of the same width cannot hold every value and `rust-sqlx`
+/// reads an `UNSIGNED` value into no signed type. A backend without a decimal type declares
+/// `integer_decimal` for a `DECIMAL` that only holds integers.
+fn exact_scalar<'a>(column: &AnalyzedColumn, neutral_type: &'a str, manifest: &BackendManifest) -> &'a str {
+    let exact = match neutral_type {
+        "int16" if column.sql_type.ends_with(" unsigned") => "uint16",
+        "int32" if column.sql_type.ends_with(" unsigned") => "uint32",
+        "int64" if column.sql_type.ends_with(" unsigned") => "uint64",
+        "decimal" if column.sql_type == MYSQL_INTEGER_DECIMAL => "integer_decimal",
         _ => return neutral_type,
     };
-    if neutral_type == column.neutral_type
-        && column.sql_type.ends_with(" unsigned")
-        && manifest.types.scalars.contains_key(unsigned)
-    {
-        unsigned
+    if neutral_type == column.neutral_type && manifest.types.scalars.contains_key(exact) {
+        exact
+    } else {
+        neutral_type
+    }
+}
+
+/// Whether `sql_type` marks a MySQL parameter whose values a signed 64-bit integer does not cover.
+pub(crate) fn is_mysql_wide_integer(sql_type: &str) -> bool {
+    sql_type == "bigint unsigned" || sql_type == MYSQL_INTEGER_DECIMAL
+}
+
+/// The manifest's `uint64_param` scalar for a parameter compared with or written to a value a
+/// signed 64-bit integer does not cover, where it declares one, else `neutral_type`.
+fn param_scalar<'a>(param: &AnalyzedParam, neutral_type: &'a str, manifest: &BackendManifest) -> &'a str {
+    let wide = neutral_type == "int64" && param.sql_type.as_deref().is_some_and(is_mysql_wide_integer);
+    if wide && manifest.types.scalars.contains_key("uint64_param") {
+        "uint64_param"
     } else {
         neutral_type
     }
@@ -68,12 +84,18 @@ pub fn resolve_columns(
                 Some(ref relation) => format!("{relation}.{}", col.name),
                 None => String::new(),
             };
-            let effective_neutral_type =
-                find_override(overrides, &column_match, &col.neutral_type).unwrap_or(Cow::Borrowed(&col.neutral_type));
+            let overridden = find_override(overrides, &column_match, &col.neutral_type);
+            // An override naming the column's own neutral type asks for exactly that type.
+            let is_overridden = overridden.is_some();
+            let effective_neutral_type = overridden.unwrap_or(Cow::Borrowed(&col.neutral_type));
             if *effective_neutral_type == col.neutral_type {
                 reject_undecodable(col, manifest)?;
             }
-            let declared_type = unsigned_scalar(col, &effective_neutral_type, manifest);
+            let declared_type = if is_overridden {
+                &effective_neutral_type
+            } else {
+                exact_scalar(col, &effective_neutral_type, manifest)
+            };
 
             let (full_type, lang_type) = resolve_type_pair(declared_type, manifest, col.nullable)
                 .map(|(f, l)| (f.into_owned(), l.into_owned()))
@@ -146,14 +168,20 @@ pub fn resolve_params(
                 None if !source_table.is_empty() => format!("{}.{}", source_table, param.name),
                 None => String::new(),
             };
-            let effective_neutral_type = find_override(overrides, &column_match, &param.neutral_type)
-                .unwrap_or(Cow::Borrowed(&param.neutral_type));
+            let overridden = find_override(overrides, &column_match, &param.neutral_type);
+            let is_overridden = overridden.is_some();
+            let effective_neutral_type = overridden.unwrap_or(Cow::Borrowed(&param.neutral_type));
             if *effective_neutral_type == param.neutral_type {
                 reject_unbindable(param, manifest)?;
             }
+            let declared_type = if is_overridden {
+                &effective_neutral_type
+            } else {
+                param_scalar(param, &effective_neutral_type, manifest)
+            };
 
-            let (full_type, lang_type) = resolve_param_type_pair(&effective_neutral_type, manifest, param.nullable)
-                .map(|(f, l)| (f.into_owned(), l.into_owned()))
+            let (full_type, lang_type) = resolve_param_type_pair(declared_type, manifest, param.nullable)
+                .map(|(f, l)| (nullable_union(f.into_owned()), l.into_owned()))
                 .map_err(|e| {
                     ScytheError::new(
                         ErrorCode::InternalError,
@@ -180,6 +208,14 @@ pub fn resolve_params(
     )?;
 
     Ok(resolved)
+}
+
+/// PHP has no `?T` shorthand for a union: a nullable `int|string` is `int|string|null`.
+fn nullable_union(full_type: String) -> String {
+    match full_type.strip_prefix('?') {
+        Some(union) if union.contains('|') => format!("{union}|null"),
+        _ => full_type,
+    }
 }
 
 /// Every `"table.column"` reference actually present across a set of analyzed params, keyed

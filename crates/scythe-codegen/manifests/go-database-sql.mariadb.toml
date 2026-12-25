@@ -20,6 +20,8 @@ string = "string"
 bytes = "[]byte"
 uuid = "string"
 decimal = "float64"
+# A `DECIMAL` that only holds integers, such as a `SUM` of them, which a `float64` rounds.
+integer_decimal = "int64"
 date = "time.Time"
 time = "time.Time"
 time_tz = "time.Time"

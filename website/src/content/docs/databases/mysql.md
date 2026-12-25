@@ -132,7 +132,12 @@ parameter. A backtick-quoted `` `$1` `` is still a valid identifier.
 `UNSIGNED` integer columns map to the same-width signed neutral type, as there is no unsigned neutral type.
 In result columns, `rust-sqlx`, `go-database-sql`, the Java and Kotlin JDBC and R2DBC backends,
 `csharp-mysqlconnector`, `php-pdo` and `php-amphp` use a type that holds every unsigned value. Parameters keep
-the signed type, so values above its range cannot be passed. `typescript-mysql2` and `typescript-kysely` type
+the signed type, so values above its range cannot be passed, except in `php-pdo` and `php-amphp`, where a
+`BIGINT UNSIGNED` parameter is `int|string`.
+
+A `decimal` that only holds integers, such as `SUM` of an integer column or a mix of signed and `BIGINT UNSIGNED`
+values, is `int64` in `go-database-sql`; a value outside that range is a scan error. A parameter compared with one
+is an integer in every backend. `typescript-mysql2` and `typescript-kysely` type
 them `number`, which is exact only up to 2^53.
 
 A `COALESCE`, `CASE`, `IF` or `UNION` that mixes signed and unsigned integers is `int64`, or `decimal`

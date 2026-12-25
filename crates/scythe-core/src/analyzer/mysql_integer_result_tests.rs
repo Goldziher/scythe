@@ -383,3 +383,87 @@ fn sqlite_division_by_zero_is_nullable_and_ifnull_and_iif_are_known() {
     assert!(!column("iif(i > 0, i, 1)").1);
     assert!(column("iif(i > 0, i)").1);
 }
+
+const ORDERS_SCHEMA: &str = "CREATE TABLE o (id BIGINT UNSIGNED NOT NULL, i INT NOT NULL, b BIGINT NOT NULL, \
+    u INT UNSIGNED NOT NULL, d DECIMAL(10, 2) NOT NULL, snow BIGINT UNSIGNED, parent BIGINT UNSIGNED);";
+
+fn param_types(engine: &str, sql: &str) -> Vec<String> {
+    let dialect = SqlDialect::MySQL;
+    let catalog = Catalog::from_ddl_with_dialect(&[ORDERS_SCHEMA], &dialect)
+        .unwrap()
+        .with_engine(engine);
+    let source = format!("-- @name Q\n-- @returns :exec\n{sql};");
+    let query = parse_query_with_dialect(&source, &dialect).unwrap();
+    let analyzed = analyze(&catalog, &query).unwrap();
+    analyzed.params.into_iter().map(|param| param.neutral_type).collect()
+}
+
+#[test]
+fn a_parameter_compared_with_an_integer_choice_stays_an_integer() {
+    for engine in ["mysql", "mariadb"] {
+        for predicate in [
+            "COALESCE(snow, 0) = ?",
+            "? = COALESCE(snow, 0)",
+            "IFNULL(snow, 0) <> ?",
+            "COALESCE(u, i) = ?",
+            "CASE WHEN i > 0 THEN snow ELSE 0 END = ?",
+            "CASE COALESCE(snow, 0) WHEN ? THEN 1 ELSE 0 END = 1",
+            "IF(i > 0, snow, 0) > ?",
+            "GREATEST(snow, b) = ?",
+            "LEAST(snow, 0) = ?",
+            "COALESCE(snow, 0) + 1 = ?",
+            "COALESCE(snow, 0) IN (?)",
+            "COALESCE(snow, 0) BETWEEN ? AND 9",
+            "COALESCE(snow, ?) = 1",
+            "COALESCE(COALESCE(snow, 0), ?) = 1",
+            "(SELECT COALESCE(MAX(snow), 0) FROM o) = ?",
+            "(SELECT SUM(i) FROM o) > ?",
+        ] {
+            let types = param_types(engine, &format!("DELETE FROM o WHERE {predicate}"));
+            assert_eq!(types, ["int64"], "{engine}: {predicate}");
+        }
+        let having = "SELECT i FROM o GROUP BY i HAVING SUM(b) > ?";
+        assert_eq!(param_types(engine, having), ["int64"], "{engine}");
+        assert_eq!(
+            param_types(engine, "DELETE FROM o WHERE COALESCE(d, 0) = ?"),
+            ["decimal"]
+        );
+    }
+}
+
+#[test]
+fn integer_valued_decimals_are_told_apart_from_fractional_ones() {
+    for engine in ["mysql", "mariadb"] {
+        for sql in [
+            "SELECT COALESCE(MAX(snow), 0) + 1 FROM o",
+            "SELECT COALESCE(parent, 0) FROM o",
+            "SELECT SUM(snow) FROM o",
+            "SELECT SUM(b) OVER () FROM o",
+            "SELECT COALESCE(SUM(i), 0) FROM o",
+            "SELECT MIN(COALESCE(snow, 0)) FROM o",
+            "SELECT -SUM(i) FROM o",
+            "SELECT FLOOR(SUM(i)) FROM o",
+            "SELECT (SELECT SUM(i) FROM o) FROM o",
+            "SELECT x FROM (SELECT SUM(i) AS x FROM o) s",
+            "SELECT SUM(i) AS x FROM o UNION SELECT SUM(b) FROM o",
+            "SELECT SUM(i) AS x FROM o UNION SELECT i FROM o",
+        ] {
+            let (neutral, sql_type, _) = on_engine(SqlDialect::MySQL, engine, ORDERS_SCHEMA, sql);
+            assert_eq!(
+                (neutral.as_str(), sql_type.as_str()),
+                ("decimal", "decimal(65,0)"),
+                "{engine}: {sql}"
+            );
+        }
+        for sql in [
+            "SELECT SUM(d) FROM o",
+            "SELECT COALESCE(d, 0) FROM o",
+            "SELECT i / 2 FROM o",
+            "SELECT SUM(i) + 1.5 FROM o",
+            "SELECT COALESCE(SUM(i), d) FROM o",
+        ] {
+            let (_, sql_type, _) = on_engine(SqlDialect::MySQL, engine, ORDERS_SCHEMA, sql);
+            assert_ne!(sql_type, "decimal(65,0)", "{engine}: {sql}");
+        }
+    }
+}

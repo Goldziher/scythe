@@ -35,7 +35,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `go-database-sql`, `java-jdbc`, `java-r2dbc`, `kotlin-jdbc`, `kotlin-r2dbc`, `csharp-mysqlconnector`, `php-pdo`
   and `php-amphp` on MySQL and MariaDB: `UNSIGNED` result columns have types that hold every value (Go `uint16` to
   `uint64`; Java and Kotlin `int`, `long` and `BigInteger`; C# `ushort`, `uint` and `ulong`; PHP `string` for
-  `BIGINT UNSIGNED`). Field types change. Parameters keep their signed types (#461).
+  `BIGINT UNSIGNED`). Field types change. Parameters keep their signed types, except in PHP (#461).
+- `php-pdo` and `php-amphp` on MySQL and MariaDB: parameters compared with or written to a `BIGINT UNSIGNED`, or to
+  an integer-valued `decimal`, are `int|string` instead of `int`, so a value read back as a `string` can be bound
+  again. A `[[sql.type_overrides]]` naming `int64` keeps `int` (#461).
+- `go-database-sql` on MySQL and MariaDB: a `decimal` that only holds integers (`SUM` of integers, or a mix of
+  signed and unsigned ones) is `int64`, not `float64`, which rounded values past 2^53. A value outside `int64` is a
+  scan error. Fields computed from unsigned columns this way are not `uint64` (#461).
+- A parameter compared with such a value is an integer, where it was `decimal`: in Go a `float64` parameter could
+  match, and delete, other rows (#461).
+- An override naming a column's own neutral type is honoured for `UNSIGNED` columns (#461).
 - MySQL, MariaDB and SQLite: a column the database names in another case (`SELECT Name`, `AS Total`, or `*` over a
   column declared with capitals) is aliased to the name the generated code reads (#461).
 - `SUM` of a `FLOAT` or `REAL` is `float64` on MySQL, MariaDB, SQLite, DuckDB and SQL Server (#461).

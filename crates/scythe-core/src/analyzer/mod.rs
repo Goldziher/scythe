@@ -35,6 +35,7 @@ mod types;
 mod unknown_column_tests;
 mod variant_analysis;
 
+pub use expressions::MYSQL_INTEGER_DECIMAL;
 pub use helpers::{neutral_to_sql_label, strip_nullable};
 pub use optional_rewrite::{cast_citext_params, rewrite_optional_params, rewrite_optional_params_pg};
 pub use options::{AnalyzeOptions, ArrayElements};

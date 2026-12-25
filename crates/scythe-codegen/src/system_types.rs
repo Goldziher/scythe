@@ -11,6 +11,7 @@
 //! A parameter is refused the same way when the driver cannot bind it, which
 //! is a different and much shorter list.
 
+use crate::resolve::is_mysql_wide_integer;
 use scythe_backend::manifest::BackendManifest;
 use scythe_core::analyzer::{AnalyzedColumn, AnalyzedParam};
 use scythe_core::errors::{ErrorCode, ScytheError};
@@ -98,11 +99,13 @@ pub(crate) fn reject_unbindable(param: &AnalyzedParam, manifest: &BackendManifes
     let Some(sql_type) = param.sql_type.as_deref() else {
         return Ok(());
     };
-    // ~keep An enum or composite carries `sql_type` only to spell a quoted name, and an `@optional`
-    // `citext` parameter is bound as the text the rewrite casts.
+    // ~keep An enum or composite carries `sql_type` only to spell a quoted name, an `@optional`
+    // `citext` parameter is bound as the text the rewrite casts, and a MySQL one carries its
+    // signedness for `resolve_params`.
     if param.neutral_type.contains("enum::")
         || param.neutral_type.contains("composite::")
         || sql_type.to_ascii_lowercase().contains("citext")
+        || is_mysql_wide_integer(sql_type)
     {
         return Ok(());
     }

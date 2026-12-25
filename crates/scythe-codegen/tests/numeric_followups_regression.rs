@@ -1,7 +1,8 @@
 //! Unsigned values on the statically typed backends, and MySQL column names that keep their
 //! written case.
 
-use scythe_codegen::{generate_with_backend, get_backend};
+use scythe_codegen::overrides::TypeOverride;
+use scythe_codegen::{generate_with_backend, generate_with_backend_and_overrides, get_backend};
 use scythe_core::analyzer::analyze;
 use scythe_core::catalog::Catalog;
 use scythe_core::dialect::SqlDialect;
@@ -11,6 +12,10 @@ const SCHEMA: &str = "CREATE TABLE t (id INT NOT NULL, us SMALLINT UNSIGNED NOT 
     u INT UNSIGNED NOT NULL, ub BIGINT UNSIGNED NOT NULL, un BIGINT UNSIGNED, Title TEXT NOT NULL);";
 
 fn generate(engine: &str, backend: &str, sql: &str) -> String {
+    generate_overridden(engine, backend, sql, &[])
+}
+
+fn generate_overridden(engine: &str, backend: &str, sql: &str, overrides: &[TypeOverride]) -> String {
     let dialect = SqlDialect::from_str(engine).expect("engine");
     let catalog = Catalog::from_ddl_with_dialect(&[SCHEMA], &dialect)
         .expect("schema must parse")
@@ -18,7 +23,12 @@ fn generate(engine: &str, backend: &str, sql: &str) -> String {
     let query = parse_query_with_dialect(sql, &dialect).expect("query must parse");
     let analyzed = analyze(&catalog, &query).expect("query must analyze");
     let backend = get_backend(backend, engine).expect("backend");
-    let code = generate_with_backend(&analyzed, &*backend).expect("generate");
+    let code = if overrides.is_empty() {
+        generate_with_backend(&analyzed, &*backend)
+    } else {
+        generate_with_backend_and_overrides(&analyzed, &*backend, overrides)
+    }
+    .expect("generate");
     format!(
         "{}\n{}\n{}",
         code.model_struct.unwrap_or_default(),
@@ -186,5 +196,71 @@ fn a_grouped_key_written_with_capitals_is_read_under_the_aliased_name() {
         );
         assert!(!code.contains(&read.replace("id", "Title")), "{backend}:\n{code}");
         assert!(code.contains(&read.replace("id", "title")), "{backend}:\n{code}");
+    }
+}
+
+/// Go has no decimal type, and a `float64` rounds an integer past 2^53.
+#[test]
+fn go_reads_and_binds_integer_valued_decimals_as_int64() {
+    for engine in ["mysql", "mariadb"] {
+        let code = generate(
+            engine,
+            "go-database-sql",
+            "-- @name Q\n-- @returns :one\nSELECT SUM(ub) AS total, COALESCE(MAX(ub), 0) + 1 AS next, \
+             COALESCE(un, 0) AS un, COALESCE(SUM(id), 0) AS ids FROM t WHERE COALESCE(un, 0) = ?;",
+        );
+        for fragment in ["Total *int64", "Next int64", "Ids int64", "P1 int64"] {
+            assert!(code.contains(fragment), "{engine}: missing `{fragment}`\n{code}");
+        }
+        assert!(!code.contains("float64"), "{engine}:\n{code}");
+    }
+}
+
+#[test]
+fn php_binds_back_every_value_it_reads_from_an_unsigned_bigint() {
+    let queries = [
+        "-- @name Q\n-- @returns :exec\nDELETE FROM t WHERE ub = ?;",
+        "-- @name Q\n-- @returns :exec\nDELETE FROM t WHERE ub IN (?);",
+        "-- @name Q\n-- @returns :exec\nDELETE FROM t WHERE COALESCE(un, 0) = ?;",
+        "-- @name Q\n-- @returns :exec\nINSERT INTO t (ub) VALUES (?);",
+        "-- @name Q\n-- @returns :exec\nUPDATE t SET ub = ? WHERE id = 1;",
+    ];
+    for backend in ["php-pdo", "php-amphp"] {
+        for sql in queries {
+            let code = generate("mysql", backend, sql);
+            assert!(code.contains("int|string $"), "{backend} {sql}:\n{code}");
+            assert!(code.contains("@param int|string $"), "{backend} {sql}:\n{code}");
+        }
+        let nullable = generate("mysql", backend, "-- @name Q\n-- @returns :exec\nUPDATE t SET un = ?;");
+        assert!(nullable.contains("int|string|null $un"), "{backend}:\n{nullable}");
+        assert!(!nullable.contains("?int|string"), "{backend}:\n{nullable}");
+        let signed = generate(
+            "mysql",
+            backend,
+            "-- @name Q\n-- @returns :exec\nDELETE FROM t WHERE u = ?;",
+        );
+        assert!(
+            signed.contains("(\\PDO $pdo, int $u)") || signed.contains("int $u)"),
+            "{backend}:\n{signed}"
+        );
+        assert!(!signed.contains("int|string"), "{backend}:\n{signed}");
+    }
+}
+
+#[test]
+fn an_override_to_the_columns_own_type_keeps_the_signed_type() {
+    let overrides = [TypeOverride {
+        column: Some("t.ub".to_string()),
+        db_type: None,
+        neutral_type: Some("int64".to_string()),
+    }];
+    let sql = "-- @name Q\n-- @returns :one\nSELECT ub FROM t WHERE ub = ?;";
+    for (backend, expected, unexpected) in [
+        ("go-database-sql", "Ub int64", "uint64"),
+        ("php-pdo", "int $ub", "string"),
+    ] {
+        let code = generate_overridden("mysql", backend, sql, &overrides);
+        assert!(code.contains(expected), "{backend}:\n{code}");
+        assert!(!code.contains(unexpected), "{backend}:\n{code}");
     }
 }

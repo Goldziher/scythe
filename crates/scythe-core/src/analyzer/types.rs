@@ -1,3 +1,4 @@
+use super::expressions::MYSQL_INTEGER_DECIMAL;
 use crate::parser::{CustomAnnotation, QueryCommand};
 use crate::variants::VariantSpec;
 
@@ -375,7 +376,9 @@ pub struct AnalyzedParam {
     /// `neutral_type` (`oid`, `regclass`, `"char"`, their arrays, ...), so codegen can ask for a
     /// cast. For an enum or composite declared with a quoted name, it is that name as a cast has
     /// to spell it. For a parameter compared with or stored into `citext` it is that type, through
-    /// any domain, which codegen casts to. `None` otherwise, and omitted from the serialized form then, which leaves
+    /// any domain, which codegen casts to. For a MySQL or `MariaDB` parameter whose values a signed
+    /// 64-bit integer does not cover, `bigint unsigned` or [`MYSQL_INTEGER_DECIMAL`](super::MYSQL_INTEGER_DECIMAL).
+    /// `None` otherwise, and omitted from the serialized form then, which leaves
     /// existing content hashes unchanged.
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub sql_type: Option<String>,
@@ -701,6 +704,16 @@ impl TypeInfo {
             untyped_literal,
             declared_type: None,
             database_not_null: false,
+        }
+    }
+
+    /// The neutral type of a parameter compared with this value: an integer for a `DECIMAL`
+    /// that only holds integers, which no `float64` parameter binds exactly.
+    pub(super) fn param_neutral_type(&self) -> &str {
+        if self.sql_type.as_deref() == Some(MYSQL_INTEGER_DECIMAL) {
+            "int64"
+        } else {
+            &self.neutral_type
         }
     }
 

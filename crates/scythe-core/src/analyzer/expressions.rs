@@ -117,6 +117,26 @@ fn mysql_unsigned(nullable: bool) -> TypeInfo {
 /// `MariaDB` and MySQL differently, and a derived table narrows a literal to `INT`.
 pub(super) const MYSQL_ANY_WIDTH: &str = "int";
 
+/// The `sql_type` of a MySQL or `MariaDB` `DECIMAL` that only ever holds integers, such as a `SUM`
+/// of integers or a choice between signed and unsigned ones. A backend without a decimal type
+/// reads it as an integer, and a parameter compared with it is one.
+pub const MYSQL_INTEGER_DECIMAL: &str = "decimal(65,0)";
+
+fn mysql_integer_decimal(nullable: bool) -> TypeInfo {
+    let mut ti = TypeInfo::new("decimal", nullable);
+    ti.sql_type = Some(MYSQL_INTEGER_DECIMAL.to_string());
+    ti
+}
+
+fn is_integer_decimal(ti: &TypeInfo) -> bool {
+    ti.sql_type.as_deref() == Some(MYSQL_INTEGER_DECIMAL)
+}
+
+/// Whether MySQL holds only integers in `ti`.
+fn is_integral(ti: &TypeInfo) -> bool {
+    is_integer(&ti.neutral_type) || ti.neutral_type == "bool" || is_integer_decimal(ti)
+}
+
 /// MySQL computes a `BOOLEAN`, which is a `TINYINT`, as the integer it is.
 fn mysql_operand(ti: &TypeInfo) -> TypeInfo {
     if ti.neutral_type == "bool" {
@@ -193,30 +213,34 @@ impl<'a> Analyzer<'a> {
             return None;
         }
         let typed: Vec<&TypeInfo> = values.iter().filter(|ti| ti.neutral_type != "unknown").collect();
-        if !typed
-            .iter()
-            .all(|ti| is_integer(&ti.neutral_type) || ti.neutral_type == "bool")
-        {
+        if !typed.iter().all(|ti| is_integral(ti)) {
             return None;
         }
         let widest = typed
             .iter()
             .filter(|ti| is_unsigned(ti))
-            .max_by_key(|ti| ti.sql_type.as_deref().map(unsigned_rank))?;
+            .max_by_key(|ti| ti.sql_type.as_deref().map(unsigned_rank));
+        let decimal = typed.iter().any(|ti| is_integer_decimal(ti));
+        if widest.is_none() && !decimal {
+            return None;
+        }
         let nullable = values.iter().any(|ti| ti.nullable);
-        if typed.iter().all(|ti| is_unsigned(ti)) {
+        if let Some(widest) = widest
+            && typed.iter().all(|ti| is_unsigned(ti))
+        {
             let mut result = TypeInfo::new(widest.neutral_type.clone(), nullable);
             result.sql_type.clone_from(&widest.sql_type);
             return Some(result);
         }
-        let exceeds_bigint = self.catalog.engine() == Some("mariadb")
+        let exceeds_bigint = decimal
+            || self.catalog.engine() == Some("mariadb")
             || typed.iter().any(|ti| is_unsigned(ti) && ti.neutral_type == "int64");
-        let neutral = if exceeds_bigint { "decimal" } else { "int64" };
-        let mut result = TypeInfo::new(neutral, nullable);
-        // MySQL sends the width the operands need, which a driver has to be told to widen.
-        if neutral == "int64" {
-            result.sql_type = Some(MYSQL_ANY_WIDTH.to_string());
+        if exceeds_bigint {
+            return Some(mysql_integer_decimal(nullable));
         }
+        let mut result = TypeInfo::new("int64", nullable);
+        // MySQL sends the width the operands need, which a driver has to be told to widen.
+        result.sql_type = Some(MYSQL_ANY_WIDTH.to_string());
         Some(result)
     }
 
@@ -237,6 +261,9 @@ impl<'a> Analyzer<'a> {
         let (left, right) = (mysql_operand(left), mysql_operand(right));
         let widened = widen_type_info(&left, &right);
         if !is_integer(&widened.neutral_type) {
+            if widened.neutral_type == "decimal" && is_integral(&left) && is_integral(&right) {
+                return mysql_integer_decimal(widened.nullable);
+            }
             return widened;
         }
         if unsigned {
@@ -305,15 +332,16 @@ impl<'a> Analyzer<'a> {
         let first = self.infer_expr_type(then, scope);
         let second = self.infer_expr_type(otherwise, scope);
         let result = widen_neutral_type(&first.neutral_type, &second.neutral_type);
+        let nullable = first.nullable || second.nullable;
+        let choice = self.mysql_integer_choice(&[first, second]);
+        let param_type = choice.as_ref().map_or(result.as_str(), TypeInfo::param_neutral_type);
         for (branch, other) in [(then, otherwise), (otherwise, then)] {
             if let Some(position) = placeholder(self, branch) {
-                let neutral = (result != "unknown").then(|| result.clone());
+                let neutral = (param_type != "unknown").then(|| param_type.to_string());
                 self.register_param(position, expr_name(other), neutral, false, None);
             }
         }
-        let nullable = first.nullable || second.nullable;
-        self.mysql_integer_choice(&[first, second])
-            .unwrap_or_else(|| TypeInfo::new(result, nullable))
+        choice.unwrap_or_else(|| TypeInfo::new(result, nullable))
     }
 
     pub(super) fn infer_expr_type(&mut self, expr: &Expr, scope: &Scope) -> TypeInfo {
@@ -666,7 +694,8 @@ impl<'a> Analyzer<'a> {
                             Some(op_ti) => {
                                 self.note_param_sql_type(&case_when.condition, op_ti.sql_type.as_deref());
                                 let name = operand.as_ref().and_then(|op| expr_name(op));
-                                self.register_param(pos, name, Some(op_ti.neutral_type.clone()), false, None);
+                                let neutral = op_ti.param_neutral_type().to_string();
+                                self.register_param(pos, name, Some(neutral), false, None);
                             }
                             None => {
                                 self.register_param(
@@ -727,7 +756,7 @@ impl<'a> Analyzer<'a> {
                         true
                     };
                     let mut ti = TypeInfo::new(first.neutral_type.clone(), nullable);
-                    if first.sql_type.ends_with(" unsigned") {
+                    if first.sql_type.ends_with(" unsigned") || first.sql_type == MYSQL_INTEGER_DECIMAL {
                         ti.sql_type = Some(first.sql_type.clone());
                     }
                     return ti;
@@ -843,6 +872,9 @@ impl<'a> Analyzer<'a> {
 
             Expr::Ceil { expr: inner, .. } | Expr::Floor { expr: inner, .. } => {
                 let ti = self.infer_expr_type(inner, scope);
+                if is_integer_decimal(&ti) {
+                    return mysql_integer_decimal(ti.nullable);
+                }
                 TypeInfo::new(ti.neutral_type, ti.nullable)
             }
 
@@ -926,16 +958,19 @@ impl<'a> Analyzer<'a> {
             "sum" => {
                 // See `sum_result_type` for the engine semantics this mirrors.
                 let mysql = self.catalog.dialect() == SqlDialect::MySQL;
+                let nullable = !is_window || aggregates_no_value(func, first_arg_nullable);
+                // MySQL sums every exact value, `BOOLEAN` included, as `DECIMAL`.
+                if mysql && first_arg_ti.as_ref().is_some_and(is_integral) {
+                    return mysql_integer_decimal(nullable);
+                }
                 let base_type = first_arg_ti
                     .as_ref()
                     .map(|ti| match ti.neutral_type.as_str() {
-                        // MySQL sums every exact value, `BOOLEAN` included, as `DECIMAL`.
-                        neutral if mysql && (is_integer(neutral) || neutral == "bool") => "decimal".to_string(),
                         "float32" if self.sums_floats_as_double() => "float64".to_string(),
                         neutral => sum_result_type(neutral),
                     })
                     .unwrap_or_else(|| "int64".to_string());
-                TypeInfo::new(base_type, !is_window || aggregates_no_value(func, first_arg_nullable))
+                TypeInfo::new(base_type, nullable)
             }
             "avg" => {
                 // See `avg_result_type` for the engine semantics this mirrors.
@@ -954,6 +989,7 @@ impl<'a> Analyzer<'a> {
                 // A `TINYINT` keeps its name too: a driver reads it as an 8-bit integer.
                 if let Some(argument) = first_arg_ti.filter(|argument| {
                     is_unsigned(argument)
+                        || is_integer_decimal(argument)
                         || self.catalog.dialect() == SqlDialect::MySQL
                             && argument.sql_type.as_deref() == Some("tinyint")
                 }) {
@@ -1041,16 +1077,16 @@ impl<'a> Analyzer<'a> {
                     }
                 }
 
+                let choice = self.mysql_integer_choice(&arg_types);
+                let widened = choice
+                    .as_ref()
+                    .map_or(result_type.as_str(), TypeInfo::param_neutral_type);
                 for arg in &args {
                     if let Expr::Value(vws) = arg
                         && let Some(p) = value_is_placeholder(vws)
                         && let Some(pos) = self.resolve_placeholder_position(p, vws.span)
                     {
-                        let param_type = if result_type != "unknown" {
-                            Some(result_type.clone())
-                        } else {
-                            None
-                        };
+                        let param_type = (widened != "unknown").then(|| widened.to_string());
                         match (param_type, coalesce_literal(&args)) {
                             (Some(neutral), Some(literal)) => {
                                 let evidence = LiteralEvidence::new(p, literal);
@@ -1061,15 +1097,16 @@ impl<'a> Analyzer<'a> {
                     }
                 }
 
-                let mut result = self
-                    .mysql_integer_choice(&arg_types)
-                    .unwrap_or_else(|| TypeInfo::new(result_type, false));
+                let mut result = choice.unwrap_or_else(|| TypeInfo::new(result_type, false));
                 result.nullable = !any_non_nullable;
                 result
             }
 
             "nullif" => {
                 let ti = first_arg_ti.unwrap_or_else(TypeInfo::unknown);
+                if is_integer_decimal(&ti) {
+                    return mysql_integer_decimal(true);
+                }
                 TypeInfo::new(ti.neutral_type, true)
             }
 
@@ -1120,7 +1157,13 @@ impl<'a> Analyzer<'a> {
             "sign" => self.widen_mysql_integer(first_arg_ti.unwrap_or_else(TypeInfo::unknown)),
             "ceil" | "ceiling" | "floor" => {
                 let ti = first_arg_ti.unwrap_or_else(TypeInfo::unknown);
+                if is_integer_decimal(&ti) {
+                    return mysql_integer_decimal(ti.nullable);
+                }
                 TypeInfo::new(ti.neutral_type, ti.nullable)
+            }
+            "round" | "trunc" if first_arg_ti.as_ref().is_some_and(is_integer_decimal) => {
+                mysql_integer_decimal(first_arg_nullable)
             }
             "round" | "trunc" => {
                 // `ROUND(double precision)` returns `double precision`, not
