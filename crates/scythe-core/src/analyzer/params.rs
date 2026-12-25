@@ -117,8 +117,14 @@ impl<'a> Analyzer<'a> {
                 .iter()
                 .find_map(|param| Some((param.neutral_type.clone()?, param.literal_evidence.clone())))
                 .unwrap_or_else(|| ("string".to_string(), None));
+            let required = uses.iter().any(|param| param.required);
+            let nullable = !required && uses.iter().any(|param| param.nullable);
+            let source_relation = uses.iter().find_map(|param| param.source_relation.clone());
             if let Some(param) = self.params.iter_mut().find(|param| param.position == position) {
                 param.name.get_or_insert(known_name.unwrap_or(name));
+                param.required = required;
+                param.nullable = nullable;
+                param.source_relation = source_relation;
                 if param.neutral_type.is_none() {
                     param.neutral_type = Some(neutral_type);
                     param.literal_evidence = evidence;

@@ -18,7 +18,7 @@
 //!
 //! CWE-269 (Improper Privilege Management).
 
-use sqlparser::ast::{ObjectName, Reset, Set, SetSessionAuthorizationParamKind, Statement};
+use sqlparser::ast::{Expr, ObjectName, Reset, Set, SetSessionAuthorizationParamKind, Statement, Value};
 
 use crate::audit::registry::MatcherHit;
 use crate::types::LintContext;
@@ -48,7 +48,7 @@ fn match_set(set: &Set, kinds: &[String]) -> Vec<MatcherHit> {
         Set::SetSessionAuthorization(param) if kinds.iter().any(|k| k == "set_session_authorization") => {
             let target = match &param.kind {
                 SetSessionAuthorizationParamKind::Default => "DEFAULT".to_string(),
-                SetSessionAuthorizationParamKind::User(name) => name.to_string(),
+                SetSessionAuthorizationParamKind::User(name) => name.value.clone(),
             };
             vec![make_hit("SET SESSION AUTHORIZATION", target)]
         }
@@ -64,7 +64,7 @@ fn match_set(set: &Set, kinds: &[String]) -> Vec<MatcherHit> {
             if !kinds.iter().any(|k| k == kind) {
                 return Vec::new();
             }
-            let target = values.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+            let target = values.iter().map(assignment_value).collect::<Vec<_>>().join(", ");
             vec![make_hit(op, target)]
         }
         _ => Vec::new(),
@@ -88,6 +88,18 @@ fn match_reset(reset: &Reset, kinds: &[String]) -> Vec<MatcherHit> {
         vec![make_hit(op, "to default".to_string())]
     } else {
         Vec::new()
+    }
+}
+
+/// The assigned value without its quotes, as `SET ROLE <name>` records it.
+fn assignment_value(value: &Expr) -> String {
+    match value {
+        Expr::Identifier(ident) => ident.value.clone(),
+        Expr::Value(literal) => match &literal.value {
+            Value::SingleQuotedString(text) => text.clone(),
+            other => other.to_string(),
+        },
+        other => other.to_string(),
     }
 }
 
@@ -207,12 +219,18 @@ mod tests {
 
     #[test]
     fn fires_on_assignment_spellings() {
-        for (sql, op) in [
-            ("SET role = admin", "SET ROLE"),
-            ("SET LOCAL role = 'admin'", "SET ROLE"),
-            ("SET ROLE = DEFAULT", "SET ROLE"),
-            ("SET session_authorization = 'bob'", "SET SESSION AUTHORIZATION"),
-            ("SET SESSION session_authorization TO bob", "SET SESSION AUTHORIZATION"),
+        for (sql, op, target) in [
+            ("SET role = admin", "SET ROLE", "admin"),
+            ("SET LOCAL role = 'admin'", "SET ROLE", "admin"),
+            ("SET role = \"admin\"", "SET ROLE", "admin"),
+            ("SET ROLE = DEFAULT", "SET ROLE", "DEFAULT"),
+            ("SET session_authorization = 'bob'", "SET SESSION AUTHORIZATION", "bob"),
+            (
+                "SET SESSION session_authorization TO bob",
+                "SET SESSION AUTHORIZATION",
+                "bob",
+            ),
+            ("SET SESSION AUTHORIZATION 'bob'", "SET SESSION AUTHORIZATION", "bob"),
         ] {
             let (stmt, analyzed, catalog, annotations) = make_parts(sql);
             let ctx = make_ctx(sql, &stmt, &analyzed, &catalog, &annotations);
@@ -220,6 +238,11 @@ mod tests {
             let hits = match_session_mutation(&ctx, &args);
             assert_eq!(hits.len(), 1, "{sql}");
             assert_eq!(hits[0].bindings.get("op").map(String::as_str), Some(op), "{sql}");
+            assert_eq!(
+                hits[0].bindings.get("target").map(String::as_str),
+                Some(target),
+                "{sql}"
+            );
         }
     }
 

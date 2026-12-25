@@ -1454,6 +1454,24 @@ UPDATE users SET name = LOWER(CONCAT($1, '_suffix')) WHERE id = $2;",
     }
 
     #[test]
+    fn test_like_subject_keeps_nullability_of_other_derived_table_uses() {
+        let catalog = Catalog::from_ddl(&["CREATE TABLE blobs (id INT NOT NULL, data BYTEA NOT NULL);"]).unwrap();
+        let query = parse_query(
+            "-- @name Q\n-- @returns :many\nSELECT id FROM blobs WHERE EXISTS (SELECT 1 FROM \
+             (SELECT 1 FROM blobs WHERE $1 LIKE 'a%') a, \
+             (SELECT 1 FROM blobs WHERE $1 IS NULL OR data = $1) b);",
+        )
+        .unwrap();
+        let result = analyze(&catalog, &query).unwrap();
+        let params: Vec<(&str, &str, bool)> = result
+            .params
+            .iter()
+            .map(|p| (p.name.as_str(), p.neutral_type.as_str(), p.nullable))
+            .collect();
+        assert_eq!(params, [("data", "bytes", true)]);
+    }
+
+    #[test]
     fn test_unknown_column_in_placeholder_free_on_conflict_target_predicate_is_rejected() {
         let catalog = make_catalog();
         for predicate in [
