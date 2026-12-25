@@ -14,8 +14,8 @@ use std::borrow::Cow;
 use ahash::{AHashMap, AHashSet};
 use sqlparser::ast::{
     AlterColumnOperation, AlterTableOperation, AlterTypeOperation, AlterView, AlterViewOperation, ArrayElemTypeDef,
-    ColumnOption, DataType, DropBehavior, Expr, GeneratedAs, ObjectName, ObjectType, PrimaryKeyConstraint, Query,
-    SelectInto, SetExpr, Statement, TableConstraint, UserDefinedTypeRepresentation,
+    ColumnOption, DataType, DropBehavior, Expr, GeneratedAs, Ident, ObjectName, ObjectType, PrimaryKeyConstraint,
+    Query, SelectInto, SetExpr, Statement, TableConstraint, UserDefinedTypeRepresentation,
 };
 use sqlparser::parser::Parser;
 
@@ -97,6 +97,11 @@ pub struct Catalog {
     // table's key and the column's name: the column's `sql_type` is the
     // domain's base type, so the domain is not recoverable from it.
     domain_columns: AHashMap<String, AHashMap<String, String>>,
+    // The spelling a MySQL or SQLite schema declares a column name with, where it has capitals,
+    // by the table's key and the lowercase name: both name a wildcard column that way.
+    column_spellings: AHashMap<String, AHashMap<String, String>>,
+    // The schema, as SQL spells it, that `CREATE EXTENSION citext SCHEMA` put the type in.
+    citext_schema: Option<String>,
     relation_names: AHashMap<String, CatalogObjectName>,
     raw_column_types: AHashMap<String, AHashMap<String, String>>,
     generated_column_kinds: AHashMap<String, AHashMap<String, GeneratedColumnKind>>,
@@ -429,6 +434,8 @@ impl Catalog {
             views: AHashMap::new(),
             view_dependencies: AHashMap::new(),
             domain_columns: AHashMap::new(),
+            column_spellings: AHashMap::new(),
+            citext_schema: None,
             relation_names: AHashMap::new(),
             raw_column_types: AHashMap::new(),
             generated_column_kinds: AHashMap::new(),
@@ -537,6 +544,30 @@ impl Catalog {
 
     fn scope(&self) -> Scope<'_> {
         Scope::new(self.search_path.as_deref(), self.dialect)
+    }
+
+    pub(crate) fn citext_schema(&self) -> Option<&str> {
+        self.citext_schema.as_deref()
+    }
+
+    fn record_spelling(&mut self, table_key: &str, column: &Ident) {
+        let lower = column.value.to_lowercase();
+        if matches!(self.dialect, SqlDialect::MySQL | SqlDialect::SQLite) && column.value != lower {
+            self.column_spellings
+                .entry(table_key.to_string())
+                .or_default()
+                .insert(lower, column.value.clone());
+        } else if let Some(spellings) = self.column_spellings.get_mut(table_key) {
+            spellings.remove(&lower);
+        }
+    }
+
+    /// How the schema spells `column` of the table `name`, where that differs from the lowercase
+    /// name the catalog keeps.
+    pub(crate) fn column_spelling(&self, name: &str, column: &str) -> Option<&str> {
+        lookup_qualified(&self.column_spellings, name, self.scope())?
+            .get(column)
+            .map(String::as_str)
     }
 
     pub fn get_table(&self, name: &str) -> Option<&Table> {
@@ -1160,6 +1191,14 @@ impl Catalog {
 impl Catalog {
     fn process_statement(&mut self, stmt: Statement, dialect: &SqlDialect) -> Result<(), ScytheError> {
         match stmt {
+            Statement::CreateExtension(extension) => {
+                if extension.name.value.eq_ignore_ascii_case("citext")
+                    && let Some(schema) = extension.schema
+                {
+                    self.citext_schema = Some(schema.to_string());
+                }
+                Ok(())
+            }
             Statement::CreateTable(ct) => self.process_create_table(ct, dialect),
             Statement::AlterTable(alter_table) => {
                 self.process_alter_table(alter_table.name, alter_table.operations, dialect)
@@ -1336,6 +1375,7 @@ impl Catalog {
         self.raw_column_types.remove(key);
         self.generated_column_kinds.remove(key);
         self.domain_columns.remove(key);
+        self.column_spellings.remove(key);
     }
 
     // Forget that `key` is a view, and what it reads: a table now holds the
@@ -1663,6 +1703,10 @@ impl Catalog {
                 .any(|option| matches!(&option.option, ColumnOption::PrimaryKey(pk) if is_deferrable(pk)));
 
         self.forget_view(&table_name);
+        self.column_spellings.remove(&table_name);
+        for col_def in &ct.columns {
+            self.record_spelling(&table_name, &col_def.name);
+        }
         self.domain_columns.remove(&table_name);
         if !domain_columns.is_empty() {
             self.domain_columns.insert(table_name.clone(), domain_columns);
@@ -1684,6 +1728,7 @@ impl Catalog {
         for op in operations {
             match op {
                 AlterTableOperation::AddColumn { column_def, .. } => {
+                    self.record_spelling(&table_key, &column_def.name);
                     self.record_domain_column(&table_key, &ident_to_lower(&column_def.name), &column_def.data_type);
                     let Some(table) = get_ddl_mut(
                         &mut self.tables,
@@ -1749,6 +1794,7 @@ impl Catalog {
                     let old_name = ident_to_lower(&old_column_name);
                     let new_name = ident_to_lower(&new_column_name);
                     self.process_rename_column(&table_key, &old_name, &new_name)?;
+                    self.record_spelling(&table_key, &new_column_name);
                 }
                 AlterTableOperation::RenameTable { table_name } => {
                     let (sqlparser::ast::RenameTableNameKind::To(new_name)
@@ -1908,6 +1954,9 @@ impl Catalog {
         self.rename_relation_dependencies(&old_key, &new_key);
         if let Some(domain_columns) = self.domain_columns.remove(&old_key) {
             self.domain_columns.insert(new_key.clone(), domain_columns);
+        }
+        if let Some(spellings) = self.column_spellings.remove(&old_key) {
+            self.column_spellings.insert(new_key.clone(), spellings);
         }
         self.tables.insert(new_key, table);
         Ok(())

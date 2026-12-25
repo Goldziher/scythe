@@ -223,7 +223,14 @@ pub(super) fn citext_type_of(sql_type: &str, catalog: &Catalog) -> Option<String
             format!("{base}{array}")
         });
     }
-    is_citext_name(element).then(|| sql_type.to_string())
+    if !is_citext_name(element) {
+        return None;
+    }
+    // ~keep The extension's schema need not be on the `search_path` the query runs with.
+    Some(match catalog.citext_schema() {
+        Some(schema) if !element.contains('.') => format!("{schema}.{sql_type}"),
+        _ => sql_type.to_string(),
+    })
 }
 
 /// Whether `sql_type` names `citext` itself, or an array of it.
@@ -351,6 +358,10 @@ pub(super) fn datatype_to_neutral(dt: &DataType, catalog: &Catalog) -> String {
         }
         DataType::SmallInt(_) | DataType::Int2(_) => "int16".to_string(),
         DataType::BigInt(_) | DataType::Int8(_) => "int64".to_string(),
+        // MySQL's `CAST(x AS SIGNED)` and `CAST(x AS UNSIGNED)`, both `BIGINT`.
+        DataType::Signed | DataType::SignedInteger | DataType::Unsigned | DataType::UnsignedInteger => {
+            "int64".to_string()
+        }
         // See the matching comment in `sql_type_to_neutral`: SQLite's `REAL` is always
         // an 8-byte float, unlike PostgreSQL's 4-byte `real`/`float4`.
         DataType::Real | DataType::Float4 if catalog.dialect() == SqlDialect::SQLite => "float64".to_string(),

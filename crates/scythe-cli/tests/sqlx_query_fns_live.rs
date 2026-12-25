@@ -196,7 +196,10 @@ fn config(engine: &str) -> String {
 }
 
 fn check_shapes(server: Server, engine: &str, schema: &str, queries: &str, main: &str) {
-    let name = format!("shapes_{engine}");
+    check_named_shapes(server, engine, &format!("shapes_{engine}"), schema, queries, main);
+}
+
+fn check_named_shapes(server: Server, engine: &str, name: &str, schema: &str, queries: &str, main: &str) {
     fs::create_dir_all(scratch_root()).expect("create scratch root");
     let url = database(server, &format!("scythe_{name}"), schema, &scratch_root());
     let generated = generate(&[
@@ -204,7 +207,7 @@ fn check_shapes(server: Server, engine: &str, schema: &str, queries: &str, main:
         ("schema.sql", schema),
         ("queries.sql", queries),
     ]);
-    compile_and_run(&name, &url, &generated, main);
+    compile_and_run(name, &url, &generated, main);
 }
 
 const PG_SCHEMA: &str = "\
@@ -816,6 +819,157 @@ fn mariadb_column_shapes() {
 #[test]
 fn sqlite_column_shapes() {
     check_shapes(Server::Sqlite, "sqlite", SQLITE_SCHEMA, SQLITE_QUERIES, SQLITE_MAIN);
+}
+
+const NUMERIC_SCHEMA: &str = "\
+CREATE TABLE nums (
+    ut TINYINT UNSIGNED NOT NULL, st TINYINT NOT NULL, ui INT UNSIGNED NOT NULL, i INT NOT NULL,
+    ub BIGINT UNSIGNED NOT NULL, b BIGINT NOT NULL, f FLOAT NOT NULL, d DECIMAL(10, 2) NOT NULL,
+    Label VARCHAR(10) NOT NULL, nt TINYINT UNSIGNED, ns TINYINT
+);
+INSERT INTO nums VALUES (1, -1, 4000000000, 2, 18446744073709551615, 3, 1.5, 7.50, 'x', 200, -100);
+";
+
+const NUMERIC_QUERIES: &str = "\
+-- @name Mixed
+-- @returns :one
+SELECT coalesce(ui, i) AS a, coalesce(ub, b) AS b2, coalesce(ut, st) AS c, coalesce(ui, 0) AS e,
+    if(i > 0, ui, i) AS f2, CASE WHEN i > 0 THEN ub ELSE b END AS g, greatest(ui, i) AS h, coalesce(ui, ut) AS j,
+    ifnull(ut, st) AS k
+FROM nums;
+
+-- @name Extremes
+-- @returns :one
+SELECT min(ut) AS lo, max(ui) AS mid, max(ub) AS hi, sum(f) AS total, min(st) AS low, max(nt) AS tiny FROM nums;
+
+-- @name Tiny
+-- @returns :one
+SELECT nt, ns FROM nums;
+
+-- @name Narrow
+-- @returns :one
+SELECT coalesce(nt, ns) AS a, if(ns < 0, ns, nt) AS b FROM nums;
+
+-- @name Halves
+-- @returns :one
+SELECT d DIV 2 AS a, d DIV d AS b, f DIV 2 AS c, ub DIV 2.5 AS e, CAST(i AS UNSIGNED) AS g FROM nums;
+
+-- @name Both
+-- @returns :many
+SELECT ui AS v FROM nums UNION SELECT i FROM nums;
+
+-- @name Unsigned
+-- @returns :many
+SELECT ui AS v FROM nums UNION ALL SELECT ut FROM nums;
+
+-- @name Spelled
+-- @returns :one
+SELECT LABEL, ui AS Total FROM nums;
+
+-- @name Everything
+-- @returns :one
+SELECT * FROM nums;
+
+-- @name Derived
+-- @returns :one
+SELECT * FROM (SELECT Label, ST FROM nums) s;
+";
+
+const NUMERIC_MAIN: &str = r#"
+use queries::*;
+
+#[tokio::main]
+async fn main() -> Result<(), sqlx::Error> {
+    let pool = sqlx::MySqlPool::connect(&std::env::var("DATABASE_URL").unwrap()).await?;
+    let (wide, max) = ("4000000000", "18446744073709551615");
+
+    let m = mixed(&pool).await?;
+    assert_eq!((m.a.to_string(), m.b2.to_string(), m.c.to_string()), (wide.into(), max.into(), "1".into()));
+    assert_eq!((m.e.to_string(), m.f2.to_string(), m.g.to_string()), (wide.into(), wide.into(), max.into()));
+    assert_eq!((m.h.to_string(), m.j, m.k.to_string()), (wide.into(), 4000000000_u32, "1".into()));
+    let e = extremes(&pool).await?;
+    assert_eq!((e.lo, e.mid, e.hi, e.total), (Some(1), Some(4000000000), Some(u64::MAX), Some(1.5_f64)));
+    let h = halves(&pool).await?;
+    assert_eq!((h.a, h.b, h.c, h.e, h.g), (3, Some(1), 0, 7378697629483820646, 2_u64));
+    assert_eq!((e.low, e.tiny), (Some(-1), Some(200)));
+    let t = tiny(&pool).await?;
+    assert_eq!((t.nt, t.ns), (Some(200), Some(-100)));
+    let n = narrow(&pool).await?;
+    let narrow = (n.a.map(|a| a.to_string()), n.b.map(|b| b.to_string()));
+    assert_eq!(narrow, (Some("200".to_string()), Some("-100".to_string())));
+    assert_eq!(both(&pool).await?.len(), 2);
+    assert_eq!(unsigned(&pool).await?.len(), 2);
+    let spelled = spelled(&pool).await?;
+    assert_eq!((spelled.label.as_str(), spelled.total), ("x", 4000000000));
+    assert_eq!(everything(&pool).await?.label, "x");
+    assert_eq!(derived(&pool).await?.st, -1);
+    Ok(())
+}
+"#;
+
+#[test]
+fn mysql_numeric_and_spelled_results() {
+    let (schema, queries) = (NUMERIC_SCHEMA, NUMERIC_QUERIES);
+    check_named_shapes(Server::MySql, "mysql", "numeric_mysql", schema, queries, NUMERIC_MAIN);
+}
+
+#[test]
+fn mariadb_numeric_and_spelled_results() {
+    let (schema, queries) = (NUMERIC_SCHEMA, NUMERIC_QUERIES);
+    check_named_shapes(
+        Server::MariaDb,
+        "mariadb",
+        "numeric_mariadb",
+        schema,
+        queries,
+        NUMERIC_MAIN,
+    );
+}
+
+const SQLITE_NUMERIC_SCHEMA: &str = "\
+CREATE TABLE nums (i INTEGER NOT NULL, n INTEGER, f REAL NOT NULL, Label TEXT NOT NULL);
+INSERT INTO nums VALUES (0, NULL, 1.5, 'x');
+";
+
+const SQLITE_NUMERIC_QUERIES: &str = "\
+-- @name Divided
+-- @returns :one
+SELECT 1 / i AS a, 1 % i AS b, ifnull(n, 7) AS c, iif(i > 0, 'y', 'n') AS d, sum(f) AS total FROM nums;
+
+-- @name Spelled
+-- @returns :one
+SELECT LABEL, i AS Total FROM nums;
+
+-- @name Everything
+-- @returns :one
+SELECT * FROM nums;
+";
+
+const SQLITE_NUMERIC_MAIN: &str = r#"
+use queries::*;
+
+#[tokio::main]
+async fn main() -> Result<(), sqlx::Error> {
+    let pool = sqlx::SqlitePool::connect(&std::env::var("DATABASE_URL").unwrap()).await?;
+    let row = divided(&pool).await?;
+    assert_eq!((row.a, row.b, row.c, row.d.as_str(), row.total), (None, None, 7, "n", Some(1.5)));
+    assert_eq!(spelled(&pool).await?.label, "x");
+    assert_eq!(everything(&pool).await?.label, "x");
+    Ok(())
+}
+"#;
+
+#[test]
+fn sqlite_numeric_and_spelled_results() {
+    let (schema, queries) = (SQLITE_NUMERIC_SCHEMA, SQLITE_NUMERIC_QUERIES);
+    check_named_shapes(
+        Server::Sqlite,
+        "sqlite",
+        "numeric_sqlite",
+        schema,
+        queries,
+        SQLITE_NUMERIC_MAIN,
+    );
 }
 
 /// The committed `integration_tests/<project>` config, with its query functions generated.

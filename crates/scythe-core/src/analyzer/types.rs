@@ -459,6 +459,9 @@ pub(super) struct ScopeColumn {
     /// Whether the database itself reports this column `NOT NULL`: a table
     /// column so declared, or a bare reference to one.
     pub(super) database_not_null: bool,
+    /// The name the database gives a wildcard over this column, where only its case differs
+    /// from `name`.
+    pub(super) label: Option<String>,
 }
 
 impl ScopeColumn {
@@ -476,11 +479,17 @@ impl ScopeColumn {
             quoted: false,
             declared: false,
             database_not_null: false,
+            label: None,
         }
     }
 
     pub(super) fn with_database_not_null(mut self, database_not_null: bool) -> Self {
         self.database_not_null = database_not_null;
+        self
+    }
+
+    pub(super) fn with_label(mut self, label: Option<&str>) -> Self {
+        self.label = label.map(str::to_string);
         self
     }
 
@@ -502,6 +511,7 @@ impl ScopeColumn {
             quoted,
             declared: true,
             database_not_null: false,
+            label: None,
         }
     }
 
@@ -529,6 +539,11 @@ impl ScopeColumn {
             quoted: col.quoted,
             declared: col.source_relation.is_some() && col.sql_type != col.neutral_type,
             database_not_null: !col.nullable && !col.inferred_not_null,
+            label: col
+                .origin
+                .renamed_from
+                .clone()
+                .filter(|label| label.eq_ignore_ascii_case(&col.name)),
         }
     }
 }

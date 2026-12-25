@@ -130,6 +130,35 @@ fn is_unsigned(ti: &TypeInfo) -> bool {
     is_integer(&ti.neutral_type) && ti.sql_type.as_deref().is_some_and(|sql| sql.ends_with(" unsigned"))
 }
 
+/// The rank of an unsigned SQL type by width.
+fn unsigned_rank(sql_type: &str) -> u8 {
+    match sql_type.split_once(' ').map_or(sql_type, |(name, _)| name) {
+        "tinyint" => 0,
+        "smallint" => 1,
+        "mediumint" => 2,
+        "bigint" => 4,
+        _ => 3,
+    }
+}
+
+/// Whether the window of `func` holds the current row, so that an aggregate over it sees a row.
+/// A named window is not resolved, so its frame is unknown.
+fn window_holds_current_row(func: &ast::Function) -> bool {
+    let Some(ast::WindowType::WindowSpec(spec)) = &func.over else {
+        return false;
+    };
+    spec.window_name.is_none()
+        && spec.window_frame.as_ref().is_none_or(|frame| {
+            !matches!(frame.start_bound, ast::WindowFrameBound::Following(_))
+                && !matches!(frame.end_bound, Some(ast::WindowFrameBound::Preceding(_)))
+        })
+}
+
+/// Whether an aggregate over the window of `func` can have no value to aggregate.
+fn aggregates_no_value(func: &ast::Function, argument_nullable: bool) -> bool {
+    argument_nullable || func.filter.is_some() || !window_holds_current_row(func)
+}
+
 /// Whether `expr` is a numeric literal other than zero, so that dividing by it never gives NULL.
 fn is_nonzero_literal(expr: &Expr) -> bool {
     match expr {
@@ -153,6 +182,50 @@ impl<'a> Analyzer<'a> {
             ti.neutral_type = "int64".to_string();
         }
         ti
+    }
+
+    /// The type MySQL or MariaDB gives an integer chosen among `values`, as `COALESCE`, `CASE`
+    /// or `UNION` do, when one of them is unsigned; `None` otherwise. All unsigned gives the
+    /// widest. A mix with signed ones is `DECIMAL` on MariaDB, and on MySQL `BIGINT`, or
+    /// `DECIMAL` where an operand is `BIGINT UNSIGNED`. A `NULL` or placeholder takes no part.
+    pub(super) fn mysql_integer_choice(&self, values: &[TypeInfo]) -> Option<TypeInfo> {
+        if self.catalog.dialect() != SqlDialect::MySQL {
+            return None;
+        }
+        let typed: Vec<&TypeInfo> = values.iter().filter(|ti| ti.neutral_type != "unknown").collect();
+        if !typed
+            .iter()
+            .all(|ti| is_integer(&ti.neutral_type) || ti.neutral_type == "bool")
+        {
+            return None;
+        }
+        let widest = typed
+            .iter()
+            .filter(|ti| is_unsigned(ti))
+            .max_by_key(|ti| ti.sql_type.as_deref().map(unsigned_rank))?;
+        let nullable = values.iter().any(|ti| ti.nullable);
+        if typed.iter().all(|ti| is_unsigned(ti)) {
+            let mut result = TypeInfo::new(widest.neutral_type.clone(), nullable);
+            result.sql_type.clone_from(&widest.sql_type);
+            return Some(result);
+        }
+        let exceeds_bigint = self.catalog.engine() == Some("mariadb")
+            || typed.iter().any(|ti| is_unsigned(ti) && ti.neutral_type == "int64");
+        let neutral = if exceeds_bigint { "decimal" } else { "int64" };
+        let mut result = TypeInfo::new(neutral, nullable);
+        // MySQL sends the width the operands need, which a driver has to be told to widen.
+        if neutral == "int64" {
+            result.sql_type = Some(MYSQL_ANY_WIDTH.to_string());
+        }
+        Some(result)
+    }
+
+    /// Whether the engine adds up `FLOAT` values as `DOUBLE`. PostgreSQL's `sum(real)` is `real`.
+    fn sums_floats_as_double(&self) -> bool {
+        matches!(
+            self.catalog.dialect(),
+            SqlDialect::MySQL | SqlDialect::SQLite | SqlDialect::MsSql
+        ) || self.catalog.engine() == Some("duckdb")
     }
 
     /// The result of `+`, `-`, `*`, `%` or `DIV`, widened to the wider operand (#121). MySQL
@@ -185,9 +258,10 @@ impl<'a> Analyzer<'a> {
         self.arithmetic(&ti, &ti, unsigned)
     }
 
-    /// MySQL and MariaDB give NULL, not an error, for a zero divisor.
+    /// MySQL, MariaDB and SQLite give NULL, not an error, for a zero divisor.
     fn nullable_by_zero(&self, mut ti: TypeInfo, divisor: &Expr) -> TypeInfo {
-        ti.nullable |= self.catalog.dialect() == SqlDialect::MySQL && !is_nonzero_literal(divisor);
+        ti.nullable |=
+            matches!(self.catalog.dialect(), SqlDialect::MySQL | SqlDialect::SQLite) && !is_nonzero_literal(divisor);
         ti
     }
 
@@ -202,11 +276,15 @@ impl<'a> Analyzer<'a> {
         self.nullable_by_zero(ti, divisor)
     }
 
-    /// MySQL's `IF(condition, then, otherwise)`.
+    /// MySQL's `IF(condition, then, otherwise)` and SQLite's `iif`, whose `otherwise` may be
+    /// left out.
     fn infer_if_type(&mut self, func: &ast::Function, scope: &Scope) -> TypeInfo {
         let args = self.get_function_args(func);
-        let [condition, then, otherwise] = args.as_slice() else {
-            return TypeInfo::new(UNRESOLVED_EXPR_MARKER, true);
+        let null = Expr::Value(ast::Value::Null.with_empty_span());
+        let (condition, then, otherwise) = match args.as_slice() {
+            [condition, then, otherwise] => (condition, then, otherwise),
+            [condition, then] if self.catalog.dialect() == SqlDialect::SQLite => (condition, then, &null),
+            _ => return TypeInfo::new(UNRESOLVED_EXPR_MARKER, true),
         };
         let placeholder = |analyzer: &mut Self, expr: &Expr| match expr {
             Expr::Value(vws) => {
@@ -233,7 +311,9 @@ impl<'a> Analyzer<'a> {
                 self.register_param(position, expr_name(other), neutral, false, None);
             }
         }
-        TypeInfo::new(result, first.nullable || second.nullable)
+        let nullable = first.nullable || second.nullable;
+        self.mysql_integer_choice(&[first, second])
+            .unwrap_or_else(|| TypeInfo::new(result, nullable))
     }
 
     pub(super) fn infer_expr_type(&mut self, expr: &Expr, scope: &Scope) -> TypeInfo {
@@ -359,6 +439,11 @@ impl<'a> Analyzer<'a> {
                 if self.catalog.dialect() == SqlDialect::PostgreSQL && is_object_identifier_type(&target) {
                     cast.sql_type = Some(target);
                 }
+                if self.catalog.dialect() == SqlDialect::MySQL
+                    && matches!(data_type, ast::DataType::Unsigned | ast::DataType::UnsignedInteger)
+                {
+                    cast.sql_type = Some("bigint unsigned".to_string());
+                }
                 cast
             }
 
@@ -393,7 +478,17 @@ impl<'a> Analyzer<'a> {
                     }
                     BinaryOperator::MyIntegerDivide => {
                         let unsigned = is_unsigned(&left_ti) || is_unsigned(&right_ti);
-                        let ti = self.arithmetic(&left_ti, &right_ti, unsigned);
+                        let mut ti = self.arithmetic(&left_ti, &right_ti, unsigned);
+                        // `DIV` is an integer whatever the operands are.
+                        if self.catalog.dialect() == SqlDialect::MySQL && !is_integer(&ti.neutral_type) {
+                            ti = if unsigned {
+                                mysql_unsigned(ti.nullable)
+                            } else {
+                                let mut integer = TypeInfo::new("int64", ti.nullable);
+                                integer.sql_type = Some(MYSQL_ANY_WIDTH.to_string());
+                                integer
+                            };
+                        }
                         self.nullable_by_zero(ti, right)
                     }
                     BinaryOperator::BitwiseAnd
@@ -559,6 +654,7 @@ impl<'a> Analyzer<'a> {
 
                 let mut result_type = "unknown".to_string();
                 let mut any_nullable = false;
+                let mut arm_types = Vec::new();
 
                 for case_when in conditions {
                     let _ = self.infer_expr_type(&case_when.condition, scope);
@@ -592,6 +688,7 @@ impl<'a> Analyzer<'a> {
                     if ti.nullable && !guarded {
                         any_nullable = true;
                     }
+                    arm_types.push(ti);
                 }
 
                 if let Some(else_expr) = else_result {
@@ -600,11 +697,16 @@ impl<'a> Analyzer<'a> {
                     if ti.nullable {
                         any_nullable = true;
                     }
+                    arm_types.push(ti);
                 } else {
                     any_nullable = true;
                 }
 
-                TypeInfo::new(result_type, any_nullable)
+                let mut result = self
+                    .mysql_integer_choice(&arm_types)
+                    .unwrap_or_else(|| TypeInfo::new(result_type, false));
+                result.nullable = any_nullable;
+                result
             }
 
             Expr::Subquery(query) => {
@@ -624,7 +726,11 @@ impl<'a> Analyzer<'a> {
                     } else {
                         true
                     };
-                    return TypeInfo::new(first.neutral_type.clone(), nullable);
+                    let mut ti = TypeInfo::new(first.neutral_type.clone(), nullable);
+                    if first.sql_type.ends_with(" unsigned") {
+                        ti.sql_type = Some(first.sql_type.clone());
+                    }
+                    return ti;
                 }
                 // The inner query failed to analyze (its error is recorded and
                 // returned by `analyze()`) or produced no columns -- either way
@@ -825,14 +931,11 @@ impl<'a> Analyzer<'a> {
                     .map(|ti| match ti.neutral_type.as_str() {
                         // MySQL sums every exact value, `BOOLEAN` included, as `DECIMAL`.
                         neutral if mysql && (is_integer(neutral) || neutral == "bool") => "decimal".to_string(),
+                        "float32" if self.sums_floats_as_double() => "float64".to_string(),
                         neutral => sum_result_type(neutral),
                     })
                     .unwrap_or_else(|| "int64".to_string());
-                if is_window {
-                    TypeInfo::new(base_type, false)
-                } else {
-                    TypeInfo::new(base_type, true)
-                }
+                TypeInfo::new(base_type, !is_window || aggregates_no_value(func, first_arg_nullable))
             }
             "avg" => {
                 // See `avg_result_type` for the engine semantics this mirrors.
@@ -840,22 +943,23 @@ impl<'a> Analyzer<'a> {
                     .as_ref()
                     .map(|ti| avg_result_type(&ti.neutral_type))
                     .unwrap_or_else(|| "decimal".to_string());
-                if is_window {
-                    TypeInfo::new(base_type, false)
-                } else {
-                    TypeInfo::new(base_type, true)
-                }
+                TypeInfo::new(base_type, !is_window || aggregates_no_value(func, first_arg_nullable))
             }
             "min" | "max" => {
                 let base_type = first_arg_ti
                     .as_ref()
                     .map(|ti| ti.neutral_type.clone())
                     .unwrap_or_else(|| "unknown".to_string());
-                if is_window {
-                    TypeInfo::new(base_type, first_arg_nullable)
-                } else {
-                    TypeInfo::new(base_type, true)
+                let mut ti = TypeInfo::new(base_type, !is_window || aggregates_no_value(func, first_arg_nullable));
+                // A `TINYINT` keeps its name too: a driver reads it as an 8-bit integer.
+                if let Some(argument) = first_arg_ti.filter(|argument| {
+                    is_unsigned(argument)
+                        || self.catalog.dialect() == SqlDialect::MySQL
+                            && argument.sql_type.as_deref() == Some("tinyint")
+                }) {
+                    ti.sql_type = argument.sql_type;
                 }
+                ti
             }
             "string_agg" | "array_agg" => {
                 let base_type = if func_name == "string_agg" {
@@ -902,7 +1006,10 @@ impl<'a> Analyzer<'a> {
                 }),
 
             "if" if self.catalog.dialect() == SqlDialect::MySQL => self.infer_if_type(func, scope),
-            name if name == "coalesce" || (name == "ifnull" && self.catalog.dialect() == SqlDialect::MySQL) => {
+            "iif" if self.catalog.dialect() == SqlDialect::SQLite => self.infer_if_type(func, scope),
+            name if name == "coalesce"
+                || (name == "ifnull" && matches!(self.catalog.dialect(), SqlDialect::MySQL | SqlDialect::SQLite)) =>
+            {
                 let args = self.get_function_args(func);
                 let mut result_type = "unknown".to_string();
                 let mut any_non_nullable = false;
@@ -954,7 +1061,11 @@ impl<'a> Analyzer<'a> {
                     }
                 }
 
-                TypeInfo::new(result_type, !any_non_nullable)
+                let mut result = self
+                    .mysql_integer_choice(&arg_types)
+                    .unwrap_or_else(|| TypeInfo::new(result_type, false));
+                result.nullable = !any_non_nullable;
+                result
             }
 
             "nullif" => {
@@ -1041,6 +1152,7 @@ impl<'a> Analyzer<'a> {
                 // result -- the same reasoning as COALESCE.
                 let mut any_proven_non_null = false;
                 let mut any_nullable_arg = false;
+                let mut arg_types = Vec::with_capacity(args.len());
                 for arg in &args {
                     let ti = self.infer_expr_type(arg, scope);
                     // Widen across every argument instead of taking only
@@ -1051,6 +1163,7 @@ impl<'a> Analyzer<'a> {
                     } else {
                         any_proven_non_null = true;
                     }
+                    arg_types.push(ti);
                 }
                 let nullable = if self.catalog.dialect() == SqlDialect::MySQL {
                     // MySQL: NULL if any argument is NULL.
@@ -1058,7 +1171,11 @@ impl<'a> Analyzer<'a> {
                 } else {
                     !any_proven_non_null
                 };
-                TypeInfo::new(result_type, nullable)
+                let mut result = self
+                    .mysql_integer_choice(&arg_types)
+                    .unwrap_or_else(|| TypeInfo::new(result_type, false));
+                result.nullable = nullable;
+                result
             }
 
             "now" | "current_timestamp" | "statement_timestamp" | "transaction_timestamp" | "clock_timestamp" => {

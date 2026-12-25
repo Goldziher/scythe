@@ -196,3 +196,190 @@ fn mysql_computes_a_boolean_as_an_integer() {
     }
     assert_eq!(result_types("b / 2")[0].0, "decimal");
 }
+
+const MIXED_SCHEMA: &str = "CREATE TABLE t (i INT NOT NULL, b BIGINT NOT NULL, st TINYINT NOT NULL, \
+    ut TINYINT UNSIGNED NOT NULL, us SMALLINT UNSIGNED NOT NULL, u INT UNSIGNED NOT NULL, \
+    ub BIGINT UNSIGNED NOT NULL, f FLOAT NOT NULL, d DECIMAL(10, 2) NOT NULL, n INT);";
+
+/// `(neutral type, sql type, nullable)` of the single projected column on `engine`.
+fn on_engine(dialect: SqlDialect, engine: &str, schema: &str, sql: &str) -> (String, String, bool) {
+    let catalog = Catalog::from_ddl_with_dialect(&[schema], &dialect)
+        .unwrap()
+        .with_engine(engine);
+    let source = format!("-- @name Q\n-- @returns :many\n{sql};");
+    let query = parse_query_with_dialect(&source, &dialect).unwrap();
+    let column = analyze(&catalog, &query).unwrap().columns.remove(0);
+    (column.neutral_type, column.sql_type, column.nullable)
+}
+
+fn mixed(engine: &str, expression: &str) -> (String, String, bool) {
+    on_engine(
+        SqlDialect::MySQL,
+        engine,
+        MIXED_SCHEMA,
+        &format!("SELECT {expression} FROM t"),
+    )
+}
+
+#[test]
+fn mariadb_mixing_signed_and_unsigned_integers_is_decimal() {
+    for expression in [
+        "coalesce(u, i)",
+        "coalesce(ut, st)",
+        "coalesce(u, 0)",
+        "ifnull(u, i)",
+        "if(i > 0, u, i)",
+        "CASE WHEN i > 0 THEN ut ELSE i END",
+        "greatest(u, i)",
+        "least(ub, b)",
+    ] {
+        assert_eq!(mixed("mariadb", expression).0, "decimal", "{expression}");
+    }
+    for sql in [
+        "SELECT u AS x FROM t UNION SELECT i FROM t",
+        "SELECT ut AS x FROM t UNION ALL SELECT st FROM t",
+        "SELECT u AS x FROM t UNION ALL SELECT 1",
+    ] {
+        assert_eq!(
+            on_engine(SqlDialect::MySQL, "mariadb", MIXED_SCHEMA, sql).0,
+            "decimal",
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn mysql_mixing_signed_and_unsigned_integers_is_bigint_or_decimal() {
+    for expression in [
+        "coalesce(u, i)",
+        "coalesce(ut, st)",
+        "coalesce(u, 0)",
+        "if(i > 0, u, i)",
+        "greatest(u, i)",
+    ] {
+        let (neutral, sql_type, _) = mixed("mysql", expression);
+        // The server sends the width of the operands, so a driver must take any.
+        assert_eq!((neutral.as_str(), sql_type.as_str()), ("int64", "int"), "{expression}");
+    }
+    for expression in [
+        "coalesce(ub, b)",
+        "coalesce(ub, 0)",
+        "if(i > 0, ub, i)",
+        "greatest(ub, b)",
+    ] {
+        assert_eq!(mixed("mysql", expression).0, "decimal", "{expression}");
+    }
+    let union = "SELECT u AS x FROM t UNION SELECT i FROM t";
+    assert_eq!(on_engine(SqlDialect::MySQL, "mysql", MIXED_SCHEMA, union).0, "int64");
+}
+
+#[test]
+fn unsigned_operands_stay_unsigned_through_min_max_coalesce_and_union() {
+    for engine in ["mysql", "mariadb"] {
+        for (expression, neutral, sql_type) in [
+            ("min(ut)", "int16", "tinyint unsigned"),
+            ("max(u)", "int32", "int unsigned"),
+            ("max(ub) OVER ()", "int64", "bigint unsigned"),
+            ("coalesce(u, ut)", "int32", "int unsigned"),
+            ("coalesce(ub, u)", "int64", "bigint unsigned"),
+            ("greatest(ut, us)", "int16", "smallint unsigned"),
+            ("CASE WHEN i > 0 THEN u END", "int32", "int unsigned"),
+            ("(SELECT max(u) FROM t)", "int32", "int unsigned"),
+        ] {
+            let (actual, actual_sql, _) = mixed(engine, expression);
+            assert_eq!(
+                (actual.as_str(), actual_sql.as_str()),
+                (neutral, sql_type),
+                "{expression}"
+            );
+        }
+        let union = "SELECT u AS x FROM t UNION ALL SELECT ut FROM t";
+        let (_, sql_type, _) = on_engine(SqlDialect::MySQL, engine, MIXED_SCHEMA, union);
+        assert_eq!(sql_type, "int unsigned", "{engine}");
+    }
+}
+
+#[test]
+fn mysql_integer_division_of_non_integers_is_an_integer() {
+    for expression in ["d DIV 2", "d DIV d", "f DIV 2"] {
+        assert_eq!(mixed("mysql", expression).0, "int64", "{expression}");
+    }
+    assert_eq!(mixed("mysql", "ub DIV 2.5").1, "bigint unsigned");
+}
+
+#[test]
+fn mysql_casts_to_signed_and_unsigned_are_bigint() {
+    for (expression, sql_type) in [
+        ("CAST(i AS SIGNED)", "int64"),
+        ("CAST(i AS UNSIGNED)", "bigint unsigned"),
+    ] {
+        let (neutral, actual, _) = mixed("mysql", expression);
+        assert_eq!((neutral.as_str(), actual.as_str()), ("int64", sql_type), "{expression}");
+    }
+}
+
+#[test]
+fn sum_of_a_float_is_a_double_except_on_postgresql() {
+    let schema = "CREATE TABLE t (f REAL NOT NULL);";
+    for (dialect, engine, expected) in [
+        (SqlDialect::MySQL, "mysql", "float64"),
+        (SqlDialect::MySQL, "mariadb", "float64"),
+        (SqlDialect::SQLite, "sqlite", "float64"),
+        (SqlDialect::PostgreSQL, "duckdb", "float64"),
+        (SqlDialect::MsSql, "mssql", "float64"),
+        (SqlDialect::PostgreSQL, "postgresql", "float32"),
+    ] {
+        let schema = if dialect == SqlDialect::MySQL {
+            "CREATE TABLE t (f FLOAT NOT NULL);"
+        } else {
+            schema
+        };
+        // SQLite's REAL is already a double.
+        let (neutral, _, _) = on_engine(dialect, engine, schema, "SELECT sum(f) FROM t");
+        assert_eq!(neutral, expected, "{engine}");
+    }
+}
+
+#[test]
+fn a_window_aggregate_is_non_null_only_over_a_non_null_argument_and_a_frame_with_the_current_row() {
+    let schema = "CREATE TABLE t (i INT NOT NULL, n INT);";
+    let nullable = |expression: &str| {
+        let sql = format!("SELECT {expression} FROM t");
+        on_engine(SqlDialect::PostgreSQL, "postgresql", schema, &sql).2
+    };
+    for expression in [
+        "sum(i) OVER ()",
+        "sum(i) OVER (ORDER BY i)",
+        "avg(i) OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)",
+        "max(i) OVER (ORDER BY i ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING)",
+    ] {
+        assert!(!nullable(expression), "{expression}");
+    }
+    for expression in [
+        "sum(n) OVER ()",
+        "sum(i) OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING)",
+        "avg(i) OVER (ORDER BY i ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING)",
+        "min(i) OVER (ORDER BY i ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)",
+        "sum(i) FILTER (WHERE i > 0) OVER ()",
+    ] {
+        assert!(nullable(expression), "{expression}");
+    }
+}
+
+#[test]
+fn sqlite_division_by_zero_is_nullable_and_ifnull_and_iif_are_known() {
+    let schema = "CREATE TABLE t (i INTEGER NOT NULL, n INTEGER);";
+    let column = |expression: &str| {
+        let sql = format!("SELECT {expression} FROM t");
+        let (neutral, _, nullable) = on_engine(SqlDialect::SQLite, "sqlite", schema, &sql);
+        (neutral, nullable)
+    };
+    for expression in ["i / 0", "i % i", "1.5 / i"] {
+        assert!(column(expression).1, "{expression}");
+    }
+    assert!(!column("i / 2").1);
+    assert_eq!(column("ifnull(n, 1)"), ("int64".to_string(), false));
+    assert!(column("iif(i > 0, n, 1)").1);
+    assert!(!column("iif(i > 0, i, 1)").1);
+    assert!(column("iif(i > 0, i)").1);
+}

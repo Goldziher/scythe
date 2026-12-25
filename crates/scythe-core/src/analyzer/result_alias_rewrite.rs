@@ -417,7 +417,17 @@ impl Rewrite<'_> {
             .iter()
             .take(limit)
             .position(|column| names_match(self.dialect, column.name, &reference))
-            .filter(|&index| self.columns[index].alias.is_some() && !self.unnamed.borrow().contains(&index))
+            .filter(|&index| self.renames(&self.columns[index]) && !self.unnamed.borrow().contains(&index))
+    }
+
+    /// Whether aliasing `column` gives it a name its references no longer reach: MySQL and SQLite
+    /// match names whatever their case.
+    fn renames(&self, column: &ResultColumn<'_>) -> bool {
+        let case_insensitive = matches!(self.dialect, SqlDialect::MySQL | SqlDialect::SQLite);
+        column
+            .alias
+            .as_ref()
+            .is_some_and(|alias| !(case_insensitive && alias.eq_ignore_ascii_case(column.source_name)))
     }
 
     /// Handle a term of `ORDER BY`, `DISTINCT ON` or `GROUP BY`, which names an

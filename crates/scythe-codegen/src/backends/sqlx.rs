@@ -155,7 +155,13 @@ impl SqlxBackend {
             && col.nullable
             && col.neutral_type == "int64"
             && col.sql_type == "int";
-        if !sqlite && !any_width && !UNMAPPED.iter().any(|kind| col.neutral_type.contains(kind)) {
+        // ~keep Nor does a nullable `TINYINT`, which sqlx reads as `i8` or `u8`, to the `Option` of
+        // the 16-bit type it is mapped to.
+        let tiny = self.sql_dialect() == SqlDialect::MySQL
+            && col.nullable
+            && col.neutral_type == "int16"
+            && col.sql_type.starts_with("tinyint");
+        if !sqlite && !any_width && !tiny && !UNMAPPED.iter().any(|kind| col.neutral_type.contains(kind)) {
             return None;
         }
         // sqlx adds the `Option` itself.

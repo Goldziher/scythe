@@ -608,6 +608,16 @@ fn analyze_single(catalog: &Catalog, query: &Query, options: &AnalyzeOptions) ->
                 )));
             }
 
+            // MySQL and SQLite match the key whatever its case; the generated code reads it as the
+            // result column is named.
+            let key_column = match catalog.dialect() {
+                SqlDialect::MySQL | SqlDialect::SQLite => parent_columns
+                    .iter()
+                    .find(|column| column.name.eq_ignore_ascii_case(&key_column))
+                    .map_or(key_column, |column| column.name.clone()),
+                _ => key_column,
+            };
+
             Some(types::GroupByConfig {
                 table,
                 key_column,

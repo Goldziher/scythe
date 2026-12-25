@@ -44,7 +44,53 @@ fn returning_wildcard_column(source: &ScopeSource, col: &ScopeColumn, item_index
     column.quoted = col.quoted;
     column.shadows_input = true;
     column.origin.wildcard = Some((item_index, source.alias.clone()));
+    label_column(&mut column, col.label.as_deref());
     column
+}
+
+/// Record the name the database gives `column` when `written` differs from it only in case:
+/// MySQL and SQLite keep the case, and generated code reads the lowercase name.
+fn label_column(column: &mut AnalyzedColumn, written: Option<&str>) {
+    if let Some(written) = written
+        && written != column.name
+        && written.eq_ignore_ascii_case(&column.name)
+    {
+        column.origin.renamed_from = Some(written.to_string());
+    }
+}
+
+/// The name MySQL or SQLite gives the unaliased column reference `expr`: MySQL the one the query
+/// writes, SQLite the one the schema declares.
+fn reference_label(dialect: SqlDialect, expr: &Expr, scope: &Scope) -> Option<String> {
+    let (qualifier, ident) = match expr {
+        Expr::Identifier(ident) => (None, ident),
+        Expr::CompoundIdentifier(parts) => (parts.iter().rev().nth(1), parts.last()?),
+        _ => return None,
+    };
+    match dialect {
+        SqlDialect::MySQL => Some(ident.value.clone()),
+        SqlDialect::SQLite => {
+            let qualifier = qualifier.map(|part| part.value.to_lowercase());
+            let name = ident.value.to_lowercase();
+            scope
+                .sources
+                .iter()
+                .filter(|source| {
+                    qualifier
+                        .as_ref()
+                        .is_none_or(|q| source.alias == *q || source.table_name == *q)
+                })
+                .flat_map(|source| &source.columns)
+                .find(|column| column.name == name)
+                .map(|column| column.label.clone().unwrap_or_else(|| column.name.clone()))
+        }
+        _ => None,
+    }
+}
+
+/// The name MySQL or SQLite gives a column aliased `alias`.
+fn alias_label(dialect: SqlDialect, alias: &ast::Ident) -> Option<&str> {
+    matches!(dialect, SqlDialect::MySQL | SqlDialect::SQLite).then_some(alias.value.as_str())
 }
 
 /// Suffix result columns that share a name, keeping the name the database has.
@@ -58,7 +104,7 @@ fn disambiguate_columns(columns: &mut [AnalyzedColumn]) {
     );
     for (column, name) in columns.iter_mut().zip(written) {
         if column.name != name {
-            column.origin.renamed_from = Some(name);
+            column.origin.renamed_from.get_or_insert(name);
         }
     }
 }
@@ -83,6 +129,7 @@ fn apply_cte_alias_columns(
     }
     for (col, alias) in cols.iter_mut().zip(&cte_alias.columns) {
         col.name = alias.name.value.to_lowercase();
+        col.origin.renamed_from = (col.name != alias.name.value).then(|| alias.name.value.clone());
     }
     Ok(cols)
 }
@@ -368,11 +415,21 @@ impl<'a> Analyzer<'a> {
                             // kinds (CLOB/NCLOB/BLOB/BFILE) that need non-default handling.
                             // Only fall back to the widened neutral type when the sides
                             // genuinely disagree on the source type.
-                            let sql_type = if lc.sql_type == right_cols[i].sql_type {
+                            let mut sql_type = if lc.sql_type == right_cols[i].sql_type {
                                 lc.sql_type.clone()
                             } else {
                                 widened_type.clone()
                             };
+                            let mut widened_type = widened_type;
+                            let arm = |column: &AnalyzedColumn| {
+                                let mut ti = TypeInfo::new(column.neutral_type.clone(), column.nullable);
+                                ti.sql_type = Some(column.sql_type.clone());
+                                ti
+                            };
+                            if let Some(choice) = self.mysql_integer_choice(&[arm(lc), arm(&right_cols[i])]) {
+                                sql_type = choice.sql_type.unwrap_or_else(|| choice.neutral_type.clone());
+                                widened_type = choice.neutral_type;
+                            }
                             AnalyzedColumn {
                                 name: lc.name.clone(),
                                 sql_type,
@@ -588,12 +645,17 @@ impl<'a> Analyzer<'a> {
                     let name = expr_to_name(expr);
                     let mut column = AnalyzedColumn::from_type_info(name, ti);
                     column.quoted = expr_is_quoted(expr);
+                    label_column(
+                        &mut column,
+                        reference_label(self.catalog.dialect(), expr, &scope).as_deref(),
+                    );
                     columns.push(column);
                 }
                 SelectItem::ExprWithAlias { expr, alias } => {
                     let ti = self.analyze_projected_expr(expr, &scope);
                     let mut column = AnalyzedColumn::from_type_info(quoted_sql_name(alias), ti);
                     column.quoted = alias.quote_style.is_some();
+                    label_column(&mut column, alias_label(self.catalog.dialect(), alias));
                     columns.push(column);
                 }
                 SelectItem::ExprWithAliases { expr, aliases } => {
@@ -622,6 +684,7 @@ impl<'a> Analyzer<'a> {
                             );
                             column.quoted = col.quoted;
                             column.origin.wildcard = Some((item_index, source.alias.clone()));
+                            label_column(&mut column, col.label.as_deref());
                             columns.push(column);
                         }
                     }
@@ -651,6 +714,7 @@ impl<'a> Analyzer<'a> {
                                 );
                                 column.quoted = col.quoted;
                                 column.origin.wildcard = Some((item_index, source.alias.clone()));
+                                label_column(&mut column, col.label.as_deref());
                                 columns.push(column);
                             }
                         }
@@ -1075,12 +1139,17 @@ impl<'a> Analyzer<'a> {
                     let name = expr_to_name(expr);
                     let mut column = AnalyzedColumn::from_type_info(name, ti);
                     column.quoted = expr_is_quoted(expr);
+                    label_column(
+                        &mut column,
+                        reference_label(self.catalog.dialect(), expr, scope).as_deref(),
+                    );
                     columns.push(column);
                 }
                 SelectItem::ExprWithAlias { expr, alias } => {
                     let ti = self.infer_expr_type(expr, scope);
                     let mut column = AnalyzedColumn::from_type_info(quoted_sql_name(alias), ti);
                     column.quoted = alias.quote_style.is_some();
+                    label_column(&mut column, alias_label(self.catalog.dialect(), alias));
                     columns.push(column);
                 }
                 SelectItem::ExprWithAliases { expr, aliases } => {

@@ -432,6 +432,8 @@ impl CatalogBuilder {
             views: AHashMap::new(),
             view_dependencies: AHashMap::new(),
             domain_columns: AHashMap::new(),
+            column_spellings: AHashMap::new(),
+            citext_schema: None,
             relation_names: AHashMap::new(),
             raw_column_types: AHashMap::new(),
             generated_column_kinds: AHashMap::new(),

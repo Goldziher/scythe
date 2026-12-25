@@ -25,6 +25,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- MySQL and MariaDB: `CAST(x AS SIGNED)` and `CAST(x AS UNSIGNED)` generate instead of failing (#461).
+- MySQL and MariaDB: a `COALESCE`, `IFNULL`, `IF`, `CASE`, `GREATEST`, `LEAST` or `UNION` that mixes signed and
+  unsigned integers is `decimal` on MariaDB, and on MySQL `int64`, or `decimal` where one side is
+  `BIGINT UNSIGNED`. `MIN`, `MAX` and choices among unsigned values only stay unsigned, and `DIV` is an integer
+  whatever its operands are (#461).
+- `rust-sqlx` on MySQL and MariaDB: `MIN`, `MAX` and `COALESCE` of unsigned columns, and nullable `TINYINT` columns,
+  compile (#461).
+- `go-database-sql`, `java-jdbc`, `java-r2dbc`, `kotlin-jdbc`, `kotlin-r2dbc`, `csharp-mysqlconnector`, `php-pdo`
+  and `php-amphp` on MySQL and MariaDB: `UNSIGNED` result columns have types that hold every value (Go `uint16` to
+  `uint64`; Java and Kotlin `int`, `long` and `BigInteger`; C# `ushort`, `uint` and `ulong`; PHP `string` for
+  `BIGINT UNSIGNED`). Field types change. Parameters keep their signed types (#461).
+- MySQL, MariaDB and SQLite: a column the database names in another case (`SELECT Name`, `AS Total`, or `*` over a
+  column declared with capitals) is aliased to the name the generated code reads (#461).
+- `SUM` of a `FLOAT` or `REAL` is `float64` on MySQL, MariaDB, SQLite, DuckDB and SQL Server (#461).
+- A window `SUM`, `AVG`, `MIN` or `MAX` is nullable when its argument is, when it has a `FILTER`, or when its frame
+  can leave out the current row. Over a named window (`OVER w`) it is always nullable (#461).
+- SQLite: `/` and `%` by anything but a non-zero literal are nullable, and `ifnull` and `iif` are known (#461).
+- A bare `citext` column is cast with the schema of `CREATE EXTENSION citext SCHEMA ...`. PostgreSQL still compares
+  case-sensitively while that schema is off the `search_path`, since it does not find the `citext` operators (#461).
 - PostgreSQL composite parameters compared with `=` or `= ANY(...)` are cast to their type, and lists are converted
   element by element; several drivers failed at runtime before. A composite whose fields are all NULL no longer
   disables its `@optional` filter.

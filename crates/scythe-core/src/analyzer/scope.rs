@@ -265,6 +265,7 @@ impl<'a> Analyzer<'a> {
                                 c.quoted,
                             )
                             .with_database_not_null(table.kind == RelationKind::Table && !c.nullable)
+                            .with_label(self.catalog.column_spelling(&table_name, &c.name))
                         })
                         .collect()
                 } else if let Some(function_args) = args
@@ -647,6 +648,7 @@ impl<'a> Analyzer<'a> {
                         c.quoted,
                     )
                     .with_database_not_null(table.kind == RelationKind::Table && !c.nullable)
+                    .with_label(self.catalog.column_spelling(table_name, &c.name))
                 })
                 .collect();
             let bare = table_name

@@ -37,8 +37,8 @@ fn is_plain_identifier(name: &str) -> bool {
 }
 
 /// The manifest's unsigned scalar for an unsigned integer column, where it declares one, else
-/// `neutral_type`. `rust-sqlx` does on MySQL, since it reads an `UNSIGNED` value into no signed
-/// type.
+/// `neutral_type`. The statically typed backends do on MySQL and MariaDB: their signed type of the
+/// same width cannot hold every value, and `rust-sqlx` reads an `UNSIGNED` value into no signed type.
 fn unsigned_scalar<'a>(column: &AnalyzedColumn, neutral_type: &'a str, manifest: &BackendManifest) -> &'a str {
     let unsigned = match neutral_type {
         "int16" => "uint16",
