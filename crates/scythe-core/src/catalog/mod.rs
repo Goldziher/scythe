@@ -14,7 +14,7 @@ use std::borrow::Cow;
 use ahash::{AHashMap, AHashSet};
 use sqlparser::ast::{
     AlterColumnOperation, AlterTableOperation, AlterTypeOperation, AlterView, AlterViewOperation, ArrayElemTypeDef,
-    ColumnOption, DataType, DropBehavior, Expr, GeneratedAs, ObjectName, ObjectType, Query, SelectInto, SetExpr,
+    ColumnOption, DataType, DropBehavior, Expr, GeneratedAs, Ident, ObjectName, ObjectType, Query, SelectInto, SetExpr,
     Statement, TableConstraint, UserDefinedTypeRepresentation,
 };
 use sqlparser::parser::Parser;
@@ -561,7 +561,18 @@ impl Catalog {
     /// `name` as SQL has to spell it, when the enum or composite behind it was
     /// declared with a quoted name that case folding would lose.
     pub(crate) fn quoted_type_name(&self, name: &str) -> Option<String> {
-        let quoted = lookup_qualified(&self.type_spellings, name, self.scope())?;
+        // ~keep Resolve among all types first: most have no recorded spelling, and searching the
+        // spellings directly would borrow another schema's.
+        let is_type = |key: &str| {
+            self.enums.contains_key(key) || self.composites.contains_key(key) || self.domains.contains_key(key)
+        };
+        let keys = self
+            .enums
+            .keys()
+            .chain(self.composites.keys())
+            .chain(self.domains.keys());
+        let key = resolve_key_among(keys, is_type, name, self.scope())?;
+        let quoted = self.type_spellings.get(&key)?;
         Some(match name.rsplit_once('.') {
             Some((schema, _)) => format!("{schema}.{quoted}"),
             None => quoted.clone(),
@@ -1878,19 +1889,7 @@ impl Catalog {
     ) -> Result<(), ScytheError> {
         let type_key = self.creation_key(&name)?;
 
-        let spelled = name.0.last().and_then(|part| part.as_ident()).filter(|ident| {
-            let folds = |ch: char| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_';
-            ident.quote_style.is_some() && !ident.value.chars().all(folds)
-        });
-        match spelled {
-            Some(ident) => {
-                let quoted = format!("\"{}\"", ident.value.replace('"', "\"\""));
-                self.type_spellings.insert(type_key.clone(), quoted);
-            }
-            None => {
-                self.type_spellings.remove(&type_key);
-            }
-        }
+        self.record_type_spelling(&type_key, name.0.last().and_then(|part| part.as_ident()));
 
         match repr {
             UserDefinedTypeRepresentation::Enum { labels } => {
@@ -1917,6 +1916,24 @@ impl Catalog {
         Ok(())
     }
 
+    // Keep the quoted form of the name `key` was declared or renamed with,
+    // when case folding would lose it.
+    fn record_type_spelling(&mut self, key: &str, name: Option<&Ident>) {
+        let spelled = name.filter(|ident| {
+            let folds = |ch: char| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_';
+            ident.quote_style.is_some() && !ident.value.chars().all(folds)
+        });
+        match spelled {
+            Some(ident) => {
+                let quoted = format!("\"{}\"", ident.value.replace('"', "\"\""));
+                self.type_spellings.insert(key.to_string(), quoted);
+            }
+            None => {
+                self.type_spellings.remove(key);
+            }
+        }
+    }
+
     fn process_alter_type(&mut self, name: ObjectName, operation: AlterTypeOperation) -> Result<(), ScytheError> {
         let type_key = object_name_to_key(&name);
         let scope = Scope::new(self.search_path.as_deref(), self.dialect);
@@ -1936,7 +1953,7 @@ impl Catalog {
                 }
             }
             AlterTypeOperation::Rename(rename) => {
-                self.rename_type(&type_key, &rename.new_name.value.to_lowercase());
+                self.rename_type(&type_key, &rename.new_name);
             }
         }
 
@@ -1947,14 +1964,16 @@ impl Catalog {
     // schema. The functions declared over it follow the rename, as do the
     // views that read it. Enums, composites and domains share one namespace, so
     // the name resolves once; a domain is left as it is.
-    fn rename_type(&mut self, name: &str, new_name: &str) {
+    fn rename_type(&mut self, name: &str, new_name: &Ident) {
         let Some(old_key) = self.resolve_type(name) else {
             return;
         };
         if !self.enums.contains_key(&old_key) && !self.composites.contains_key(&old_key) {
             return;
         }
-        let new_key = renamed_key(&old_key, new_name);
+        let new_key = renamed_key(&old_key, &new_name.value.to_lowercase());
+        self.type_spellings.remove(&old_key);
+        self.record_type_spelling(&new_key, Some(new_name));
         self.rename_type_in_functions(&old_key, &new_key);
         if let Some(enum_type) = self.enums.remove(&old_key) {
             self.enums.insert(new_key.clone(), enum_type);
