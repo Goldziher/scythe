@@ -595,7 +595,7 @@ final class Queries {
      */
     public static function listUserIdsByStatuses(\PDO $pdo, array $statuses): \Generator {
         $stmt = $pdo->prepare('SELECT id FROM users WHERE status = ANY(:p1) ORDER BY id');
-        $stmt->execute(["p1" => PgArrayLiteral::encode(array_map(static fn ($v) => $v?->value, $statuses))]);
+        $stmt->execute(["p1" => PgArrayLiteral::encode(array_map(static fn ($v) => $v->value, $statuses))]);
         while ($row = $stmt->fetch(\PDO::FETCH_ASSOC)) {
             yield ListUserIdsByStatusesRow::fromRow($row);
         }
@@ -657,7 +657,7 @@ final class Queries {
      */
     public static function encodeStatusList(\PDO $pdo, array $p1): EncodeStatusListRow {
         $stmt = $pdo->prepare('SELECT to_jsonb(:p1::user_status[])::text AS encoded');
-        $stmt->execute(["p1" => PgArrayLiteral::encode(array_map(static fn ($v) => $v?->value, $p1))]);
+        $stmt->execute(["p1" => PgArrayLiteral::encode(array_map(static fn ($v) => $v->value, $p1))]);
         $row = $stmt->fetch(\PDO::FETCH_ASSOC);
         if ($row === false) {
             throw new RecordNotFoundException('encodeStatusList: no row found');
