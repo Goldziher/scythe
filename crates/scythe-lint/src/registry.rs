@@ -119,6 +119,160 @@ impl RuleRegistry {
     }
 }
 
+/// A `[lint.rules]` key that names no rule scythe can configure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownRuleId {
+    pub id: String,
+    pub problem: UnknownRuleProblem,
+}
+
+/// Why a `[lint.rules]` key is not honoured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnknownRuleProblem {
+    /// `SC-ALLOW01` / `SC-ALLOW02`: real findings, but their severity is fixed, and `@allow`
+    /// cannot name them.
+    FixedSeverity {
+        severity: &'static str,
+        remedy: &'static str,
+    },
+    /// An `SC-INS*` check: its severity is set under `[inspect.severity_overrides]`.
+    InspectRule,
+    /// An `SC-VER*`, `SC-CLUSTER*` or `SC-AUDIT00` finding, whose severity nothing configures.
+    NotConfigurable,
+    /// No such rule; `suggestion` is the closest known id, when one is near.
+    Unknown { suggestion: Option<String> },
+}
+
+impl std::fmt::Display for UnknownRuleId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.problem {
+            UnknownRuleProblem::FixedSeverity { severity, remedy } => write!(
+                f,
+                "\"{}\" has no effect: its severity is fixed ({severity}) and cannot be configured; \
+                 {remedy} instead",
+                self.id
+            ),
+            UnknownRuleProblem::InspectRule => write!(
+                f,
+                "\"{}\" has no effect here: set an inspect check's severity under `[inspect.severity_overrides]`",
+                self.id
+            ),
+            UnknownRuleProblem::NotConfigurable => write!(
+                f,
+                "\"{}\" has no effect: its severity is fixed and cannot be configured",
+                self.id
+            ),
+            UnknownRuleProblem::Unknown { suggestion: Some(s) } => {
+                write!(f, "unknown rule id \"{}\", did you mean \"{s}\"?", self.id)
+            }
+            UnknownRuleProblem::Unknown { suggestion: None } => {
+                write!(f, "unknown rule id \"{}\"; the entry is ignored", self.id)
+            }
+        }
+    }
+}
+
+/// The ids of `config`'s `[lint.rules]` that name no rule in any scythe registry
+/// ([`default_registry`], [`provenance_registry`], [`parse_registry`], [`drift_registry`]) and are
+/// not in `extra_known` (user-defined `[[audit.rule]]` ids), sorted by id.
+pub fn unknown_rule_ids(config: &LintConfig, extra_known: &[String]) -> Vec<UnknownRuleId> {
+    let registries = [
+        default_registry(),
+        provenance_registry(),
+        parse_registry(),
+        drift_registry(),
+    ];
+    let mut known: Vec<&str> = registries
+        .iter()
+        .flat_map(|registry| registry.rules.iter().map(|rule| rule.id()))
+        .collect();
+    known.extend(extra_known.iter().map(String::as_str));
+
+    let mut unknown: Vec<UnknownRuleId> = config
+        .rules
+        .keys()
+        .filter(|id| !known.contains(&id.as_str()))
+        .map(|id| {
+            let problem = match id.as_str() {
+                crate::allow::INVALID_ALLOW_RULE_ID => UnknownRuleProblem::FixedSeverity {
+                    severity: "error",
+                    remedy: "correct the malformed annotation",
+                },
+                crate::allow::UNUSED_ALLOW_RULE_ID => UnknownRuleProblem::FixedSeverity {
+                    severity: "warn",
+                    remedy: "remove the unused annotation",
+                },
+                _ if is_numbered(id, "SC-INS", 1..=27) || is_numbered(id, "SC-INS-MY", 1..=4) => {
+                    UnknownRuleProblem::InspectRule
+                }
+                _ if is_numbered(id, "SC-VER", 1..=5) || is_numbered(id, "SC-CLUSTER", 1..=4) || id == "SC-AUDIT00" => {
+                    UnknownRuleProblem::NotConfigurable
+                }
+                _ => UnknownRuleProblem::Unknown {
+                    // No inspect id is in `known`, so the nearest one would be an unrelated rule.
+                    suggestion: suggest(id, &known).filter(|_| !id.starts_with("SC-INS")),
+                },
+            };
+            UnknownRuleId {
+                id: id.clone(),
+                problem,
+            }
+        })
+        .collect();
+    unknown.sort_by(|a, b| a.id.cmp(&b.id));
+    unknown
+}
+
+/// Whether `id` is `prefix` followed by a two-digit number in `range`.
+fn is_numbered(id: &str, prefix: &str, range: std::ops::RangeInclusive<u8>) -> bool {
+    id.strip_prefix(prefix)
+        .filter(|digits| digits.len() == 2 && digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|digits| digits.parse().ok())
+        .is_some_and(|number| range.contains(&number))
+}
+
+/// An id's family: `SC-SEC` for `sc-sec03`.
+fn family(id: &str) -> String {
+    id.trim_end_matches(|c: char| c.is_ascii_digit()).to_uppercase()
+}
+
+/// The closest known id. An id of a known family is only matched within it, so a hint never
+/// points at an unrelated rule.
+fn suggest(id: &str, known: &[&str]) -> Option<String> {
+    let same_family: Vec<&str> = known
+        .iter()
+        .copied()
+        .filter(|other| family(other) == family(id))
+        .collect();
+    closest(id, if same_family.is_empty() { known } else { &same_family })
+}
+
+/// The candidate nearest to `id` by edit distance, when it is within a third of the id's length
+/// (at least two edits).
+fn closest(id: &str, candidates: &[&str]) -> Option<String> {
+    let limit = (id.chars().count() / 3).max(2);
+    candidates
+        .iter()
+        .map(|candidate| (edit_distance(&id.to_lowercase(), &candidate.to_lowercase()), *candidate))
+        .filter(|(distance, _)| *distance <= limit)
+        .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)))
+        .map(|(_, candidate)| candidate.to_string())
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut current = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let substitution = previous[j] + usize::from(ca != *cb);
+            current.push(substitution.min(previous[j + 1] + 1).min(current[j] + 1));
+        }
+        previous = current;
+    }
+    previous[b.len()]
+}
+
 pub fn default_registry() -> RuleRegistry {
     let mut reg = RuleRegistry::new();
 
@@ -293,6 +447,47 @@ pub fn drift_registry() -> RuleRegistry {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_real_id_outside_the_registries_is_explained_and_never_redirected() {
+        let ids = [
+            "SC-INS01",
+            "SC-INS27",
+            "SC-INS-MY01",
+            "SC-INS-MY04",
+            "SC-VER01",
+            "SC-VER05",
+            "SC-CLUSTER04",
+            "SC-AUDIT00",
+        ];
+        for id in ids {
+            let mut config = crate::types::LintConfig::default();
+            config.rules.insert(id.to_string(), crate::types::Severity::Off);
+            let found = super::unknown_rule_ids(&config, &[]);
+            let problem = &found[0].problem;
+            assert!(
+                !matches!(problem, super::UnknownRuleProblem::Unknown { .. }),
+                "{id}: {problem:?}"
+            );
+            assert!(!found[0].to_string().contains("did you mean"), "{id}: {}", found[0]);
+        }
+    }
+
+    #[test]
+    fn a_nonexistent_inspect_id_is_unknown_without_a_suggestion() {
+        for id in ["SC-INS00", "SC-INS28", "SC-INS99", "SC-INS-MY00", "SC-INS-MY05"] {
+            let mut config = LintConfig::default();
+            config.rules.insert(id.to_string(), Severity::Off);
+
+            let found = unknown_rule_ids(&config, &[]);
+
+            assert_eq!(
+                found[0].problem,
+                UnknownRuleProblem::Unknown { suggestion: None },
+                "{id}"
+            );
+        }
+    }
+
     use super::*;
     use crate::types::LintConfig;
 
@@ -652,6 +847,67 @@ mod tests {
         reg.apply_config(&config);
 
         assert!(reg.active_rules().is_empty());
+    }
+
+    #[test]
+    fn unknown_rule_ids_classifies_each_entry_and_sorts_by_id() {
+        let mut config = LintConfig::default();
+        for id in ["SC-S01", "SC-ALLOW02", "SC-S1", "SC-ALLOW01", "ZZZ-NOPE-NOPE", "USER-1"] {
+            config.rules.insert(id.to_string(), Severity::Off);
+        }
+
+        let unknown = unknown_rule_ids(&config, &["USER-1".to_string()]);
+
+        let summary: Vec<(&str, &UnknownRuleProblem)> = unknown.iter().map(|u| (u.id.as_str(), &u.problem)).collect();
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    "SC-ALLOW01",
+                    &UnknownRuleProblem::FixedSeverity {
+                        severity: "error",
+                        remedy: "correct the malformed annotation"
+                    }
+                ),
+                (
+                    "SC-ALLOW02",
+                    &UnknownRuleProblem::FixedSeverity {
+                        severity: "warn",
+                        remedy: "remove the unused annotation"
+                    }
+                ),
+                (
+                    "SC-S1",
+                    &UnknownRuleProblem::Unknown {
+                        suggestion: Some("SC-S01".to_string())
+                    }
+                ),
+                ("ZZZ-NOPE-NOPE", &UnknownRuleProblem::Unknown { suggestion: None }),
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_rule_ids_suggests_case_insensitively_and_not_for_an_empty_id() {
+        let mut config = LintConfig::default();
+        config.rules.insert("sc-s01".to_string(), Severity::Off);
+        config.rules.insert(String::new(), Severity::Off);
+
+        let unknown = unknown_rule_ids(&config, &[]);
+
+        let summary: Vec<(&str, &UnknownRuleProblem)> = unknown.iter().map(|u| (u.id.as_str(), &u.problem)).collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("", &UnknownRuleProblem::Unknown { suggestion: None }),
+                (
+                    "sc-s01",
+                    &UnknownRuleProblem::Unknown {
+                        suggestion: Some("SC-S01".to_string())
+                    }
+                ),
+            ]
+        );
     }
 
     #[test]
