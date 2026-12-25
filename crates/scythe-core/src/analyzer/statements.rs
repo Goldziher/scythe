@@ -4,6 +4,7 @@ use crate::catalog::Catalog;
 use crate::dialect::SqlDialect;
 use crate::errors::{ErrorCode, ScytheError};
 
+use super::expressions::shared_internal_type;
 use super::helpers::*;
 use super::params::filtering_placeholders;
 use super::placeholders::{expr_has_placeholder, expr_numbered_placeholders};
@@ -17,6 +18,14 @@ const EXCLUDED_ALIAS: &str = "excluded";
 /// whole-row reference PostgreSQL allows as a value (`SET payload = s FROM users s`).
 /// A source's alias (the table's own name when it has none) is the only name
 /// it answers to: `UPDATE users u SET bio = users` names no relation.
+/// The internal type a set operation's column takes from its two arms.
+fn union_internal_type(left: &AnalyzedColumn, right: &AnalyzedColumn) -> Option<String> {
+    let arms = [left, right].map(|column| {
+        TypeInfo::new(column.neutral_type.clone(), column.nullable).with_sql_type(Some(column.sql_type.clone()))
+    });
+    shared_internal_type(&arms)
+}
+
 fn names_whole_row_source(expr: &Expr, scope: &Scope) -> bool {
     let Expr::Identifier(ident) = expr else {
         return false;
@@ -415,7 +424,9 @@ impl<'a> Analyzer<'a> {
                             // kinds (CLOB/NCLOB/BLOB/BFILE) that need non-default handling.
                             // Only fall back to the widened neutral type when the sides
                             // genuinely disagree on the source type.
-                            let mut sql_type = if lc.sql_type == right_cols[i].sql_type {
+                            let mut sql_type = if let Some(internal) = union_internal_type(lc, &right_cols[i]) {
+                                internal
+                            } else if lc.sql_type == right_cols[i].sql_type {
                                 lc.sql_type.clone()
                             } else {
                                 widened_type.clone()

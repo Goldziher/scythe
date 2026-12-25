@@ -17,7 +17,7 @@ use scythe_core::analyzer::{AnalyzedColumn, AnalyzedParam};
 use scythe_core::errors::{ErrorCode, ScytheError};
 
 /// The internal types and the cast that gives each a type every driver reads.
-const SYSTEM_TYPES: [(&str, &str); 22] = [
+const SYSTEM_TYPES: [(&str, &str); 35] = [
     ("oid", "::bigint"),
     ("xid", "::text::bigint"),
     ("xid8", "::text::bigint"),
@@ -40,6 +40,19 @@ const SYSTEM_TYPES: [(&str, &str); 22] = [
     ("oid[]", "::bigint[]"),
     ("oidvector", "::oid[]::bigint[]"),
     ("int2vector", "::int2[]"),
+    ("regclass[]", "::bigint[]"),
+    ("regproc[]", "::bigint[]"),
+    ("regprocedure[]", "::bigint[]"),
+    ("regoper[]", "::bigint[]"),
+    ("regoperator[]", "::bigint[]"),
+    ("regtype[]", "::bigint[]"),
+    ("regnamespace[]", "::bigint[]"),
+    ("regrole[]", "::bigint[]"),
+    ("regcollation[]", "::bigint[]"),
+    ("xid[]", "::text[]::bigint[]"),
+    ("xid8[]", "::text[]::bigint[]"),
+    ("cid[]", "::text[]::bigint[]"),
+    ("tid[]", "::text[]"),
 ];
 
 /// The backends known to return the neutral type of an internal type (an

@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use sqlparser::ast::{DataType, Expr, Ident, Statement, Visit, Visitor};
 use sqlparser::tokenizer::Span;
 
@@ -185,8 +185,11 @@ pub(super) fn reject_numbered_placeholders_as_identifiers(
     .in_query(query_name))
 }
 
+#[derive(Default)]
 struct CastPlaceholderCollector {
     casts: Vec<(i64, DataType)>,
+    seen: AHashSet<i64>,
+    uncast_first: AHashSet<i64>,
 }
 
 impl Visitor for CastPlaceholderCollector {
@@ -199,7 +202,15 @@ impl Visitor for CastPlaceholderCollector {
             && let Expr::Value(value) = strip_nesting(inner)
             && let Some(position) = value_is_placeholder(value).and_then(parse_placeholder)
         {
+            self.seen.insert(position);
             self.casts.push((position, data_type.clone()));
+        }
+        // The operand of a cast is visited after the cast, which has already marked it seen.
+        if let Expr::Value(value) = expr
+            && let Some(position) = value_is_placeholder(value).and_then(parse_placeholder)
+            && self.seen.insert(position)
+        {
+            self.uncast_first.insert(position);
         }
         ControlFlow::Continue(())
     }
@@ -208,9 +219,23 @@ impl Visitor for CastPlaceholderCollector {
 /// Every `$N` placeholder that is the direct operand of an explicit cast
 /// (`$1::int`, `CAST($1 AS int)`), with the cast's target type.
 pub(super) fn cast_placeholders(stmt: &Statement) -> Vec<(i64, DataType)> {
-    let mut collector = CastPlaceholderCollector { casts: Vec::new() };
+    let mut collector = CastPlaceholderCollector::default();
     let _ = stmt.visit(&mut collector);
     collector.casts
+}
+
+/// [`cast_placeholders`] in the order PostgreSQL analyzes the statement, and the placeholders
+/// whose first use in that order is not a cast.
+pub(super) fn casts_in_analysis_order(stmt: &Statement) -> (Vec<(i64, DataType)>, AHashSet<i64>) {
+    let mut collector = CastPlaceholderCollector::default();
+    // PostgreSQL analyzes an `UPDATE`'s `WHERE` before its `SET`.
+    if let Statement::Update(update) = stmt
+        && let Some(selection) = &update.selection
+    {
+        let _ = selection.visit(&mut collector);
+    }
+    let _ = stmt.visit(&mut collector);
+    (collector.casts, collector.uncast_first)
 }
 
 /// Every `$N` placeholder inside `expr`, by number, with the type of a cast
@@ -220,7 +245,7 @@ pub(super) fn expr_numbered_placeholders(expr: &Expr) -> Vec<(i64, Option<DataTy
         found: StatementPlaceholders::default(),
     };
     let _ = expr.visit(&mut found);
-    let mut casts = CastPlaceholderCollector { casts: Vec::new() };
+    let mut casts = CastPlaceholderCollector::default();
     let _ = expr.visit(&mut casts);
     found
         .found
