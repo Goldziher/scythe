@@ -102,6 +102,7 @@ pub fn run_lint(opts: RunLintOpts) -> Result<(), Box<dyn std::error::Error>> {
     let format = Format::parse_arg(&format)?;
 
     let has_config = Path::new(config_path).exists();
+    super::shared::report_unknown_lint_rule_ids("lint", config_path, false)?;
 
     let violations = if !files.is_empty() {
         let config_dialect = if has_config {
