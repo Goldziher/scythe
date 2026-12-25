@@ -24,6 +24,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/integration.yml"
+      - ".github/maven-central-mirror/**"
   pull_request:
     branches: [main]
     paths:
@@ -37,6 +38,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/integration.yml"
+      - ".github/maven-central-mirror/**"
   workflow_dispatch:
 
 concurrency:
@@ -72,6 +74,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+      - name: Resolve JVM dependencies through a Maven Central mirror
+        run: bash .github/maven-central-mirror/install.sh
 
       - name: Run PG schema migration
         run: PGPASSWORD=scythe psql -h localhost -U scythe -d scythe_test -f integration_tests/sql/pg/schema.sql
@@ -370,6 +374,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+      - name: Resolve JVM dependencies through a Maven Central mirror
+        run: bash .github/maven-central-mirror/install.sh
 
       - name: Run MySQL schema migration
         run: mysql -h 127.0.0.1 -u scythe -pscythe scythe_test < integration_tests/sql/mysql/schema.sql
@@ -526,6 +532,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+      - name: Resolve JVM dependencies through a Maven Central mirror
+        run: bash .github/maven-central-mirror/install.sh
 
       - name: Run MariaDB schema migration
         run: mysql -h 127.0.0.1 -u scythe -pscythe scythe_test < integration_tests/sql/mariadb/schema.sql
@@ -677,6 +685,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+      - name: Resolve JVM dependencies through a Maven Central mirror
+        run: bash .github/maven-central-mirror/install.sh
 
       - name: Run Oracle schema migration
         run: |
@@ -824,6 +834,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+      - name: Resolve JVM dependencies through a Maven Central mirror
+        run: bash .github/maven-central-mirror/install.sh
 
       - name: Install sqlcmd
         run: |
@@ -987,6 +999,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+      - name: Resolve JVM dependencies through a Maven Central mirror
+        run: bash .github/maven-central-mirror/install.sh
 
       # ~keep The CI profile (mise.ci.toml) locks the language lines these projects target.
       - uses: xberg-io/actions/setup-mise@v1
@@ -1046,6 +1060,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+      - name: Resolve JVM dependencies through a Maven Central mirror
+        run: bash .github/maven-central-mirror/install.sh
 
       - uses: dtolnay/rust-toolchain@v1
         with:
@@ -1203,6 +1219,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+      - name: Resolve JVM dependencies through a Maven Central mirror
+        run: bash .github/maven-central-mirror/install.sh
 
       - name: Run Redshift PG-compat schema migration
         run: PGPASSWORD=scythe psql -h localhost -U scythe -d scythe_redshift_test -f integration_tests/sql/redshift/schema_pg_compat.sql
@@ -1342,6 +1360,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+      - name: Resolve JVM dependencies through a Maven Central mirror
+        run: bash .github/maven-central-mirror/install.sh
 
       # ~keep The CI profile (mise.ci.toml) locks the language lines these projects target.
       - uses: xberg-io/actions/setup-mise@v1
