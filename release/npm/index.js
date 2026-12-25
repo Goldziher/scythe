@@ -6,7 +6,7 @@
 //
 // 1. SCYTHE_BINARY. An explicit path always wins; it is the documented escape
 //    hatch for a binary the user manages themselves.
-// 2. The platform package. Each of the five packages listed under
+// 2. The platform package. Each of the four packages listed under
 //    `optionalDependencies` ships the full release archive contents (the
 //    binary, the parser helpers, the manifest and the notices), and npm
 //    installs only the one whose `os`/`cpu`/`libc` match the host. No network
@@ -23,6 +23,7 @@ const os = require("node:os");
 const path = require("node:path");
 
 const { cachedBinaryPath, isUsableCachedBinary } = require("./lib/cache");
+const { INTEL_MAC_UNSUPPORTED } = require("./lib/platform");
 const { binaryReleaseVersion } = require("./lib/version");
 const pkg = require("./package.json");
 const binaryVersion = binaryReleaseVersion(pkg);
@@ -31,7 +32,6 @@ const binaryVersion = binaryReleaseVersion(pkg);
 // binaries are glibc-linked and fail to start on musl.
 const PLATFORM_PACKAGES = [
   { pkg: "scythe-cli-darwin-arm64", platform: "darwin", arch: "arm64", libc: null },
-  { pkg: "scythe-cli-darwin-x64", platform: "darwin", arch: "x64", libc: null },
   { pkg: "scythe-cli-linux-arm64-gnu", platform: "linux", arch: "arm64", libc: "glibc" },
   { pkg: "scythe-cli-linux-x64-gnu", platform: "linux", arch: "x64", libc: "glibc" },
   { pkg: "scythe-cli-windows-x64", platform: "win32", arch: "x64", libc: null },
@@ -133,6 +133,9 @@ function resolveBinaryPath(options = {}) {
 function missingBinaryMessage(options = {}) {
   const platform = options.platform ?? process.platform;
   const arch = options.arch ?? process.arch;
+  if (platform === "darwin" && arch === "x64") {
+    return `${INTEL_MAC_UNSUPPORTED}\nAlready have a binary? Point SCYTHE_BINARY at it.`;
+  }
   const libc = options.libc ?? detectLibc(platform, options.report);
   const host = `${platform}/${arch}${libc ? ` (${libc})` : ""}`;
   const expected = candidatePackages({ ...options, platform, arch, libc });

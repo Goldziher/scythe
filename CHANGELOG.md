@@ -24,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for window aggregates, SQLite divisions and PostgreSQL `oid` and `reg*`. Parameter names, optionality, signatures,
   declaration order and embedded SQL can change too.
 - `rust-sqlx` no longer checks SQLite column types, or MariaDB `RETURNING` rows, at compile time.
+- No Intel macOS (`x86_64-apple-darwin`) binary is published any more: there is no release archive, no
+  `scythe-cli-darwin-x64` npm package and no `macosx_*_x86_64` wheel, the Homebrew formula requires Apple silicon and
+  the GitHub Action fails on Intel macOS runners. Build from source with `cargo install scythe-cli`.
 
 Regenerate after upgrading; `scythe generate --check` lists the stale files.
 

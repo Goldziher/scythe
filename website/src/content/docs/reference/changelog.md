@@ -18,6 +18,7 @@ For the latest changes, see the [CHANGELOG.md](https://github.com/Goldziher/scyt
 - `generate --strict` fails on an unknown `[lint.rules]` id, SC-SEC11 reports more statements and `scythe migrate` on MySQL and MariaDB refuses an open empty transaction.
 - Generated types, parameter names, signatures and SQL change. Regenerate after upgrading.
 - `rust-sqlx` no longer checks SQLite column types, or MariaDB `RETURNING` rows, at compile time.
+- No Intel macOS binary is published any more (release archive, npm package, wheel, Homebrew, GitHub Action). Use `cargo install scythe-cli` there.
 
 ### Added
 

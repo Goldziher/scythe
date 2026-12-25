@@ -17,7 +17,6 @@ scythe --version
    | Platform | Wheel tag |
    | --- | --- |
    | macOS (Apple silicon) | `macosx_11_0_arm64` |
-   | macOS (Intel) | `macosx_10_12_x86_64` |
    | Linux arm64 (glibc 2.28+) | `manylinux_2_28_aarch64` |
    | Linux x64 (glibc 2.28+) | `manylinux_2_28_x86_64` |
    | Windows x64 | `win_amd64` |
@@ -36,7 +35,7 @@ fallback works under read-only installs, containers, and `pip install --user`.
 ## Supported platforms
 
 - Linux x64 / arm64 (glibc only -- musl/Alpine is not supported; use `cargo install scythe-cli`)
-- macOS x64 / arm64
+- macOS arm64 (Apple silicon). Intel Macs have no prebuilt binary since 0.23.0; use `cargo install scythe-cli`
 - Windows x64 (Windows on ARM64 falls back to the x64 binary via emulation)
 
 ## Environment variables

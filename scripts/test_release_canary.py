@@ -15,7 +15,7 @@ SPEC.loader.exec_module(release_canary)
 class ReleaseCanaryTests(unittest.TestCase):
     def test_repository_configuration_covers_the_release_matrix(self) -> None:
         targets = release_canary.validate(release_canary.load_config())
-        self.assertEqual(5, len(targets))
+        self.assertEqual(4, len(targets))
 
     def test_rejects_a_maximum_below_the_observed_size(self) -> None:
         config = copy.deepcopy(release_canary.load_config())

@@ -6,19 +6,22 @@
  * Release assets published by the release workflow:
  *   scythe-x86_64-unknown-linux-gnu.tar.gz
  *   scythe-aarch64-unknown-linux-gnu.tar.gz
- *   scythe-x86_64-apple-darwin.tar.gz
  *   scythe-aarch64-apple-darwin.tar.gz
  *   scythe-x86_64-pc-windows-msvc.zip
- * There is no musl target and no aarch64 Windows asset.
+ * There is no musl, Intel macOS or aarch64 Windows asset.
  */
 
 const TRIPLES = {
   "linux-x64": "x86_64-unknown-linux-gnu",
   "linux-arm64": "aarch64-unknown-linux-gnu",
-  "darwin-x64": "x86_64-apple-darwin",
   "darwin-arm64": "aarch64-apple-darwin",
   "win32-x64": "x86_64-pc-windows-msvc",
 };
+
+const INTEL_MAC_UNSUPPORTED =
+  "scythe-cli: no prebuilt binary is published for Intel macOS (darwin/x64) since 0.23.0. " +
+  'Install scythe with "cargo install scythe-cli" instead. On Apple silicon, use an arm64 Node.js ' +
+  "rather than one running under Rosetta.";
 
 /**
  * Detects whether the current Linux process is running against musl libc
@@ -57,6 +60,10 @@ function resolveTarget({ platform, arch, isMusl, warn }) {
     );
   }
 
+  if (platform === "darwin" && arch === "x64") {
+    throw new Error(INTEL_MAC_UNSUPPORTED);
+  }
+
   if (platform === "win32" && arch === "arm64") {
     warnFn(
       "scythe-cli: no native Windows ARM64 build is published; falling back to the " +
@@ -80,4 +87,4 @@ function resolveTarget({ platform, arch, isMusl, warn }) {
   return { target, archiveExt, binaryName };
 }
 
-module.exports = { resolveTarget, isMuslLinux, TRIPLES };
+module.exports = { resolveTarget, isMuslLinux, INTEL_MAC_UNSUPPORTED, TRIPLES };

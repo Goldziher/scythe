@@ -27,8 +27,9 @@ pnpm add --save-dev scythe-cli
 pnpm exec scythe --version
 ```
 
-Supports Linux (x64/arm64, glibc 2.28 or newer), macOS (x64/arm64), and Windows (x64, with x64 emulation on ARM64).
-Hosts without a platform package (musl Linux, Windows arm64) fall back to a verified download. See the
+Supports Linux (x64/arm64, glibc 2.28 or newer), macOS (Apple silicon), and Windows (x64, with x64 emulation on ARM64).
+Hosts without a platform package (musl Linux, Windows arm64) fall back to a verified download.
+Intel Macs have no prebuilt binary since 0.23.0; use `cargo install scythe-cli` there. See the
 [scythe-cli README](https://github.com/Goldziher/scythe/tree/main/release/npm) for supported environment variables
 (proxy configuration, `SCYTHE_BINARY`, `SCYTHE_CACHE_DIR`).
 
@@ -44,13 +45,14 @@ so nothing is downloaded. On a host with no matching wheel pip picks the pure-Py
 the release binary (and verifies its checksum) on the first invocation and caches it. See the
 [scythe-sql README](https://github.com/Goldziher/scythe/tree/main/release/pypi) for supported environment variables.
 
-## Homebrew (macOS/Linux)
+## Homebrew (macOS)
 
 ```bash
 brew install Goldziher/tap/scythe
 ```
 
-Pre-built binaries are available for macOS (arm64, x86_64) and Linux (x86_64, arm64). No Rust toolchain needed.
+The formula installs the pre-built Apple silicon binary; no Rust toolchain needed. On an Intel Mac it refuses to
+install, so use `cargo install scythe-cli` there.
 
 ## From Source
 
@@ -92,7 +94,7 @@ The `version` input accepts `0.20.1` or `v0.20.1`; omit it or pass `latest` to r
 release. Set `github-token` only when the default workflow token cannot read release metadata.
 
 Every download is checked against the release's SHA-256 checksum file before installation. The
-action supports native x64 and ARM64 Linux and macOS runners. Windows x64 and ARM64 runners install
+action supports native x64 and ARM64 Linux runners and ARM64 macOS runners; Intel macOS runners fail with an error. Windows x64 and ARM64 runners install
 the x64 Windows binary; Windows ARM64 therefore requires x64 emulation.
 
 The step exposes these outputs:
@@ -107,7 +109,7 @@ Reference them through the step id, for example `${{ steps.scythe.outputs.versio
 
 ## Prebuilt archives
 
-Every release publishes five archives plus `scythe_<version>_checksums.txt`, which lists the SHA-256
+Every release publishes four archives plus `scythe_<version>_checksums.txt`, which lists the SHA-256
 of each one. `cargo binstall`, the npm package, the PyPI package and the GitHub Action all install
 from these assets.
 
@@ -115,19 +117,18 @@ from these assets.
 | --- | --- |
 | `scythe-x86_64-unknown-linux-gnu.tar.gz` | Linux x64, glibc 2.28 or newer |
 | `scythe-aarch64-unknown-linux-gnu.tar.gz` | Linux arm64, glibc 2.28 or newer |
-| `scythe-x86_64-apple-darwin.tar.gz` | macOS x64 |
 | `scythe-aarch64-apple-darwin.tar.gz` | macOS Apple silicon |
 | `scythe-x86_64-pc-windows-msvc.zip` | Windows x64 |
 
-Each archive is built natively on its own runner for its own target. There are no musl, 32-bit or
-Windows ARM64 builds; Windows ARM64 runs the x64 zip under emulation.
+Each archive is built natively on its own runner for its own target. There are no musl, 32-bit, Intel
+macOS or Windows ARM64 builds (on an Intel Mac, use `cargo install scythe-cli`); Windows ARM64 runs the x64 zip under emulation.
 
 ```bash
 version=0.20.1
 base="https://github.com/Goldziher/scythe/releases/download/v${version}"
 curl -fsSLO "${base}/scythe-x86_64-unknown-linux-gnu.tar.gz"
 curl -fsSLO "${base}/scythe_${version}_checksums.txt"
-# --ignore-missing: the checksum file covers all five archives, only one was downloaded
+# --ignore-missing: the checksum file covers all four archives, only one was downloaded
 sha256sum --check --ignore-missing "scythe_${version}_checksums.txt"
 tar -xzf scythe-x86_64-unknown-linux-gnu.tar.gz
 ./scythe --version

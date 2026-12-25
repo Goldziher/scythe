@@ -39,13 +39,7 @@ function fakePlatformPackage(t, pkgName, { withBinary = true } = {}) {
 test("the platform package names are the unscoped published names", () => {
   assert.deepEqual(
     PLATFORM_PACKAGES.map((entry) => entry.pkg),
-    [
-      "scythe-cli-darwin-arm64",
-      "scythe-cli-darwin-x64",
-      "scythe-cli-linux-arm64-gnu",
-      "scythe-cli-linux-x64-gnu",
-      "scythe-cli-windows-x64",
-    ],
+    ["scythe-cli-darwin-arm64", "scythe-cli-linux-arm64-gnu", "scythe-cli-linux-x64-gnu", "scythe-cli-windows-x64"],
   );
 });
 
@@ -61,7 +55,7 @@ test("selectPlatformPackages picks exactly the matching host", () => {
 });
 
 test("candidatePackages resolves the host without touching the require cache", () => {
-  assert.deepEqual(candidatePackages({ platform: "darwin", arch: "x64", libc: null }), ["scythe-cli-darwin-x64"]);
+  assert.deepEqual(candidatePackages({ platform: "darwin", arch: "x64", libc: null }), []);
 });
 
 test("detectLibc reports musl only when the report shows no glibc", () => {
@@ -155,11 +149,11 @@ test("resolveBinaryPath prefers SCYTHE_BINARY over every other source", () => {
 });
 
 test("resolveBinaryPath prefers the platform package over the download cache", (t) => {
-  const packageJson = fakePlatformPackage(t, "scythe-cli-darwin-x64");
+  const packageJson = fakePlatformPackage(t, "scythe-cli-darwin-arm64");
 
   const resolved = resolveBinaryPath({
     platform: "darwin",
-    arch: "x64",
+    arch: "arm64",
     libc: null,
     env: { SCYTHE_CACHE_DIR: tempDir(t) },
     resolvePackageJson: () => packageJson,
@@ -237,4 +231,11 @@ test("missingBinaryMessage reports an uncovered host without inventing a package
   const message = missingBinaryMessage({ platform: "linux", arch: "x64", libc: "musl" });
 
   assert.match(message, /No platform package is published for linux\/x64 \(musl\)/u);
+});
+
+test("missingBinaryMessage points an Intel Mac at cargo", () => {
+  const message = missingBinaryMessage({ platform: "darwin", arch: "x64" });
+
+  assert.match(message, /Intel macOS/u);
+  assert.match(message, /cargo install scythe-cli/u);
 });

@@ -1,11 +1,11 @@
 # Release checks
 
 `duckdb-binary-sizes.json` is the source of truth for the release matrix and for the release-binary size ratchet.
-It lists the five triples the publish workflow builds, plus, per target, the pre-DuckDB baseline, the first observed
+It lists the four triples the publish workflow builds, plus, per target, the pre-DuckDB baseline, the first observed
 bundled-DuckDB size and a maximum with roughly 6–11% headroom over that observation.
 
 Each triple is built natively on its own runner (Linux in a manylinux_2_28 container so the glibc floor stays at 2.28,
-macOS on `macos-26` and `macos-26-intel`, Windows on `windows-2022` with MSVC). There is no cross-compilation step:
+macOS (Apple silicon only) on `macos-26`, Windows on `windows-2022` with MSVC). There is no cross-compilation step:
 an archive that cannot be produced on its own platform is a bug in the pipeline, not something a cross-toolchain should
 paper over.
 
@@ -23,9 +23,9 @@ Windows does not provide. The script fails rather than producing a partial archi
 
 The npm and PyPI packages do not download the binary on install or first run on a supported host. Each release
 publishes one platform package per target containing the FULL archive: the npm packages
-`scythe-cli-{darwin-arm64,darwin-x64,linux-arm64-gnu,linux-x64-gnu,win32-x64}` (pulled in by `scythe-cli` through
+`scythe-cli-{darwin-arm64,linux-arm64-gnu,linux-x64-gnu,win32-x64}` (pulled in by `scythe-cli` through
 `optionalDependencies`) and the `scythe-sql` wheels (`manylinux_2_28_*`, `macosx_11_0_arm64`,
-`macosx_10_12_x86_64`, `win_amd64`). The helpers sit beside the binary because `scythe audit --cluster-scope`
+`win_amd64`). The helpers sit beside the binary because `scythe audit --cluster-scope`
 locates them there.
 
 Both registries also publish a download fallback -- the pure-Python `py3-none-any` wheel and the npm postinstall
@@ -71,13 +71,13 @@ re-run rather than one that has to be repaired by hand:
 2. `create_release` creates the tag's release as a **draft**. A platform build that fails therefore leaves a hidden
    draft, not a published version with no archives.
 3. `build_linux_assets` and `build_unix_assets` build, size-check, smoke-test and upload one archive per target;
-   `checksums` refuses to run until all five are present, then uploads `scythe_<version>_checksums.txt`.
+   `checksums` refuses to run until all four are present, then uploads `scythe_<version>_checksums.txt`.
 4. `verify_archive` downloads the Linux archive, checks it against that file, asserts the bundled members and runs the
    cluster-scope gate from the extracted copy.
 5. `finalize_release` promotes the draft to published once every archive and the checksums file exist.
 6. Homebrew, crates.io, npm and PyPI publish only after that promotion — assets first, registries second, because a
    registry upload that never happened can be repeated and a release nobody can download cannot be fixed. npm
-   publishes the five platform packages before the umbrella, and PyPI publishes the five platform wheels plus the
+   publishes the four platform packages before the umbrella, and PyPI publishes the four platform wheels plus the
    `py3-none-any` fallback. Both are smoke-tested from the host platform package before they are published.
 7. `verify_channels` fails the run unless crates.io, the GitHub release, npm and PyPI all carry the version, and
    `update_major_tag` moves `v0` only after that check passes.

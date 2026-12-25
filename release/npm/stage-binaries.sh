@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stage the published release archives into the five npm platform packages.
+# Stage the published release archives into the four npm platform packages.
 #
 #   ./stage-binaries.sh --artifacts <dir> [--only <platform-or-triple>]
 #   ./stage-binaries.sh --local <binary-dir-or-binary>
@@ -32,7 +32,6 @@ VERSION="$(cd "$PACKAGE_DIR" && node -p "require('./package.json').version")"
 # platform-package-dir:release-triple
 TARGETS=(
   "darwin-arm64:aarch64-apple-darwin"
-  "darwin-x64:x86_64-apple-darwin"
   "linux-arm64-gnu:aarch64-unknown-linux-gnu"
   "linux-x64-gnu:x86_64-unknown-linux-gnu"
   "win32-x64:x86_64-pc-windows-msvc"
@@ -277,7 +276,6 @@ fi
 name=""
 case "$(uname -s)/$(uname -m)" in
 Darwin/arm64) name="darwin-arm64" ;;
-Darwin/x86_64) name="darwin-x64" ;;
 Linux/aarch64) name="linux-arm64-gnu" ;;
 Linux/x86_64) name="linux-x64-gnu" ;;
 MINGW* | MSYS* | CYGWIN*) name="win32-x64" ;;
