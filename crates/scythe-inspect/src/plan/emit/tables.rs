@@ -320,8 +320,12 @@ impl Emitter<'_> {
                     && generated.contains(member.as_str())
             })
             .map(|edge| &edge.referenced)
-            // Its own columns come with it.
-            .filter(|used| used.schema != table.schema || used.name != table.name)
+            // Its own columns come with it. A function may share its name.
+            .filter(|used| {
+                !matches!(used.kind, ObjectKind::Table | ObjectKind::Column)
+                    || used.schema != table.schema
+                    || used.name != table.name
+            })
             .cloned()
             .collect();
         let draft = self.push(Role::Define, Phase::Tables, object, operation, sql);

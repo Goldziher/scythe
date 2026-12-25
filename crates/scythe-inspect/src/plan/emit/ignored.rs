@@ -223,7 +223,6 @@ impl Emitter<'_> {
         inherited: &ColumnObject,
     ) {
         let mut default = false;
-        let mut nullable = false;
         let mut before = column.clone();
         for table in std::iter::once(declared).chain(ancestors(self.desired, declared)) {
             let live = find_table(self.live, &table.schema, &table.name);
@@ -235,7 +234,6 @@ impl Emitter<'_> {
             };
             let object = column_ref(&table.schema, &table.name, &column.name);
             default |= old.default != new.default || self.rebuild.defaults.contains(&object);
-            nullable |= old.not_null && !new.not_null;
             if old.statistics != new.statistics {
                 before.statistics = new.statistics;
             }
@@ -255,11 +253,9 @@ impl Emitter<'_> {
                 .map_or_else(|| "DROP DEFAULT".to_string(), |d| format!("SET DEFAULT {d}"));
             self.alter_step(at, &action, Operation::Alter);
         }
-        // Before PostgreSQL 18 the parent's `DROP NOT NULL` takes the
-        // partition's too.
-        if nullable && column.not_null {
-            self.alter_step(at, "SET NOT NULL", Operation::Alter).locking(true);
-        }
+        // `NOT NULL` is not put back. From PostgreSQL 18 the parent's `DROP NOT
+        // NULL` leaves a partition's own constraint. Earlier catalogs cannot
+        // tell that from an inherited one, which has to go with the parent's.
         // What the partition only inherited is left as the parent sets it.
         if column.statistics == inherited.statistics {
             before.statistics = column.statistics;

@@ -167,6 +167,8 @@ compares two catalogs without a database.
 - The `public` schema of the desired state is that of `template0` as the schema files leave it.
 - Columns are matched by name within a table. A partition's column is compared where its default, `NOT NULL` or
   generation expression differs from the parent's, on either side; otherwise the parent's step covers it.
+- Dropping `NOT NULL` on a partitioned table's column also drops it on ignored partitions. From PostgreSQL 18 a
+  partition keeps a `NOT NULL` it declares itself; earlier versions remove that too, and the plan does not put it back.
 - Owners are compared only with ownership enabled. The shadow database's objects belong to the role that ran the
   schema files unless the files set an owner.
 - Privileges are compared only with grants enabled. Those of an object's owner are not listed, and live and shadow

@@ -824,7 +824,34 @@ fn should_create_what_a_generated_column_calls_before_its_new_table() {
 }
 
 #[test]
-fn should_keep_the_not_null_of_an_ignored_partition() {
+fn should_create_a_function_named_like_the_table_that_calls_it() {
+    let mut desired = catalog();
+    let mut generated = column("g", "integer");
+    generated.generated = Some(GeneratedColumn {
+        expression: "public.price(a)".into(),
+        stored: true,
+    });
+    generated.statistics = Some(10);
+    add_table(&mut desired, "price", vec![column("a", "integer"), generated], false);
+    let mut called = function("CREATE price", false);
+    called.name = "price".into();
+    desired.functions.push(called);
+    desired.dependencies = vec![DependencyEdge {
+        dependent: object(ObjectKind::Column, "price", "g"),
+        referenced: object(ObjectKind::Function, "price", ""),
+    }];
+
+    let plan = plan(catalog(), desired);
+
+    let sql: Vec<_> = plan.steps.iter().map(|s| s.sql.as_str()).collect();
+    assert_eq!(sql.len(), 3, "{plan}");
+    assert_eq!(sql[0], "CREATE price");
+    assert!(sql[1].starts_with("CREATE TABLE"), "{plan}");
+    assert!(sql[2].ends_with("SET STATISTICS 10"), "{plan}");
+}
+
+#[test]
+fn should_let_an_inherited_not_null_go_with_the_parent_on_an_ignored_partition() {
     let mut required = column("c", "integer");
     required.not_null = true;
     let mut live = catalog();
@@ -853,16 +880,6 @@ fn should_keep_the_not_null_of_an_ignored_partition() {
 
     let plan = Plan::new(&Comparison { live, desired, diff }, &options);
 
-    let step = |table: &str, action: &str, locking| {
-        (
-            format!("ALTER TABLE \"public\".\"{table}\" ALTER COLUMN \"c\" {action}"),
-            false,
-            locking,
-            false,
-        )
-    };
-    assert_eq!(
-        flagged(&plan),
-        [step("p", "DROP NOT NULL", false), step("p_rt", "SET NOT NULL", true)]
-    );
+    let parent = "ALTER TABLE \"public\".\"p\" ALTER COLUMN \"c\" DROP NOT NULL";
+    assert_eq!(flagged(&plan), [(parent.to_string(), false, false, false)]);
 }

@@ -23,7 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   classified as destructive, locking or security relevant, a fingerprint of the live catalog and a readable rendering.
   Changes it cannot make are reported as unsupported and leave the plan without steps, a revoke of a grant another
   role made and a drop that would take partitions of unselected schemas among them. Column type conversions that read
-  `TimeZone`, `DateStyle` or `IntervalStyle` run under the database's settings.
+  `TimeZone`, `DateStyle` or `IntervalStyle`, and new columns whose default calls a function or is a value such as
+  `CURRENT_DATE`, run under the database's settings.
 - `scythe plan` prints the statements between a live PostgreSQL database and its schema files and saves them as JSON;
   `scythe apply` (`scythe_inspect::plan::apply`) runs a saved plan under an advisory lock and `lock_timeout`, after
   checking the server's major version and the fingerprint, with `--allow-destructive`, `--allow-locking` and

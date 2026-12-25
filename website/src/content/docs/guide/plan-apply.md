@@ -121,8 +121,8 @@ is flagged destructive, as its new sequence starts over among the values already
 The statements run with `TimeZone = 'UTC'` and `DateStyle = 'ISO, YMD'`. A column type change whose conversion may
 depend on `TimeZone`, `DateStyle` or `IntervalStyle`, such as `timestamp` to `timestamptz`, shows as a `DO` block that
 resets the three to what the `apply` session started with, from the database, the role and the connection. Check that
-this is what the existing values were written under. Other values computed for existing rows, such as the default of a
-new column, are computed in UTC.
+this is what the existing values were written under. A new column whose own or domain default calls a function or is a
+value such as `CURRENT_DATE` is added the same way. Other expressions evaluated for existing rows are computed in UTC.
 
 ## What apply does
 
