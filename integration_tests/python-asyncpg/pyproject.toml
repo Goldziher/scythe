@@ -3,5 +3,5 @@ name = "scythe-integration-asyncpg"
 version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = [
-  "asyncpg>=0.29",
+  "asyncpg>=0.32.0",
 ]

@@ -21,7 +21,7 @@ defmodule ScytheIntegrationTest.MixProject do
   defp deps do
     [
       {:tds, "~> 2.3"},
-      {:decimal, "~> 3.2"}
+      {:decimal, "~> 3.2 and >= 3.2.1"}
     ]
   end
 end

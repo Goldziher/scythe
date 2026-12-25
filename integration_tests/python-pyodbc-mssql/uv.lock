@@ -82,4 +82,4 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "pyodbc", specifier = ">=5.1" }]
+requires-dist = [{ name = "pyodbc", specifier = ">=5.5.0" }]

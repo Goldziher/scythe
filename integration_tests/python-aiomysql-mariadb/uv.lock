@@ -32,4 +32,4 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "aiomysql", specifier = ">=0.2" }]
+requires-dist = [{ name = "aiomysql", specifier = ">=0.3.2" }]
