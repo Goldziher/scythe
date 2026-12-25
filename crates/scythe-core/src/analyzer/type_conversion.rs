@@ -257,6 +257,22 @@ pub(super) fn is_object_identifier_type(sql_type: &str) -> bool {
     )
 }
 
+/// The spelling of `sql_type` when a value of it is one codegen has to check the driver can
+/// read: an object identifier, `xid`, `xid8`, `cid`, `tid`, `"char"`, an array of one, or a
+/// catalog storage type.
+pub(super) fn internal_value_type(sql_type: &str) -> Option<String> {
+    let lower = sql_type.to_lowercase();
+    let name = lower.strip_prefix("pg_catalog.").unwrap_or(&lower);
+    let element = name.strip_suffix("[]").unwrap_or(name);
+    let internal = is_object_identifier_type(element)
+        || matches!(element, "xid" | "xid8" | "cid" | "tid" | "\"char\"")
+        || matches!(
+            name,
+            "pg_node_tree" | "aclitem[]" | "anyarray" | "oidvector" | "int2vector"
+        );
+    internal.then(|| name.to_string())
+}
+
 /// Whether PostgreSQL types a parameter of `sql_type` as something no driver binds as its neutral
 /// type: an object identifier, `"char"`, or an array of either.
 pub(super) fn is_internal_param_type(sql_type: &str) -> bool {
