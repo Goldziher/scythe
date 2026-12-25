@@ -397,7 +397,29 @@ impl Catalog {
     /// marker line, so the `DROP` statements of a down section do not empty it.
     pub fn from_ddl_with_dialect(schema_sql: &[&str], dialect: &SqlDialect) -> Result<Catalog, ScytheError> {
         let options = LexOptions::for_dialect(dialect);
-        Self::from_prepared_ddl(schema_sql, dialect, |sql| strip_down_section(sql, options))
+        Self::from_prepared_ddl(schema_sql, dialect, None, |sql| strip_down_section(sql, options))
+    }
+
+    /// [`Self::from_ddl_with_dialect`] for a named engine. The engine is set before the schema
+    /// is replayed, so a view in it resolves only what that engine has.
+    pub fn from_ddl_for_engine(
+        schema_sql: &[&str],
+        dialect: &SqlDialect,
+        engine: &str,
+    ) -> Result<Catalog, ScytheError> {
+        let options = LexOptions::for_dialect(dialect);
+        Self::from_prepared_ddl(schema_sql, dialect, Some(engine), |sql| {
+            strip_down_section(sql, options)
+        })
+    }
+
+    /// [`Self::from_up_ddl_with_dialect`] for a named engine, as [`Self::from_ddl_for_engine`].
+    pub fn from_up_ddl_for_engine(
+        schema_sql: &[&str],
+        dialect: &SqlDialect,
+        engine: &str,
+    ) -> Result<Catalog, ScytheError> {
+        Self::from_prepared_ddl(schema_sql, dialect, Some(engine), without_byte_order_mark)
     }
 
     /// Build a catalog from schema files that hold only the up part of their
@@ -406,12 +428,13 @@ impl Catalog {
     /// another tool are ordinary comments. A leading byte order mark is
     /// blanked, as for every other reader.
     pub fn from_up_ddl_with_dialect(schema_sql: &[&str], dialect: &SqlDialect) -> Result<Catalog, ScytheError> {
-        Self::from_prepared_ddl(schema_sql, dialect, without_byte_order_mark)
+        Self::from_prepared_ddl(schema_sql, dialect, None, without_byte_order_mark)
     }
 
     fn from_prepared_ddl(
         schema_sql: &[&str],
         dialect: &SqlDialect,
+        engine: Option<&str>,
         prepare: impl for<'s> Fn(&'s str) -> Cow<'s, str>,
     ) -> Result<Catalog, ScytheError> {
         let mut catalog = Catalog {
@@ -439,6 +462,7 @@ impl Catalog {
         };
 
         let parser_dialect = dialect.to_sqlparser_dialect();
+        catalog.engine = engine.map(str::to_lowercase);
 
         for &sql in schema_sql {
             // Each file replays with no path: a `SET search_path` of one file
@@ -1697,6 +1721,7 @@ impl Catalog {
                     let mut nullable = !is_serial;
                     let mut default = None;
                     let mut primary_key = false;
+                    let mut deferrable_key = false;
 
                     for opt_def in &column_def.options {
                         match &opt_def.option {
@@ -1705,8 +1730,9 @@ impl Catalog {
                             ColumnOption::Default(expr) => {
                                 default = Some(expr.to_string());
                             }
-                            ColumnOption::PrimaryKey(_) => {
+                            ColumnOption::PrimaryKey(key) => {
                                 primary_key = true;
+                                deferrable_key |= is_deferrable(key);
                                 // SQLite supports neither adding a
                                 // primary-key column nor `WITHOUT
                                 // ROWID`/`STRICT` on an existing table, so
@@ -1725,6 +1751,7 @@ impl Catalog {
                         }
                     }
 
+                    table.primary_key_unproven |= deferrable_key;
                     table.columns.push(Column {
                         name: col_name,
                         sql_type,
@@ -1797,6 +1824,9 @@ impl Catalog {
                 }
                 AlterTableOperation::DropConstraint { .. } | AlterTableOperation::DropPrimaryKey { .. } => {
                     self.mark_primary_key_unproven(&table_key);
+                }
+                AlterTableOperation::Inherit { parent } => {
+                    self.mark_primary_key_unproven(&object_name_to_key(&parent));
                 }
                 AlterTableOperation::AddConstraint { constraint, .. } => {
                     let Some(table) = get_ddl_mut(

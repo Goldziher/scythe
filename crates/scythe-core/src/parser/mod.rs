@@ -818,7 +818,7 @@ fn is_trigger_argument_list(list: &str) -> bool {
                     | SqlToken::EscapedStringLiteral(_)
                     | SqlToken::UnicodeStringLiteral(_)
                     | SqlToken::DollarQuotedString(_)
-                    | SqlToken::Number(..)
+                    | SqlToken::Number(_, false)
                     | SqlToken::Word(_)
             )
         );
@@ -2326,6 +2326,7 @@ SELECT id FROM users WHERE id = $1";
     fn test_invalid_trigger_arguments_and_other_statements_are_kept() {
         for sql in [
             "CREATE TRIGGER t BEFORE UPDATE ON g EXECUTE FUNCTION f(-1)",
+            "CREATE TRIGGER t BEFORE UPDATE ON g EXECUTE FUNCTION f(1L)",
             "CREATE TRIGGER t BEFORE UPDATE ON g EXECUTE FUNCTION f(a.b)",
             "CREATE TRIGGER t BEFORE UPDATE ON g EXECUTE FUNCTION f('a',)",
             "CREATE TRIGGER t BEFORE UPDATE ON g EXECUTE FUNCTION f('a' 'b')",

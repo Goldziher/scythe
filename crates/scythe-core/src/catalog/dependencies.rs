@@ -693,6 +693,8 @@ impl Catalog {
     pub(super) fn remove_columns(&mut self, columns: &[(String, String)]) {
         for (relation, column) in columns {
             if let Some(table) = self.tables.get_mut(relation) {
+                // What is left of a composite key does not identify a row.
+                table.primary_key_unproven |= table.columns.iter().any(|c| c.name == *column && c.primary_key);
                 table.columns.retain(|existing| existing.name != *column);
             }
             let lower = column.to_lowercase();
