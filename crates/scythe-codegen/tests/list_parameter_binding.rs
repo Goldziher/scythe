@@ -252,3 +252,30 @@ fn a_declared_array_element_type_does_not_refuse_other_backends() {
         generated_from(schema, query, backend);
     }
 }
+
+#[test]
+fn sqlx_enum_arguments_are_cast_from_the_type_they_have() {
+    let schema = "CREATE TYPE mood AS ENUM ('happy'); CREATE TABLE t (req mood NOT NULL, opt mood);";
+    for (query, expected) in [
+        (
+            "-- @name A\n-- @returns :exec\nUPDATE t SET opt = $1;",
+            "opt as Option<&Mood>)",
+        ),
+        ("-- @name B\n-- @returns :exec\nUPDATE t SET req = $1;", "req as &Mood)"),
+        (
+            "-- @name C\n-- @returns :batch\nINSERT INTO t (opt) VALUES ($1);",
+            "item.as_ref() as Option<&Mood>)",
+        ),
+        (
+            "-- @name D\n-- @returns :batch\nINSERT INTO t (req) VALUES ($1);",
+            ", item as &Mood)",
+        ),
+        (
+            "-- @name E\n-- @returns :batch\nINSERT INTO t (req, opt) VALUES ($1, $2);",
+            ", &item.req as &Mood, item.opt.as_ref() as Option<&Mood>)",
+        ),
+    ] {
+        let code = generated_from(schema, query, "rust-sqlx");
+        assert!(code.contains(expected), "expected `{expected}` in:\n{code}");
+    }
+}
