@@ -140,7 +140,7 @@ fn comment_queries(all_extensions: bool) -> String {
                AND NOT EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conindid = c.oid \
                                AND k.contype IN ('p', 'u', 'x')) \
                AND NOT EXISTS (SELECT 1 FROM pg_depend own WHERE own.classid = 'pg_class'::regclass \
-                               AND own.objid = c.oid AND own.deptype = 'i') \
+                               AND own.objid = c.oid AND own.deptype = 'i' AND own.refobjid <> c.oid) \
                AND {}",
             described("pg_class", "c.oid"),
             owned("pg_class", "c.oid")

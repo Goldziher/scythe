@@ -17,7 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   live database differs from it, object by object; `scythe_inspect::plan::diff` compares two catalogs without a
   database. The schema files run on a separate server unless the target's own is opted in to with a dedicated
   unprivileged role. Objects the comparison cannot plan are reported as unsupported, and nothing is detected as
-  renamed.
+  renamed. Definitions that only the server's deparser tells apart count as equal, and what depends on a replaced
+  object is reported as created again. Schema files are trusted input.
 - `scythe_inspect::plan::Plan` turns that comparison into a versioned JSON plan: ordered SQL statements, each
   classified as destructive, locking or security relevant, a fingerprint of the live catalog and a readable rendering.
   Changes it cannot make are reported as unsupported and leave the plan without steps.
@@ -27,6 +28,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--allow-security` gates. The plan file is trusted input. Migration history tables are not dropped:
   `scythe_schema_migrations`, and those named with `--history-table`. Exit codes: 0 done or no changes, 1 error, 2 changes
   pending, an object that cannot be planned or a refused plan.
+
+### Fixed
+
+- Splitting PostgreSQL SQL ends a `--` comment at a carriage return, as the server does. A file with CR line endings
+  was read as one comment.
+- `scythe inspect` no longer fails the unused-index (SC-INS15) or table-bloat (SC-INS25) check as a whole when an index
+  or table is dropped while it runs.
+- A rejected `@optional` in a `SET` assignment now names `@nullable` as the annotation to use.
+- A set-returning function called with a column definition list (`jsonb_to_recordset($1::jsonb) AS r(id BIGINT, name TEXT)`, and `json_to_recordset`, `jsonb_to_record`, `json_to_record`) is analyzed with the list as its output columns, in `FROM`, `LATERAL` joins, CTEs and `INSERT ... SELECT`, instead of failing with `UNKNOWN_TABLE` or `UNKNOWN_FUNCTION` (#413). Columns are nullable, as a missing JSON key yields NULL. Only these built-ins (bare or `pg_catalog.`-qualified) qualify; functions declared in the schema keep their declared columns and types, and a misspelled or otherwise qualified name still fails. A declared function that returns `record` or `SETOF record` has no columns of its own, so it takes them from the list too instead of failing with `UNRESOLVED_TYPE`.
 
 ## [0.22.2] - 2026-12-18
 

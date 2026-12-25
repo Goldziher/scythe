@@ -10,7 +10,7 @@ import (
 	"database/sql"
 	"strings"
 
-	_ "github.com/snowflakedb/gosnowflake"
+	_ "github.com/snowflakedb/gosnowflake/v2"
 
 	queries "scythe-integration/go-gosnowflake/generated"
 )
