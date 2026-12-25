@@ -37,12 +37,12 @@ pub use helpers::{neutral_to_sql_label, strip_nullable};
 pub use optional_rewrite::{rewrite_optional_params, rewrite_optional_params_pg};
 pub use options::{AnalyzeOptions, ArrayElements};
 pub use placeholders::numbered_placeholders;
-pub use result_alias_rewrite::{ResultColumn, alias_result_columns};
+pub use result_alias_rewrite::{ResultColumn, alias_result_columns, has_outer_join};
 pub use system_functions::{SystemFunction, SystemFunctionNullability, system_functions};
 pub use type_conversion::sql_type_to_neutral;
 pub use types::{
     AnalyzedColumn, AnalyzedParam, AnalyzedQuery, CompositeFieldInfo, CompositeInfo, EnumInfo, GroupByConfig,
-    NestedFieldInfo, NestedStructInfo, WeakParam,
+    NestedFieldInfo, NestedStructInfo, SelectOrigin, WeakParam,
 };
 
 use std::collections::VecDeque;

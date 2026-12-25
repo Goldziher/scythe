@@ -25,6 +25,32 @@ pub struct ResultColumn<'a> {
     /// Whether an input column of the same name exists, so that `GROUP BY name`
     /// means that column rather than this output column.
     pub shadows_input: bool,
+    /// The name the database gives the column, which is `name` unless another
+    /// column shares it.
+    pub source_name: &'a str,
+    /// The position of the wildcard item that covers the column, and the alias
+    /// of the source it reads; `None` when unknown or written out.
+    pub wildcard: Option<(usize, &'a str)>,
+}
+
+/// Whether `sql` contains a `LEFT`, `RIGHT` or `FULL` join.
+pub fn has_outer_join(sql: &str, dialect: SqlDialect) -> bool {
+    let Ok(tokens) = Tokenizer::new(dialect.to_sqlparser_dialect().as_ref(), sql).tokenize() else {
+        return false;
+    };
+    let mut after_side = false;
+    for token in tokens {
+        let Token::Word(word) = token else {
+            after_side &= matches!(token, Token::Whitespace(_));
+            continue;
+        };
+        if after_side && is_keyword(&word, "JOIN") {
+            return true;
+        }
+        after_side = ["LEFT", "RIGHT", "FULL"].iter().any(|side| is_keyword(&word, side))
+            || (after_side && is_keyword(&word, "OUTER"));
+    }
+    false
 }
 
 /// Keywords that may sit between `SELECT` and the first result expression.
@@ -439,29 +465,32 @@ impl Rewrite<'_> {
             .checked_sub(projection.len() - wildcards)
             .ok_or(Stop::Unmatched)?;
         let mut expressions = Expressions::new();
-        for (item, tokens) in projection.iter().zip(items) {
+        for (item_index, (item, tokens)) in projection.iter().zip(items).enumerate() {
             let first = self.range(&self.tokens[tokens.start])?;
             let last = self.range(&self.tokens[tokens.end - 1])?;
             let column = expressions.len();
             if is_wildcard(item) {
-                // With several wildcards, which columns each covers is unknown here.
-                if wildcards != 1 {
-                    return Err(Stop::Unmatched);
-                }
-                let expanded = self.columns.get(column..column + covered).ok_or(Stop::Unmatched)?;
+                let count = self
+                    .columns
+                    .iter()
+                    .filter(|c| c.wildcard.is_some_and(|(item, _)| item == item_index))
+                    .count();
+                let count = match count {
+                    // With several wildcards, which columns each covers is unknown here.
+                    0 if wildcards == 1 => covered,
+                    0 => return Err(Stop::Unmatched),
+                    count => count,
+                };
+                let expanded = self.columns.get(column..column + count).ok_or(Stop::Unmatched)?;
                 if expanded.iter().any(|c| c.alias.is_some()) {
-                    // A de-duplicated name (`id_1`) is no input column's.
-                    if expanded.iter().any(|c| !c.shadows_input) {
-                        return Err(Stop::Unmatched);
-                    }
-                    let qualifier = match tokens.len() {
-                        1 => String::new(),
-                        _ => self.sql[first.start..last.start].to_string(),
+                    let written = match tokens.len() {
+                        1 => None,
+                        _ => Some(&self.sql[first.start..last.start]),
                     };
-                    let list: Vec<String> = expanded.iter().map(|c| self.expanded(&qualifier, c)).collect();
+                    let list: Vec<String> = expanded.iter().map(|c| self.expanded(written, c)).collect();
                     edits.push((first.start..last.end, list.join(", ")));
                 }
-                expressions.resize(column + covered, None);
+                expressions.resize(column + count, None);
                 continue;
             }
             if self.lateral_aliases
@@ -496,9 +525,23 @@ impl Rewrite<'_> {
         }
     }
 
-    fn expanded(&self, qualifier: &str, column: &ResultColumn<'_>) -> String {
-        let quote = if self.dialect == SqlDialect::MySQL { '`' } else { '"' };
-        let name = column.name.replace(quote, &format!("{quote}{quote}"));
+    /// A column of an expanded wildcard. `written` is the wildcard's own
+    /// qualifier; a bare `*` needs the source's alias where two share a name.
+    fn expanded(&self, written: Option<&str>, column: &ResultColumn<'_>) -> String {
+        // SQLite reads a double-quoted name that no column has as a string
+        // literal, so a wrong name has to be quoted as only an identifier can be.
+        let quote = match self.dialect {
+            SqlDialect::MySQL | SqlDialect::SQLite => '`',
+            _ => '"',
+        };
+        let name = column.source_name.replace(quote, &format!("{quote}{quote}"));
+        let qualifier = match (written, column.wildcard) {
+            (Some(written), _) => written.to_string(),
+            (None, Some((_, source))) if column.source_name != column.name => {
+                source.split('.').map(|part| format!("{quote}{part}{quote}.")).collect()
+            }
+            _ => String::new(),
+        };
         match &column.alias {
             Some(alias) => format!("{qualifier}{quote}{name}{quote} AS \"{alias}\""),
             None => format!("{qualifier}{quote}{name}{quote}"),
@@ -575,6 +618,8 @@ mod tests {
                 name,
                 alias: alias.map(str::to_string),
                 shadows_input: matches!(*name, "id" | "x" | "y"),
+                source_name: name,
+                wildcard: None,
             })
             .collect();
         alias_result_columns(sql, SqlDialect::PostgreSQL, false, &columns).unwrap()
@@ -638,6 +683,65 @@ mod tests {
                 "SELECT f(c) AS \"day!\", id::text AS \"id!\", count(*) AS \"n!\" FROM t GROUP BY 1, id ORDER BY 2 DESC, 3"
             )
         );
+    }
+
+    #[test]
+    fn each_of_several_wildcards_is_expanded_from_its_own_columns() {
+        let column = |name, alias: &str, source_name, item, source| ResultColumn {
+            name,
+            alias: Some(alias.to_string()),
+            shadows_input: name == source_name,
+            source_name,
+            wildcard: Some((item, source)),
+        };
+        let columns = [
+            column("id_1", "id_1", "id", 0, "a"),
+            column("x", "x!", "x", 0, "a"),
+            column("id_2", "id_2", "id", 1, "b"),
+        ];
+        for (sql, expected) in [
+            (
+                "SELECT a.*, b.* FROM a, b",
+                "SELECT a.\"id\" AS \"id_1\", a.\"x\" AS \"x!\", b.\"id\" AS \"id_2\" FROM a, b",
+            ),
+            (
+                "SELECT *, b.* FROM a, b",
+                "SELECT \"a\".\"id\" AS \"id_1\", \"x\" AS \"x!\", b.\"id\" AS \"id_2\" FROM a, b",
+            ),
+        ] {
+            let rewritten = alias_result_columns(sql, SqlDialect::PostgreSQL, false, &columns);
+            assert_eq!(rewritten, Ok(Some(expected.to_string())), "{sql}");
+        }
+    }
+
+    #[test]
+    fn sqlite_wildcard_columns_cannot_be_read_as_string_literals() {
+        // The analyzer's name for `upper(name)` is not SQLite's, and `"upper"` would select that text.
+        let columns = [ResultColumn {
+            name: "upper",
+            alias: Some("upper!: String".to_string()),
+            shadows_input: true,
+            source_name: "upper",
+            wildcard: None,
+        }];
+        let rewritten = alias_result_columns("SELECT * FROM s", SqlDialect::SQLite, false, &columns);
+        assert_eq!(
+            rewritten,
+            Ok(Some("SELECT `upper` AS \"upper!: String\" FROM s".to_string()))
+        );
+    }
+
+    #[test]
+    fn outer_joins_are_told_from_functions_named_left_and_right() {
+        for (sql, expected) in [
+            ("SELECT 1 FROM a LEFT JOIN b ON true", true),
+            ("SELECT 1 FROM a NATURAL right /* side */ outer join b", true),
+            ("SELECT 1 FROM a FULL OUTER JOIN b USING (id)", true),
+            ("SELECT left(x, 1), right(x, 1) FROM a JOIN b ON true", false),
+            ("SELECT 'LEFT JOIN' FROM a -- LEFT JOIN\n", false),
+        ] {
+            assert_eq!(has_outer_join(sql, SqlDialect::PostgreSQL), expected, "{sql}");
+        }
     }
 
     #[test]

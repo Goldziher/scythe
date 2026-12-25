@@ -25,6 +25,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `rust-sqlx` query functions compile and run for column shapes that failed before (#443): SQLite expression
+  columns, nullable and MySQL enum columns and parameters, PostgreSQL enum arrays, composites and nested-JSON
+  columns, composite parameters, preserved-side columns of an outer join, select lists with several wildcards or
+  two columns of one name, and `INSERT`/`DELETE ... RETURNING` on MariaDB. Every SQLite column is now selected
+  with a type override, so sqlx no longer checks SQLite column types at compile time. MariaDB `RETURNING` rows are
+  read with `sqlx::query`, by position, which is not checked at compile time.
+- `AnalyzedColumn` has a new `origin` field and `ResultColumn` has new `source_name` and `wildcard` fields. Code
+  that builds either struct field by field has to set them.
 - A column that does not exist is reported wherever it is written, not only as a bare column: `SELECT nope::bigint`,
   `upper(nope)`, `count(nope)` or `WHERE nope = 1` generated code before (#441). An ambiguous column inside such an
   expression is reported too. Names that are not columns are still accepted: date-part keywords, niladic keywords and

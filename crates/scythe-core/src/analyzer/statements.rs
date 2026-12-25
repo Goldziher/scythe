@@ -27,7 +27,7 @@ fn names_whole_row_source(expr: &Expr, scope: &Scope) -> bool {
 
 /// A column a `RETURNING` wildcard expands to. Built like a `SELECT` wildcard
 /// column so a column of an outer-joined `FROM` source stays nullable.
-fn returning_wildcard_column(source: &ScopeSource, col: &ScopeColumn) -> AnalyzedColumn {
+fn returning_wildcard_column(source: &ScopeSource, col: &ScopeColumn, item_index: usize) -> AnalyzedColumn {
     let mut column = AnalyzedColumn::from_type_info(
         col.name.clone(),
         TypeInfo::from_scope_column(
@@ -43,7 +43,24 @@ fn returning_wildcard_column(source: &ScopeSource, col: &ScopeColumn) -> Analyze
     );
     column.quoted = col.quoted;
     column.shadows_input = true;
+    column.origin.wildcard = Some((item_index, source.alias.clone()));
     column
+}
+
+/// Suffix result columns that share a name, keeping the name the database has.
+fn disambiguate_columns(columns: &mut [AnalyzedColumn]) {
+    let written: Vec<String> = columns.iter().map(|column| column.name.clone()).collect();
+    disambiguate_duplicate_names(
+        columns
+            .iter_mut()
+            .filter(|col| col.name != UNNAMED_COLUMN)
+            .map(|col| &mut col.name),
+    );
+    for (column, name) in columns.iter_mut().zip(written) {
+        if column.name != name {
+            column.origin.renamed_from = Some(name);
+        }
+    }
 }
 
 /// Overwrite a CTE body's inferred output column names with the CTE's explicit
@@ -364,6 +381,7 @@ impl<'a> Analyzer<'a> {
                                 // No set operation column has a constraint of its own.
                                 inferred_not_null: !(lc.nullable || right_cols[i].nullable),
                                 shadows_input: lc.shadows_input,
+                                origin: lc.origin.clone(),
                                 // ~keep Both arms untyped means nothing resolved this column --
                                 // survive the taint so `analyze()` still rejects it. Either
                                 // arm supplying a real type must clear it, or a NULL arm a
@@ -559,7 +577,7 @@ impl<'a> Analyzer<'a> {
         let visibility = AliasVisibility::of(self.catalog);
         let outer_aliases = self.visible_aliases.len();
         let mut columns = Vec::new();
-        for item in &select.projection {
+        for (item_index, item) in select.projection.iter().enumerate() {
             // A later item may name an earlier one where aliases are lateral.
             if visibility.in_select_list {
                 self.show_aliases(&columns);
@@ -603,6 +621,7 @@ impl<'a> Analyzer<'a> {
                                 .with_database_not_null(col.database_not_null),
                             );
                             column.quoted = col.quoted;
+                            column.origin.wildcard = Some((item_index, source.alias.clone()));
                             columns.push(column);
                         }
                     }
@@ -631,6 +650,7 @@ impl<'a> Analyzer<'a> {
                                     .with_database_not_null(col.database_not_null),
                                 );
                                 column.quoted = col.quoted;
+                                column.origin.wildcard = Some((item_index, source.alias.clone()));
                                 columns.push(column);
                             }
                         }
@@ -671,12 +691,7 @@ impl<'a> Analyzer<'a> {
         // `WHERE id = $1 OR id = $2` (#175). Unnamed columns are excluded --
         // a projection of bare literals yields several of them by design, and
         // a CTE alias list replaces them later when one exists.
-        disambiguate_duplicate_names(
-            columns
-                .iter_mut()
-                .filter(|col| col.name != UNNAMED_COLUMN)
-                .map(|col| &mut col.name),
-        );
+        disambiguate_columns(&mut columns);
         for column in &mut columns {
             column.shadows_input = scope.sources.iter().any(|source| {
                 source
@@ -1053,7 +1068,7 @@ impl<'a> Analyzer<'a> {
     ) -> Result<Vec<AnalyzedColumn>, ScytheError> {
         let mut columns = Vec::new();
 
-        for item in returning {
+        for (item_index, item) in returning.iter().enumerate() {
             match item {
                 SelectItem::UnnamedExpr(expr) => {
                     let ti = self.infer_expr_type(expr, scope);
@@ -1078,7 +1093,12 @@ impl<'a> Analyzer<'a> {
                 }
                 SelectItem::Wildcard(_) => {
                     for source in &scope.sources {
-                        columns.extend(source.columns.iter().map(|col| returning_wildcard_column(source, col)));
+                        columns.extend(
+                            source
+                                .columns
+                                .iter()
+                                .map(|col| returning_wildcard_column(source, col, item_index)),
+                        );
                     }
                 }
                 SelectItem::QualifiedWildcard(kind, _) => {
@@ -1090,7 +1110,12 @@ impl<'a> Analyzer<'a> {
                     };
                     for source in &scope.sources {
                         if source.alias == qualifier || source.table_name == qualifier {
-                            columns.extend(source.columns.iter().map(|col| returning_wildcard_column(source, col)));
+                            columns.extend(
+                                source
+                                    .columns
+                                    .iter()
+                                    .map(|col| returning_wildcard_column(source, col, item_index)),
+                            );
                         }
                     }
                 }
@@ -1105,12 +1130,7 @@ impl<'a> Analyzer<'a> {
         // column (#173).
         self.apply_type_overrides(&mut columns);
         self.reject_unresolved_output(&columns)?;
-        disambiguate_duplicate_names(
-            columns
-                .iter_mut()
-                .filter(|col| col.name != UNNAMED_COLUMN)
-                .map(|col| &mut col.name),
-        );
+        disambiguate_columns(&mut columns);
 
         Ok(columns)
     }

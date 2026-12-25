@@ -10,7 +10,7 @@
   "expected": {
     "generated_code": {
       "rust-sqlx": {
-        "query_fn": "pub async fn get_users_by_status(pool: &sqlx::PgPool, status: &UserStatus) -> Result<Vec<GetUsersByStatusRow>, sqlx::Error> {\n    sqlx::query_as!(GetUsersByStatusRow, \"SELECT id, name FROM users WHERE status = $1\", status as &UserStatus)\n        .fetch_all(pool)\n        .await\n}",
+        "query_fn": "pub async fn get_users_by_status(pool: &sqlx::PgPool, status: &UserStatus) -> Result<Vec<GetUsersByStatusRow>, sqlx::Error> {\n    sqlx::query_as!(GetUsersByStatusRow, \"SELECT id, name FROM users WHERE status = $1\", status as _)\n        .fetch_all(pool)\n        .await\n}",
         "row_struct": "#[derive(Debug, Clone, sqlx::FromRow)]\npub struct GetUsersByStatusRow {\n    pub id: i32,\n    pub name: String,\n}"
       }
     },

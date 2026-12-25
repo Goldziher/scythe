@@ -62,7 +62,7 @@ fn a_non_null_expression_is_asserted_not_null() {
         ),
         (
             "SELECT * FROM t ORDER BY id",
-            "SELECT \"id\", \"name\", \"note\", \"mood\" AS \"mood: Mood\" FROM t ORDER BY id",
+            "SELECT \"id\", \"name\", \"note\", \"mood\" AS \"mood!: Mood\" FROM t ORDER BY id",
         ),
         (
             "SELECT mood::text::mood AS m FROM t",
@@ -136,28 +136,31 @@ fn a_wrapped_reference_to_a_renamed_column_follows_it() {
 
 #[test]
 fn mysql_and_sqlite_references_inside_expressions_repeat_the_expression() {
-    for engine in ["mysql", "sqlite"] {
-        for (body, expected) in [
-            (
-                "SELECT upper(name) AS a FROM t ORDER BY lower(a)",
-                "SELECT upper(name) AS \"a!\" FROM t ORDER BY lower((upper(name)))",
-            ),
-            (
-                "SELECT upper(name) AS a FROM t ORDER BY a COLLATE nocase DESC",
-                "SELECT upper(name) AS \"a!\" FROM t ORDER BY (upper(name)) COLLATE nocase DESC",
-            ),
-            (
-                "SELECT name, count(*) AS n FROM t GROUP BY name HAVING n > 1 ORDER BY n",
-                "SELECT name, count(*) AS \"n!\" FROM t GROUP BY name HAVING (count(*)) > 1 ORDER BY 2",
-            ),
-        ] {
+    for (body, mysql, sqlite) in [
+        (
+            "SELECT upper(name) AS a FROM t ORDER BY lower(a)",
+            "SELECT upper(name) AS \"a!\" FROM t ORDER BY lower((upper(name)))",
+            "SELECT upper(name) AS \"a!: String\" FROM t ORDER BY lower((upper(name)))",
+        ),
+        (
+            "SELECT upper(name) AS a FROM t ORDER BY a COLLATE nocase DESC",
+            "SELECT upper(name) AS \"a!\" FROM t ORDER BY (upper(name)) COLLATE nocase DESC",
+            "SELECT upper(name) AS \"a!: String\" FROM t ORDER BY (upper(name)) COLLATE nocase DESC",
+        ),
+        (
+            "SELECT name, count(*) AS n FROM t GROUP BY name HAVING n > 1 ORDER BY n",
+            "SELECT name, count(*) AS \"n!\" FROM t GROUP BY name HAVING (count(*)) > 1 ORDER BY 2",
+            "SELECT name AS \"name!: String\", count(*) AS \"n!: i64\" FROM t GROUP BY name HAVING (count(*)) > 1 ORDER BY 2",
+        ),
+    ] {
+        for (engine, expected) in [("mysql", mysql), ("sqlite", sqlite)] {
             let out = generated_sql(engine, &PLAIN_SCHEMA, body).unwrap_or_else(|err| panic!("{engine}: {err}"));
             assert_eq!(out, expected, "{engine}: {body}");
         }
     }
     assert_eq!(
         generated_sql("sqlite", &PLAIN_SCHEMA, "SELECT upper(name) AS a FROM t WHERE a <> 'x'").unwrap(),
-        "SELECT upper(name) AS \"a!\" FROM t WHERE (upper(name)) <> 'x'"
+        "SELECT upper(name) AS \"a!: String\" FROM t WHERE (upper(name)) <> 'x'"
     );
 }
 
@@ -183,9 +186,12 @@ fn a_redshift_lateral_reference_repeats_the_expression() {
 }
 
 #[test]
-fn a_wildcard_with_repeated_names_is_left_as_written() {
-    let body = "SELECT * FROM v a, v b";
-    assert_eq!(generated_sql("postgresql", &PLAIN_SCHEMA, body).unwrap(), body);
+fn a_wildcard_with_repeated_names_is_expanded_from_each_source() {
+    assert_eq!(
+        generated_sql("postgresql", &PLAIN_SCHEMA, "SELECT * FROM v a, v b").unwrap(),
+        "SELECT \"a\".\"id\" AS \"id_1!\", \"a\".\"name\" AS \"name_1!\", \"b\".\"id\" AS \"id_2!\", \
+         \"b\".\"name\" AS \"name_2!\" FROM v a, v b"
+    );
 }
 
 #[test]

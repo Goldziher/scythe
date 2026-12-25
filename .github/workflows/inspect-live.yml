@@ -27,6 +27,14 @@ on:
       - "crates/scythe-cli/src/commands/migrate_run*"
       - "crates/scythe-cli/tests/check_mixed_engine_integration.rs"
       - "crates/scythe-cli/tests/system_catalog_sqlx_live.rs"
+      # `sqlx_query_fns_live` compiles and runs the `rust-sqlx` query functions against live
+      # servers, over its own shapes and the committed `integration_tests` projects.
+      - "crates/scythe-cli/tests/sqlx_query_fns_live.rs"
+      - "crates/scythe-codegen/src/**"
+      - "crates/scythe-codegen/manifests/rust-sqlx*"
+      - "crates/scythe-core/src/analyzer/**"
+      - "integration_tests/rust-sqlx*/**"
+      - "integration_tests/sql/**"
       # The built-in system catalog, which the live suites compare with a server, and the codegen
       # rules for its internal types, which `system_catalog_sqlx_live` compiles against one.
       - "crates/scythe-core/src/catalog/pg_catalog.rs"
@@ -51,6 +59,14 @@ on:
       - "crates/scythe-cli/src/commands/migrate_run*"
       - "crates/scythe-cli/tests/check_mixed_engine_integration.rs"
       - "crates/scythe-cli/tests/system_catalog_sqlx_live.rs"
+      # `sqlx_query_fns_live` compiles and runs the `rust-sqlx` query functions against live
+      # servers, over its own shapes and the committed `integration_tests` projects.
+      - "crates/scythe-cli/tests/sqlx_query_fns_live.rs"
+      - "crates/scythe-codegen/src/**"
+      - "crates/scythe-codegen/manifests/rust-sqlx*"
+      - "crates/scythe-core/src/analyzer/**"
+      - "integration_tests/rust-sqlx*/**"
+      - "integration_tests/sql/**"
       # The built-in system catalog, which the live suites compare with a server, and the codegen
       # rules for its internal types, which `system_catalog_sqlx_live` compiles against one.
       - "crates/scythe-core/src/catalog/pg_catalog.rs"
@@ -340,6 +356,17 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 10
+      mariadb:
+        image: mariadb:11
+        env:
+          MARIADB_ROOT_PASSWORD: scythe
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
 
     steps:
       - uses: actions/checkout@v7
@@ -365,9 +392,11 @@ jobs:
       # one on $SCYTHE_TEST_MYSQL_DATABASE_URL), so they compile away entirely wherever no
       # postgres service exists -- see `lint_integration.rs`'s
       # `lint_without_db_url_emits_zero_inspect_findings` for the DB-free
-      # coverage that already ran without this job.
+      # coverage that already ran without this job. `sqlx_query_fns_live` also
+      # needs the MariaDB server ($SCYTHE_TEST_MARIADB_DATABASE_URL).
       - name: Run scythe-cli live tests
         env:
           SCYTHE_TEST_DATABASE_URL: postgres://scythe:scythe@localhost:5432/scythe_cli_live_test
           SCYTHE_TEST_MYSQL_DATABASE_URL: mysql://root:scythe@127.0.0.1:3306/
-        run: cargo test -p scythe-cli --features live-tests --test lint_live --test check_mixed_engine_integration --test migrate_runner_live --test migrate_runner_mysql_live --test history_table_live --test schema_external_live --test system_catalog_sqlx_live -- --test-threads=1
+          SCYTHE_TEST_MARIADB_DATABASE_URL: mysql://root:scythe@127.0.0.1:3307/
+        run: cargo test -p scythe-cli --features live-tests --test lint_live --test check_mixed_engine_integration --test migrate_runner_live --test migrate_runner_mysql_live --test history_table_live --test schema_external_live --test system_catalog_sqlx_live --test sqlx_query_fns_live -- --test-threads=1

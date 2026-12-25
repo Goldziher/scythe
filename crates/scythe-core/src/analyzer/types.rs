@@ -206,6 +206,18 @@ pub struct EnumInfo {
     pub values: Vec<String>,
 }
 
+/// The select item a result column came from, where the column's own name does
+/// not say it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SelectOrigin {
+    /// The position of the wildcard item that expanded into the column, and the
+    /// alias of the source it was read from.
+    pub wildcard: Option<(usize, String)>,
+    /// The name the database gives the column, when another column of that
+    /// name made scythe add a suffix.
+    pub renamed_from: Option<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AnalyzedColumn {
@@ -259,6 +271,10 @@ pub struct AnalyzedColumn {
     /// that `GROUP BY name` means the input column.
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "std::ops::Not::not"))]
     pub shadows_input: bool,
+    /// How the column relates to the select item that produced it, for a
+    /// generator that rewrites that item. Not serialized.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub origin: SelectOrigin,
     /// Whether this column's projected expression is, after stripping only
     /// parentheses/unary sign, a bare `?`/`$N` placeholder or a literal `NULL`
     /// with no `CAST`, comparison, `COALESCE`, or other typed context to
@@ -323,6 +339,7 @@ impl AnalyzedColumn {
             source_relation: type_info.source_relation,
             inferred_not_null: !type_info.nullable && !type_info.database_not_null,
             shadows_input: false,
+            origin: SelectOrigin::default(),
             untyped_literal: type_info.untyped_literal,
             quoted: false,
         }

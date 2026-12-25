@@ -1,0 +1,592 @@
+//! `rust-sqlx` query functions compile against a real server, whose types the `sqlx::query!`
+//! macros check, and run (#443). Every committed `integration_tests/rust-sqlx*` project is
+//! `structs_only`, so nothing else compiles them.
+//!
+//! Gated behind the `live-tests` feature plus `$SCYTHE_TEST_DATABASE_URL` (PostgreSQL),
+//! `$SCYTHE_TEST_MYSQL_DATABASE_URL` and `$SCYTHE_TEST_MARIADB_DATABASE_URL` (server URLs
+//! without a database). SQLite needs no server.
+
+#![cfg(feature = "live-tests")]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use assert_cmd::cargo::cargo_bin;
+use mysql_async::prelude::Queryable;
+use tempfile::TempDir;
+
+#[derive(Clone, Copy)]
+enum Server {
+    Postgres,
+    MySql,
+    MariaDb,
+    Sqlite,
+}
+
+fn env(name: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| panic!("{name} must be set for live-tests"))
+}
+
+fn statements(schema: &str) -> Vec<String> {
+    let sql: String = schema
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("--"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    sql.split(';')
+        .map(str::trim)
+        .filter(|statement| !statement.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// A fresh database `name` holding `schema`, as the URL to reach it.
+fn database(server: Server, name: &str, schema: &str, scratch: &Path) -> String {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    match server {
+        Server::Postgres => {
+            let admin = env("SCYTHE_TEST_DATABASE_URL");
+            let (base, _) = admin.rsplit_once('/').expect("database URL with a path");
+            let url = format!("{base}/{name}");
+            runtime.block_on(async {
+                for (target, sql) in [
+                    (
+                        &admin,
+                        vec![
+                            format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"),
+                            format!("CREATE DATABASE {name}"),
+                        ],
+                    ),
+                    (&url, statements(schema)),
+                ] {
+                    let (client, connection) = tokio_postgres::connect(target, tokio_postgres::NoTls)
+                        .await
+                        .expect("connect for setup");
+                    tokio::spawn(connection);
+                    for statement in sql {
+                        client
+                            .batch_execute(&statement)
+                            .await
+                            .unwrap_or_else(|err| panic!("{statement}: {err:?}"));
+                    }
+                }
+            });
+            url
+        }
+        Server::MySql | Server::MariaDb => {
+            let variable = match server {
+                Server::MySql => "SCYTHE_TEST_MYSQL_DATABASE_URL",
+                _ => "SCYTHE_TEST_MARIADB_DATABASE_URL",
+            };
+            let base = env(variable).trim_end_matches('/').to_string();
+            let url = format!("{base}/{name}");
+            runtime.block_on(async {
+                let pool = mysql_async::Pool::new(base.as_str());
+                let mut connection = pool.get_conn().await.expect("connect for setup");
+                let mut sql = vec![
+                    format!("DROP DATABASE IF EXISTS {name}"),
+                    format!("CREATE DATABASE {name}"),
+                    format!("USE {name}"),
+                ];
+                sql.extend(statements(schema));
+                for statement in sql {
+                    connection
+                        .query_drop(&statement)
+                        .await
+                        .unwrap_or_else(|err| panic!("{statement}: {err}"));
+                }
+            });
+            url
+        }
+        Server::Sqlite => {
+            let path = scratch.join(format!("{name}.db"));
+            let _ = fs::remove_file(&path);
+            rusqlite::Connection::open(&path)
+                .expect("open sqlite")
+                .execute_batch(schema)
+                .expect("create sqlite schema");
+            format!("sqlite://{}", path.display())
+        }
+    }
+}
+
+/// Run `scythe generate` over `config`, written to an empty directory, and return the output.
+fn generate(files: &[(&str, &str)]) -> String {
+    let project = TempDir::new().expect("tempdir");
+    for (name, contents) in files {
+        fs::write(project.path().join(name), contents).expect("write");
+    }
+    let output = Command::new(cargo_bin!("scythe"))
+        .arg("generate")
+        .current_dir(project.path())
+        .output()
+        .expect("run scythe generate");
+    assert!(
+        output.status.success(),
+        "scythe generate failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fs::read_to_string(project.path().join("gen/queries.rs")).expect("generated file")
+}
+
+/// A stable directory, so reruns reuse the build cache.
+fn scratch_root() -> PathBuf {
+    std::env::temp_dir().join("scythe-sqlx-query-fns")
+}
+
+/// Build the generated code and `main` against the database at `url`, then run it.
+fn compile_and_run(name: &str, url: &str, generated: &str, main: &str) {
+    assert!(
+        generated.contains("sqlx::query"),
+        "{name}: no query function was generated"
+    );
+    let scratch = scratch_root().join(name);
+    fs::create_dir_all(scratch.join("src")).expect("create scratch crate");
+    let manifest = format!(
+        r#"[package]
+name = "scythe-sqlx-fns-{name}"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[profile.dev]
+debug = false
+
+[dependencies]
+chrono = {{ version = "0.4", features = ["serde"] }}
+rust_decimal = "1"
+serde = {{ version = "1", features = ["derive"] }}
+serde_json = "1"
+sqlx = {{ version = "0.9", features = ["chrono", "json", "macros", "mysql", "postgres", "rust_decimal", "runtime-tokio", "sqlite", "uuid"] }}
+tokio = {{ version = "1", features = ["macros", "rt-multi-thread"] }}
+uuid = "1"
+"#
+    );
+    fs::write(scratch.join("Cargo.toml"), manifest).expect("write Cargo.toml");
+    fs::write(scratch.join("src/queries.rs"), generated).expect("write queries.rs");
+    fs::write(scratch.join("src/main.rs"), format!("mod queries;\n{main}")).expect("write main.rs");
+    let run = Command::new(env!("CARGO"))
+        .args(["run", "--quiet", "--manifest-path"])
+        .arg(scratch.join("Cargo.toml"))
+        .env("CARGO_TARGET_DIR", scratch_root().join("target"))
+        .env("DATABASE_URL", url)
+        .env("SQLX_OFFLINE", "false")
+        .output()
+        .expect("run cargo");
+    assert!(
+        run.status.success(),
+        "{name}: generated code does not compile or run:\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+fn config(engine: &str) -> String {
+    format!(
+        "[scythe]\nversion = \"1\"\n\n[[sql]]\nname = \"main\"\nengine = \"{engine}\"\n\
+         schema = [\"schema.sql\"]\nqueries = [\"queries.sql\"]\n\n\
+         [[sql.gen]]\nbackend = \"rust-sqlx\"\noutput = \"gen\"\n"
+    )
+}
+
+fn check_shapes(server: Server, engine: &str, schema: &str, queries: &str, main: &str) {
+    let name = format!("shapes_{engine}");
+    fs::create_dir_all(scratch_root()).expect("create scratch root");
+    let url = database(server, &format!("scythe_{name}"), schema, &scratch_root());
+    let generated = generate(&[
+        ("scythe.toml", &config(engine)),
+        ("schema.sql", schema),
+        ("queries.sql", queries),
+    ]);
+    compile_and_run(&name, &url, &generated, main);
+}
+
+const PG_SCHEMA: &str = "\
+CREATE TYPE mood AS ENUM ('happy', 'sad');
+CREATE TYPE address AS (street TEXT, city TEXT);
+CREATE TABLE users (
+    id INT PRIMARY KEY,
+    name TEXT NOT NULL,
+    mood mood NOT NULL,
+    second_mood mood,
+    moods mood[] NOT NULL,
+    home address NOT NULL,
+    work address
+);
+CREATE TABLE posts (id INT PRIMARY KEY, user_id INT NOT NULL REFERENCES users (id), title TEXT NOT NULL, note TEXT);
+CREATE TABLE \"order\" (id INT PRIMARY KEY);
+INSERT INTO users VALUES
+    (1, 'ann', 'happy', NULL, '{happy,sad}', ROW('1 Main', 'Oslo'), NULL),
+    (2, 'bob', 'sad', 'happy', '{}', ROW('2 Side', 'Rome'), ROW('3 Work', 'Bern'));
+INSERT INTO posts VALUES (10, 1, 'hello', NULL);
+";
+
+const PG_QUERIES: &str = "\
+-- @name GetUser
+-- @returns :one
+SELECT id, name, mood, second_mood, moods, home, work FROM users WHERE id = $1;
+
+-- @name AllUsers
+-- @returns :many
+SELECT u.* FROM users u ORDER BY u.id;
+
+-- @name ByMood
+-- @returns :many
+SELECT id FROM users WHERE mood = $1 ORDER BY id;
+
+-- @name SetSecondMood
+-- @returns :exec
+UPDATE users SET second_mood = $1 WHERE id = $2;
+
+-- @name SetHome
+-- @returns :one
+UPDATE users SET home = $1 WHERE id = $2 RETURNING home;
+
+-- @name SetWork
+-- @returns :exec_rows
+UPDATE users SET work = $1 WHERE id = $2;
+
+-- @name AddUsers
+-- @returns :batch
+INSERT INTO users (id, name, mood, moods, home) VALUES ($1, $2, $3, $4, $5);
+
+-- @name OrderJoin
+-- @returns :many
+SELECT * FROM \"order\" JOIN posts ON posts.id = \"order\".id;
+
+-- @name UserPosts
+-- @returns :many
+SELECT u.id, u.name, u.mood, p.title, p.id AS post_id
+FROM users u LEFT JOIN posts p ON p.user_id = u.id WHERE u.id <= 2 ORDER BY u.id;
+
+-- @name PostsRight
+-- @returns :many
+SELECT u.name, p.title FROM posts p RIGHT JOIN users u ON p.user_id = u.id WHERE u.id <= 2 ORDER BY u.id;
+
+-- @name UsersWithPosts
+-- @returns :many
+SELECT u.id, json_agg(p.* ORDER BY p.id) AS posts
+FROM users u LEFT JOIN posts p ON p.user_id = u.id WHERE u.id = 1 GROUP BY u.id;
+
+-- @name UserAndPost
+-- @returns :many
+SELECT u.*, p.* FROM users u JOIN posts p ON p.user_id = u.id;
+
+-- @name UserAndPostStar
+-- @returns :many
+SELECT *, p.* FROM users u JOIN posts p ON p.user_id = u.id;
+
+-- @name PostsByUser
+-- @returns :grouped
+-- @group_by users.id
+SELECT u.id, u.name, u.second_mood AS second_mood_of_the_user_who_wrote_the_post_shown_below_it, p.title
+FROM users u JOIN posts p ON p.user_id = u.id ORDER BY u.id;
+
+-- @name BothIds
+-- @returns :one
+SELECT u.id, p.id FROM users u JOIN posts p ON p.user_id = u.id;
+";
+
+const PG_MAIN: &str = r#"
+use queries::*;
+
+#[tokio::main]
+async fn main() -> Result<(), sqlx::Error> {
+    let pool = sqlx::PgPool::connect(&std::env::var("DATABASE_URL").unwrap()).await?;
+
+    let ann = get_user(&pool, 1).await?;
+    assert_eq!(ann.mood, Mood::Happy);
+    assert_eq!(ann.second_mood, None);
+    assert_eq!(ann.moods, vec![Mood::Happy, Mood::Sad]);
+    assert_eq!(ann.home.city.as_deref(), Some("Oslo"));
+    assert!(ann.work.is_none());
+
+    let all = all_users(&pool).await?;
+    assert_eq!(all[1].second_mood, Some(Mood::Happy));
+    assert_eq!(all[1].work.as_ref().and_then(|a| a.city.as_deref()), Some("Bern"));
+
+    assert_eq!(by_mood(&pool, &Mood::Sad).await?.len(), 1);
+    set_second_mood(&pool, Some(&Mood::Sad), 1).await?;
+    assert_eq!(get_user(&pool, 1).await?.second_mood, Some(Mood::Sad));
+    set_second_mood(&pool, None, 1).await?;
+    assert_eq!(get_user(&pool, 1).await?.second_mood, None);
+
+    let home = Address { street: Some("4 New".into()), city: Some("Kyiv".into()) };
+    assert_eq!(set_home(&pool, &home, 1).await?.home.city.as_deref(), Some("Kyiv"));
+    assert_eq!(set_work(&pool, Some(&home), 1).await?, 1);
+    assert!(get_user(&pool, 1).await?.work.is_some());
+
+    add_users_batch(&pool, &[AddUsersRowBatchParams {
+        id: 3,
+        name: "cat".into(),
+        mood: Mood::Sad,
+        moods: vec![Mood::Sad],
+        home: home.clone(),
+    }])
+    .await?;
+    assert_eq!(get_user(&pool, 3).await?.moods, vec![Mood::Sad]);
+
+    let posts = user_posts(&pool).await?;
+    assert_eq!((posts[0].title.as_deref(), posts[0].post_id), (Some("hello"), Some(10)));
+    assert_eq!((posts[1].id, posts[1].title.as_deref(), posts[1].post_id), (2, None, None));
+    let right = posts_right(&pool).await?;
+    assert_eq!((right[1].name.as_str(), right[1].title.as_deref()), ("bob", None));
+
+    let nested = users_with_posts(&pool).await?;
+    assert_eq!(nested[0].posts.as_ref().unwrap().0[0].as_ref().unwrap().title, "hello");
+
+    let both = user_and_post(&pool).await?;
+    assert_eq!((both[0].id_1, both[0].id_2, both[0].title.as_str()), (1, 10, "hello"));
+    let star = user_and_post_star(&pool).await?;
+    assert_eq!(star[0].title_1, "hello");
+    let grouped = posts_by_user(&pool).await?;
+    assert_eq!(grouped[0].children[0].title, "hello");
+    assert_eq!(grouped[0].children[0].second_mood_of_the_user_who_wrote_the_post_shown_below_it, None);
+    assert!(order_join(&pool).await?.is_empty());
+    let ids = both_ids(&pool).await?;
+    assert_eq!((ids.id_1, ids.id_2), (1, 10));
+    Ok(())
+}
+"#;
+
+const MYSQL_SCHEMA: &str = "\
+CREATE TABLE users (
+    id INT PRIMARY KEY,
+    name VARCHAR(50) NOT NULL,
+    mood ENUM('happy', 'sad') NOT NULL,
+    second_mood ENUM('happy', 'sad')
+);
+CREATE TABLE posts (id INT PRIMARY KEY, user_id INT NOT NULL, title VARCHAR(50) NOT NULL);
+INSERT INTO users VALUES (1, 'ann', 'happy', NULL), (2, 'bob', 'sad', 'happy');
+INSERT INTO posts VALUES (10, 1, 'hello');
+";
+
+const MYSQL_QUERIES: &str = "\
+-- @name GetUser
+-- @returns :one
+SELECT id, name, mood, second_mood FROM users WHERE id = ?;
+
+-- @name AllUsers
+-- @returns :many
+SELECT * FROM users ORDER BY id;
+
+-- @name ByMood
+-- @returns :many
+SELECT id FROM users WHERE mood = ? ORDER BY id;
+
+-- @name SetSecondMood
+-- @returns :exec
+UPDATE users SET second_mood = ? WHERE id = ?;
+
+-- @name UserPosts
+-- @returns :many
+SELECT u.id, u.name, p.title FROM users u LEFT JOIN posts p ON p.user_id = u.id ORDER BY u.id;
+
+-- @name UserAndPost
+-- @returns :many
+SELECT u.*, p.* FROM users u JOIN posts p ON p.user_id = u.id;
+";
+
+const MYSQL_MAIN: &str = r#"
+use queries::*;
+
+#[tokio::main]
+async fn main() -> Result<(), sqlx::Error> {
+    let pool = sqlx::MySqlPool::connect(&std::env::var("DATABASE_URL").unwrap()).await?;
+
+    let ann = get_user(&pool, 1).await?;
+    assert_eq!((ann.mood.as_str(), ann.second_mood.as_deref()), ("happy", None));
+    assert_eq!(all_users(&pool).await?[1].second_mood.as_deref(), Some("happy"));
+    assert_eq!(by_mood(&pool, &UsersMood::Sad).await?.len(), 1);
+    set_second_mood(&pool, Some(&UsersSecondMood::Sad), 1).await?;
+    assert_eq!(get_user(&pool, 1).await?.second_mood.as_deref(), Some("sad"));
+    set_second_mood(&pool, None, 1).await?;
+    assert_eq!(get_user(&pool, 1).await?.second_mood, None);
+    let posts = user_posts(&pool).await?;
+    assert_eq!((posts[1].id, posts[1].title.as_deref()), (2, None));
+    let both = user_and_post(&pool).await?;
+    assert_eq!((both[0].id_1, both[0].id_2, both[0].mood.as_str()), (1, 10, "happy"));
+    Ok(())
+}
+"#;
+
+const SQLITE_SCHEMA: &str = "\
+CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, note TEXT, score REAL NOT NULL);
+CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL);
+INSERT INTO users VALUES (1, 'ann', NULL, 1.5), (2, 'bob', 'n', 2.5);
+INSERT INTO posts VALUES (10, 1, 'hello');
+";
+
+const SQLITE_QUERIES: &str = "\
+-- @name Expressions
+-- @returns :many
+SELECT id, upper(name) AS shout, upper(note) AS maybe, length(name) AS size, score * 2 AS double
+FROM users ORDER BY shout;
+
+-- @name Unnamed
+-- @returns :one
+SELECT upper(name) FROM users WHERE id = ?;
+
+-- @name Totals
+-- @returns :one
+SELECT count(*) AS total, max(score) AS best FROM users;
+
+-- @name UserPosts
+-- @returns :many
+SELECT u.id, u.name, p.title FROM users u LEFT JOIN posts p ON p.user_id = u.id ORDER BY u.id;
+
+-- @name UserAndPost
+-- @returns :many
+SELECT u.*, p.* FROM users u JOIN posts p ON p.user_id = u.id;
+";
+
+const SQLITE_MAIN: &str = r#"
+use queries::*;
+
+#[tokio::main]
+async fn main() -> Result<(), sqlx::Error> {
+    let pool = sqlx::SqlitePool::connect(&std::env::var("DATABASE_URL").unwrap()).await?;
+
+    let rows = expressions(&pool).await?;
+    assert_eq!((rows[0].shout.as_str(), rows[0].maybe.as_deref()), ("ANN", None));
+    assert_eq!(rows[1].maybe.as_deref(), Some("N"));
+    assert_eq!(totals(&pool).await?.total, 2);
+    let posts = user_posts(&pool).await?;
+    assert_eq!((posts[1].name.as_str(), posts[1].title.as_deref()), ("bob", None));
+    let both = user_and_post(&pool).await?;
+    assert_eq!((both[0].id_1, both[0].id_2, both[0].note.as_deref()), (1, 10, None));
+    unnamed(&pool, 1).await?;
+    Ok(())
+}
+"#;
+
+#[test]
+fn postgres_column_shapes() {
+    check_shapes(Server::Postgres, "postgresql", PG_SCHEMA, PG_QUERIES, PG_MAIN);
+}
+
+#[test]
+fn mysql_column_shapes() {
+    check_shapes(Server::MySql, "mysql", MYSQL_SCHEMA, MYSQL_QUERIES, MYSQL_MAIN);
+}
+
+const MARIADB_SCHEMA: &str = "\
+CREATE TABLE users (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    name VARCHAR(50) NOT NULL,
+    mood ENUM('happy', 'sad') NOT NULL,
+    note VARCHAR(50)
+);
+CREATE TABLE tags (Id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY, TagName VARCHAR(50) NOT NULL);
+";
+
+const MARIADB_QUERIES: &str = "\
+-- @name AddUser
+-- @returns :one
+INSERT INTO users (name, mood, note) VALUES (?, ?, ?) RETURNING id, name, mood, note, upper(name) AS shout;
+
+-- @name AddTag
+-- @returns :one
+INSERT INTO tags (TagName) VALUES (?) RETURNING *;
+
+-- @name RemoveUser
+-- @returns :opt
+DELETE FROM users WHERE id = ? RETURNING name;
+
+-- @name AllUsers
+-- @returns :many
+SELECT id, name, mood, note FROM users;
+";
+
+const MARIADB_MAIN: &str = r#"
+use queries::*;
+
+#[tokio::main]
+async fn main() -> Result<(), sqlx::Error> {
+    let pool = sqlx::MySqlPool::connect(&std::env::var("DATABASE_URL").unwrap()).await?;
+
+    let ann = add_user(&pool, "ann", &UsersMood::Sad, None).await?;
+    assert_eq!((ann.mood.as_str(), ann.note.as_deref(), ann.shout.as_str()), ("sad", None, "ANN"));
+    assert_eq!(all_users(&pool).await?.len(), 1);
+    let tag = add_tag(&pool, "new").await?;
+    assert_eq!((tag.id, tag.tagname.as_str()), (1, "new"));
+    assert_eq!(remove_user(&pool, ann.id).await?.map(|row| row.name).as_deref(), Some("ann"));
+    assert!(remove_user(&pool, ann.id).await?.is_none());
+    Ok(())
+}
+"#;
+
+#[test]
+fn mariadb_column_shapes() {
+    check_shapes(
+        Server::MariaDb,
+        "mariadb",
+        MARIADB_SCHEMA,
+        MARIADB_QUERIES,
+        MARIADB_MAIN,
+    );
+}
+
+#[test]
+fn sqlite_column_shapes() {
+    check_shapes(Server::Sqlite, "sqlite", SQLITE_SCHEMA, SQLITE_QUERIES, SQLITE_MAIN);
+}
+
+/// The committed `integration_tests/<project>` config, with its query functions generated.
+fn check_committed_project(project: &str, server: Server, schema_override: Option<&str>) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../integration_tests");
+    let directory = root.join(project);
+    let committed = fs::read_to_string(directory.join("scythe.toml")).expect("scythe.toml");
+    assert!(committed.contains("structs_only = \"true\""), "{project}: {committed}");
+    let config = committed
+        .replace("structs_only = \"true\"", "")
+        .replace("\"../sql/", &format!("\"{}/sql/", root.display()))
+        .replace("\"queries/", &format!("\"{}/queries/", directory.display()))
+        .replace("output = \"src\"", "output = \"gen\"");
+
+    let schema_path = match schema_override {
+        Some(path) => root.join(path),
+        None => {
+            let (_, rest) = committed.split_once("schema = [\"").expect("schema entry");
+            let (path, _) = rest.split_once('"').expect("schema path");
+            directory.join(path)
+        }
+    };
+    let schema = fs::read_to_string(&schema_path).expect("schema");
+    let name = project.replace('-', "_");
+    fs::create_dir_all(scratch_root()).expect("create scratch root");
+    let url = database(server, &format!("scythe_{name}"), &schema, &scratch_root());
+    let generated = generate(&[("scythe.toml", &config)]);
+    compile_and_run(&name, &url, &generated, "fn main() {}\n");
+}
+
+#[test]
+fn committed_postgres_projects() {
+    check_committed_project("rust-sqlx", Server::Postgres, None);
+    check_committed_project("rust-sqlx-nested-json", Server::Postgres, None);
+    check_committed_project(
+        "rust-sqlx-redshift",
+        Server::Postgres,
+        Some("sql/redshift/schema_pg_compat.sql"),
+    );
+}
+
+#[test]
+fn committed_mysql_project() {
+    check_committed_project("rust-sqlx-mysql", Server::MySql, None);
+}
+
+#[test]
+fn committed_mariadb_project() {
+    check_committed_project("rust-sqlx-mariadb", Server::MariaDb, None);
+}
+
+#[test]
+fn committed_sqlite_project() {
+    check_committed_project("rust-sqlx-sqlite", Server::Sqlite, None);
+}
