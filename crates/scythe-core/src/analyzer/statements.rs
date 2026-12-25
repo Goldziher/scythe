@@ -80,7 +80,7 @@ fn reference_label(dialect: SqlDialect, expr: &Expr, scope: &Scope) -> Option<St
         SqlDialect::MySQL => Some(ident.value.clone()),
         SqlDialect::SQLite => {
             let qualifier = qualifier.map(|part| part.value.to_lowercase());
-            let name = ident.value.to_lowercase();
+            let name = &ident.value;
             scope
                 .sources
                 .iter()
@@ -90,7 +90,7 @@ fn reference_label(dialect: SqlDialect, expr: &Expr, scope: &Scope) -> Option<St
                         .is_none_or(|q| source.alias == *q || source.table_name == *q)
                 })
                 .flat_map(|source| &source.columns)
-                .find(|column| column.name == name)
+                .find(|column| column.name.eq_ignore_ascii_case(name))
                 .map(|column| column.label.clone().unwrap_or_else(|| column.name.clone()))
         }
         _ => None,
@@ -798,7 +798,8 @@ impl<'a> Analyzer<'a> {
         let target_cols: Vec<String> = insert
             .columns
             .iter()
-            .map(|name| object_name_to_string(name).to_lowercase())
+            .filter_map(|name| name.0.last().and_then(|part| part.as_ident()))
+            .map(quoted_sql_name)
             .collect();
 
         let do_update = match &insert.on {
@@ -980,15 +981,7 @@ impl<'a> Analyzer<'a> {
     /// `table_name` that the column's type cannot read (`VALUES ('abc')` into a
     /// `bigint`, `SET flag = 'maybe'`). See [`Self::report_invalid_literal`].
     fn report_invalid_column_literal(&mut self, table_name: &str, column: &str, value: &Expr) {
-        let Some(table) = self.catalog.get_table(table_name) else {
-            return;
-        };
-        let Some(sql_type) = table
-            .columns
-            .iter()
-            .find(|c| c.name == column)
-            .map(|c| c.sql_type.clone())
-        else {
+        let Some(sql_type) = self.column_sql_type(table_name, column) else {
             return;
         };
         self.report_invalid_literal_for_type(value, &sql_type);

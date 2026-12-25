@@ -310,3 +310,41 @@ fn an_mssql_update_target_repeated_in_from_is_not_ambiguous() {
         ),
     ]);
 }
+
+#[test]
+fn a_written_column_is_found_whatever_its_case_where_the_engine_folds_it() {
+    for (engine, quote) in [("mysql", '`'), ("sqlite", '"'), ("mssql", '"'), ("duckdb", '"')] {
+        let dialect = SqlDialect::from_str(engine).expect("dialect");
+        let ddl = format!("CREATE TABLE users (id int NOT NULL, {quote}userId{quote} int NOT NULL);");
+        let catalog = Catalog::from_ddl_with_dialect(&[ddl.as_str()], &dialect)
+            .expect("schema")
+            .with_engine(engine);
+        let placeholder = match engine {
+            "mssql" => "@p1",
+            "duckdb" => "$1",
+            _ => "?",
+        };
+        for body in [
+            format!("UPDATE users SET userId = {placeholder}"),
+            format!("INSERT INTO users (id, userid) VALUES (1, {placeholder})"),
+        ] {
+            let query = parse_query_with_dialect(&format!("-- @name Q\n-- @returns :exec\n{body}"), &dialect)
+                .unwrap_or_else(|error| panic!("{engine}: {body}: {error}"));
+            let analyzed = analyze(&catalog, &query).unwrap_or_else(|error| panic!("{engine}: {body}: {error}"));
+            assert_eq!(analyzed.params[0].neutral_type, "int32", "{engine}: {body}");
+        }
+    }
+}
+
+#[test]
+fn sqlite_names_a_column_spelled_in_another_case_as_the_schema_declares_it() {
+    let dialect = SqlDialect::SQLite;
+    let catalog = Catalog::from_ddl_with_dialect(&["CREATE TABLE users (\"userId\" int NOT NULL);"], &dialect)
+        .expect("schema")
+        .with_engine("sqlite");
+    let query =
+        parse_query_with_dialect("-- @name Q\n-- @returns :many\nSELECT userId FROM users", &dialect).expect("query");
+    let analyzed = analyze(&catalog, &query).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(analyzed.columns[0].name, "userid");
+    assert_eq!(analyzed.columns[0].origin.renamed_from.as_deref(), Some("userId"));
+}

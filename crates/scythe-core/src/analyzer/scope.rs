@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use sqlparser::ast::{self, JoinConstraint, JoinOperator, TableFactor};
 
-use crate::catalog::{FunctionReturn, RelationKind};
+use crate::catalog::{Column, FunctionReturn, RelationKind};
 use crate::errors::ScytheError;
 
 use super::expressions::{
@@ -672,29 +672,29 @@ impl<'a> Analyzer<'a> {
         Ok(scope)
     }
 
+    /// The column of `table_name` an `INSERT` column list or a `SET` target names, matched as a
+    /// column reference is: an exact spelling first, then any case where the engine folds it.
+    fn written_column(&self, table_name: &str, col_name: &str) -> Option<&Column> {
+        let columns = &self.catalog.get_table(table_name)?.columns;
+        let fold_case = self.folds_column_case();
+        columns
+            .iter()
+            .find(|c| c.name == col_name)
+            .or_else(|| columns.iter().find(|c| same_name(&c.name, col_name, fold_case)))
+    }
+
     pub(super) fn get_column_type(&self, table_name: &str, col_name: &str) -> Option<String> {
-        if let Some(table) = self.catalog.get_table(table_name)
-            && let Some(col) = table.columns.iter().find(|c| c.name == col_name)
-        {
-            return Some(sql_type_to_neutral(&col.sql_type, self.catalog).into_owned());
-        }
-        None
+        let column = self.written_column(table_name, col_name)?;
+        Some(sql_type_to_neutral(&column.sql_type, self.catalog).into_owned())
     }
 
     /// The declared SQL type of a column.
     pub(super) fn column_sql_type(&self, table_name: &str, col_name: &str) -> Option<String> {
-        let table = self.catalog.get_table(table_name)?;
-        let column = table.columns.iter().find(|c| c.name == col_name)?;
-        Some(column.sql_type.clone())
+        Some(self.written_column(table_name, col_name)?.sql_type.clone())
     }
 
     pub(super) fn is_column_nullable(&self, table_name: &str, col_name: &str) -> bool {
-        if let Some(table) = self.catalog.get_table(table_name)
-            && let Some(col) = table.columns.iter().find(|c| c.name == col_name)
-        {
-            return col.nullable;
-        }
-        false
+        self.written_column(table_name, col_name).is_some_and(|c| c.nullable)
     }
 
     /// Output columns of a set-returning function called with a column
