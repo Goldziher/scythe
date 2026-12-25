@@ -64,7 +64,7 @@ fn enum_list_is_bound_as_labels() {
             ("ruby-pg", "PG::TextEncoder::Array.new.encode(p1)"),
             (
                 "php-pdo",
-                "PgArrayLiteral::encode(array_map(static fn ($v) => $v?->value, $p1))",
+                "PgArrayLiteral::encode(array_map(static fn ($v) => $v->value, $p1))",
             ),
             ("go-pgx", "$1::text[]::mood[]"),
             ("csharp-npgsql", "p1.Select(v => v.ToDbValue()).ToList()"),
@@ -84,7 +84,7 @@ fn composite_list_declares_the_composite_and_binds_its_text_form() {
             ("kotlin-jdbc", "data class Addr("),
             ("java-r2dbc", "$1::text[]::addr[]"),
             ("ruby-pg", "v&.to_pg_text"),
-            ("php-pdo", "$v?->toPgText()"),
+            ("php-pdo", "$v->toPgText()"),
         ],
     );
 }
@@ -127,6 +127,9 @@ fn null_accepting_elements_are_converted_without_dereferencing_them() {
             ("rust-sqlx", "as &[Option<Mood>]"),
             ("rust-sqlx", "as Option<&[Option<Addr>]>"),
             ("rust-sqlx", "as Option<&[Option<Vec<u8>>]>"),
+            ("php-pdo", "static fn ($v) => $v?->value"),
+            ("php-pdo", "static fn ($v) => $v?->toPgText()"),
+            ("php-pdo", r"static fn ($v) => $v === null ? null : '\x' . bin2hex($v)"),
         ],
     );
 }

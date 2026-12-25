@@ -21,14 +21,20 @@ const DEFAULT_MANIFEST_MYSQL: &str = include_str!("../../manifests/php-amphp.mys
 
 fn php_param_value(param: &ResolvedParam, raw: &str) -> String {
     if list_params::composite_element(&param.neutral_type).is_some() {
-        let values = format!("array_map(static fn ($v) => $v?->toPgText(), {raw})");
+        let element_access = if list_params::elements_nullable(&param.neutral_type) {
+            "?->"
+        } else {
+            "->"
+        };
+        let values = format!("array_map(static fn ($v) => $v{element_access}toPgText(), {raw})");
         if param.nullable {
             format!("{raw} === null ? null : {values}")
         } else {
             values
         }
     } else if param.neutral_type.starts_with("composite::") {
-        format!("{raw}?->toPgText()")
+        let access = if param.nullable { "?->" } else { "->" };
+        format!("{raw}{access}toPgText()")
     } else if param.neutral_type.starts_with("enum::") {
         let access = if param.nullable { "?->" } else { "->" };
         format!("{raw}{access}value")

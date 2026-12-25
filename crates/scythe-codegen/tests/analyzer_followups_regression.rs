@@ -206,13 +206,24 @@ fn every_driver_converts_the_elements_of_a_composite_list() {
         ("typescript-postgres", "::text[]::pt[]"),
         ("elixir-postgrex", "Enum.map(spots, &(&1 && Pt.to_tuple(&1)))"),
         ("elixir-ecto", "Enum.map(spots, &(&1 && Pt.to_tuple(&1)))"),
-        ("php-amphp", "array_map(static fn ($v) => $v?->toPgText(), $spots)"),
+        ("php-amphp", "array_map(static fn ($v) => $v->toPgText(), $spots)"),
         ("php-amphp", "ANY(?::text[]::pt[])"),
         ("php-pdo", "ANY(:p1::text[]::pt[])"),
     ] {
         let code = query_fn(sql, backend);
         assert!(code.contains(expected), "{backend} lacks `{expected}`:\n{code}");
     }
+}
+
+#[test]
+fn php_amphp_guards_only_the_composite_elements_that_may_be_null() {
+    let sql = "-- @name Find\n-- @returns :many\n-- @param $1 spots\n-- @nullable_elements $1\n\
+        SELECT id FROM people WHERE spot = ANY($1);";
+    let code = query_fn(sql, "php-amphp");
+    assert!(
+        code.contains("array_map(static fn ($v) => $v?->toPgText(), $spots)"),
+        "{code}"
+    );
 }
 
 /// `record = record` gives `$1` no composite type, so the server types it `record[]`, which no
