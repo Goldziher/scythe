@@ -2,9 +2,9 @@
 # Refresh it with `ai-rulez lock`; `ai-rulez generate --locked` fails when it is stale.
 
 version = 1
-ai_rulez_version = '5.19.0'
+ai_rulez_version = '5.20.0'
 scope = 'all'
-tree = 'sha256:70e3473c283d874745d7f4b1da8200a36bea9ed2c9791b6d36645a2f2ef04f13'
+tree = 'sha256:9afc2ab855e091d2782dea420dbe1ddd51f3bbb7eab647ece644a4e3e1733dd3'
 
 [[include]]
 name = 'xberg-cicd'
@@ -270,4 +270,4 @@ digest = 'sha256:961f3c364ed2cd6e766326959e44894f98b98c4a65065ac16cfb638d391c62b
 kind = 'rule'
 id = 'python-type-checker'
 path = 'rules/python-type-checker.md'
-digest = 'sha256:b7182233aae8312e46765208d2f96c341d4ad3b62ffc01be5408a25699695eeb'
+digest = 'sha256:0c039b9fae2c71cf33a93b735f70c563a318160e290571c3ab084efca305819e'

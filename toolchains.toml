@@ -1,6 +1,6 @@
-baseline = "v1.27.14"
+baseline = "v1.29.0"
 task_sets = ["docs-site", "lint-format"]
 
 [overrides.cargo-deny]
 version = "0.20.2"
-reason = "cargo-deny 0.21.0 publishes no x86_64-apple-darwin build and macos-x64 is locked for the release builds"
+reason = "cargo-deny 0.21.0 and later publish no x86_64-apple-darwin build and macos-x64 is locked for the release builds"
