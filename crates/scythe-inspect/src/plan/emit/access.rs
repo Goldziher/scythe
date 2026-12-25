@@ -30,6 +30,8 @@ const PRIVILEGES: [&str; 11] = [
     "MAINTAIN",
 ];
 
+const DELEGATED: &str = "revoke of a grant another role made";
+
 // How the statements about one owned object name it.
 struct Named {
     // `TABLE`, `FUNCTION` and so on, as `ALTER ... OWNER TO` takes it.
@@ -216,7 +218,7 @@ impl Emitter<'_> {
         }
     }
 
-    fn comment(&mut self, object: &ObjectRef, text: Option<&str>, operation: Operation) {
+    pub(super) fn comment(&mut self, object: &ObjectRef, text: Option<&str>, operation: Operation) {
         let Some(target) = comment_target(self.desired, object) else {
             return;
         };
@@ -318,6 +320,10 @@ impl Emitter<'_> {
         if self.options.grants || !newly || public_execute(self.desired, object) {
             return;
         }
+        let delegated = |g: &GrantObject| g.grantee == Grantee::Public && grant_holder(g) == *object;
+        if self.live.delegated_grants.iter().any(delegated) {
+            self.cannot(DELEGATED, object);
+        }
         let sql = format!(
             "REVOKE EXECUTE ON {} {} FROM PUBLIC",
             routine_word(desired),
@@ -392,11 +398,13 @@ impl Emitter<'_> {
         match (&sides.live, &sides.desired) {
             (None, Some(new)) => self.grant(&holder, new, Operation::Create, true),
             (Some(old), None) => {
+                self.refuse_delegated(&holder, old);
                 self.revoke(&holder, old, &role(&old.grantee), Operation::Drop);
                 self.regrant_columns(&holder, old);
             }
             (Some(_), Some(new)) if new.grantable => self.grant(&holder, new, Operation::Alter, true),
             (Some(old), Some(_)) => {
+                self.refuse_delegated(&holder, old);
                 let Some(privilege) = self.privilege(&holder, old, self.desired) else {
                     return;
                 };
@@ -405,6 +413,14 @@ impl Emitter<'_> {
                     .rank(1);
             }
             (None, None) => {}
+        }
+    }
+
+    // A `REVOKE` by the owner leaves what another role granted, without an
+    // error.
+    fn refuse_delegated(&mut self, holder: &ObjectRef, grant: &GrantObject) {
+        if self.live.delegated_grants.contains(grant) {
+            self.cannot(DELEGATED, holder);
         }
     }
 
@@ -452,7 +468,7 @@ impl Emitter<'_> {
     }
 }
 
-fn owner_of(catalog: &ObjectCatalog, object: &ObjectRef) -> Option<String> {
+pub(in crate::plan) fn owner_of(catalog: &ObjectCatalog, object: &ObjectRef) -> Option<String> {
     let ObjectRef { schema, name, .. } = object;
     let owner = match object.kind {
         ObjectKind::Schema => &catalog.schemas.iter().find(|s| s.name == *name)?.owner,

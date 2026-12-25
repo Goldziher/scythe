@@ -9,7 +9,10 @@ use tokio_postgres::error::SqlState;
 
 use crate::error::{InspectError, error_chain};
 
-use super::format::{Plan, SESSION, Step, describe, live_fingerprint, printable};
+use crate::objects::ObjectCatalog;
+
+use super::emit::owner_of;
+use super::format::{Plan, SESSION, Step, describe, fingerprint, live_catalog, printable};
 use super::shadow;
 
 /// How long a statement waits for a lock unless [`ApplyOptions`] says otherwise.
@@ -107,6 +110,13 @@ pub enum ApplyError {
     /// Steps need an allowance.
     #[error("the plan was not applied: {0}")]
     NotAllowed(Blocked),
+    /// The connecting role is not a member of the owner of an object a step
+    /// revokes on. The server would leave the privilege, at most with a warning.
+    #[error(
+        "step {id} revokes a privilege on an object owned by {owner}, which the connecting role cannot act as, so \
+         the server would leave the privilege; nothing was applied, apply as the owner or a member of it"
+    )]
+    Revoker { id: u32, owner: String },
     /// The plan was made for another major version.
     #[error("the plan was made for PostgreSQL {plan}, this server is PostgreSQL {server}; nothing was applied")]
     ServerMajor { plan: i32, server: i32 },
@@ -165,6 +175,7 @@ impl ApplyError {
             Self::Unsupported(_)
                 | Self::Session
                 | Self::NotAllowed(_)
+                | Self::Revoker { .. }
                 | Self::ServerMajor { .. }
                 | Self::FingerprintMismatch
         )
@@ -232,9 +243,11 @@ pub async fn apply(database_url: &str, plan: &Plan, options: &ApplyOptions) -> R
     set_lock_timeout(&client, options.lock_timeout).await?;
     lock(&client).await?;
     check_server(&client, plan).await?;
-    if live_fingerprint(&client, &plan.options).await? != plan.fingerprint {
+    let live = live_catalog(&client, &plan.options).await?;
+    if fingerprint(&live) != plan.fingerprint {
         return Err(ApplyError::FingerprintMismatch);
     }
+    check_revoker(&client, plan, &live).await?;
     for setting in SESSION {
         run(&client, setting).await.map_err(ApplyError::Setup)?;
     }
@@ -286,6 +299,28 @@ async fn check_server(client: &Client, plan: &Plan) -> Result<(), ApplyError> {
             plan: plan.server_major,
             server,
         });
+    }
+    Ok(())
+}
+
+// A `REVOKE` acts as the owner only for a member of it. Anyone else revokes
+// their own grants, which leaves the privilege without an error.
+async fn check_revoker(client: &Client, plan: &Plan, live: &ObjectCatalog) -> Result<(), ApplyError> {
+    for step in plan.steps.iter().filter(|step| step.sql.starts_with("REVOKE ")) {
+        let Some(owner) = owner_of(live, &step.object) else {
+            continue;
+        };
+        let member: bool = client
+            .query_one("SELECT pg_has_role($1::text::name, 'USAGE')", &[&owner])
+            .await
+            .map_err(ApplyError::Setup)?
+            .get(0);
+        if !member {
+            return Err(ApplyError::Revoker {
+                id: step.id,
+                owner: printable(&owner),
+            });
+        }
     }
     Ok(())
 }

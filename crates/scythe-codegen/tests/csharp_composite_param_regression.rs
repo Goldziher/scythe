@@ -42,6 +42,7 @@ fn csharp_npgsql_encodes_nullable_composite_params_as_text() {
             nullable: true,
             position: 1,
             source_relation: None,
+            sql_type: None,
         }];
         query.composites = vec![address_composite()];
     });
@@ -100,6 +101,7 @@ fn csharp_npgsql_casts_placeholder_tokens_without_prefix_corruption() {
                 nullable: false,
                 position,
                 source_relation: None,
+                sql_type: None,
             })
             .collect();
         query.composites = vec![address_composite()];

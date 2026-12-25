@@ -3,10 +3,10 @@
 use super::*;
 use crate::objects::UnsupportedObject;
 use crate::objects::{
-    ColumnObject, CommentObject, ConstraintObject, ConstraintType, ExtensionObject, ExtensionState, FunctionObject,
-    GeneratedColumn, GrantObject, GrantTarget, Grantee, IdentityColumn, IndexObject, PartitionOf, PolicyCommand,
-    PolicyObject, QualifiedName, RoutineKind, SequenceObject, SequenceSettings, TableObject, TableSecurity,
-    TypeDefinition, TypeObject, ViewObject,
+    ColumnObject, CommentObject, ConstraintObject, ConstraintType, DependencyEdge, ExtensionObject, ExtensionState,
+    FunctionObject, GeneratedColumn, GrantObject, GrantTarget, Grantee, IdentityColumn, IndexObject, PartitionOf,
+    PolicyCommand, PolicyObject, QualifiedName, RoutineKind, SequenceObject, SequenceSettings, TableObject,
+    TableSecurity, TypeDefinition, TypeObject, ViewObject,
 };
 
 fn unsupported(kind: &str, schema: &str, name: String) -> UnsupportedObject {
@@ -687,9 +687,10 @@ fn should_match_function_grants_by_signature_and_column_grants_by_column() {
         ..grant(GrantTarget::Table, "t", "reader")
     });
 
+    // The grant is the same on both sides, so only the function differs.
     assert_eq!(
         summary(&run(&side("a integer"), &side("b integer"))),
-        ["Create grant app.f.integer", "Recreate function app.f.integer"]
+        ["Recreate function app.f.integer"]
     );
     assert_eq!(summary(&run(&column_grant, &granted)), ["Create grant app.t.a"]);
 }
@@ -717,4 +718,55 @@ fn should_report_the_unsupported_objects_of_both_sides_once() {
 
     assert_eq!(diff.unsupported.len(), 2);
     assert!(!diff.is_empty());
+}
+
+#[test]
+fn should_report_only_what_differs_when_a_view_or_function_is_replaced() {
+    let side = |query: &str, body: &str| {
+        let mut side = catalog();
+        side.tables.push(table("t", vec![column("a")]));
+        side.functions.push(function("a integer", body));
+        for (name, query) in [("v", query), ("w", "SELECT a FROM app.v")] {
+            side.views.push(ViewObject {
+                schema: "app".into(),
+                name: name.into(),
+                owner: "owner".into(),
+                materialized: false,
+                options: Vec::new(),
+                query: query.into(),
+                columns: Vec::new(),
+            });
+        }
+        side.constraints.push(ConstraintObject {
+            schema: "app".into(),
+            table: "t".into(),
+            name: "t_check".into(),
+            constraint_type: ConstraintType::Check,
+            definition: "CHECK (app.f(a) <> '')".into(),
+            validated: true,
+            references: None,
+        });
+        let view = |name: &str| object_ref(ObjectKind::View, "app", name, "");
+        side.dependencies = vec![
+            DependencyEdge {
+                dependent: view("w"),
+                referenced: view("v"),
+            },
+            DependencyEdge {
+                dependent: object_ref(ObjectKind::Constraint, "app", "t", "t_check"),
+                referenced: object_ref(ObjectKind::Function, "app", "f", "integer"),
+            },
+        ];
+        side
+    };
+
+    let diff = run(
+        &side("SELECT a FROM app.t", "one"),
+        &side("SELECT a, 1 FROM app.t", "two"),
+    );
+
+    assert_eq!(
+        summary(&diff),
+        ["Replace view app.v.", "Replace function app.f.integer"]
+    );
 }

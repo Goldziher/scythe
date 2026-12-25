@@ -8,6 +8,7 @@ use super::super::change::{Change, Operation, Sides};
 use super::super::diff::object_ref;
 use super::super::format::Phase;
 use super::sql::{dollar_quoted, ident, literal, option_changes, options, qualified};
+use super::under_database_settings;
 use super::{Emitter, Role, column_ref};
 
 pub(super) fn find_table<'a>(catalog: &'a ObjectCatalog, schema: &str, name: &str) -> Option<&'a TableObject> {
@@ -128,6 +129,36 @@ fn binary_coercible(old: &str, new: &str) -> bool {
         }
         _ => old == new,
     }
+}
+
+// Whether converting the values of `old` to `new` may depend on `TimeZone`,
+// `DateStyle` or `IntervalStyle`. Only types known not to are excluded.
+fn reads_settings(old: &str, new: &str) -> bool {
+    const FIXED: [&str; 18] = [
+        "smallint",
+        "integer",
+        "bigint",
+        "numeric",
+        "real",
+        "double precision",
+        "boolean",
+        "text",
+        "character varying",
+        "character",
+        "bit",
+        "bit varying",
+        "uuid",
+        "json",
+        "jsonb",
+        "bytea",
+        "inet",
+        "cidr",
+    ];
+    let fixed = |sql_type: &str| {
+        let base = sql_type.trim_end_matches("[]");
+        FIXED.contains(&base.split_once('(').map_or(base, |(name, _)| name))
+    };
+    !(fixed(old) && fixed(new))
 }
 
 // A default that is evaluated for each existing row rewrites the table.
@@ -268,6 +299,7 @@ impl Emitter<'_> {
         let Some(table) = find_table(self.live, &object.schema, &object.name) else {
             return;
         };
+        self.outside_partitions(table);
         // A partition goes with its parent.
         let with_parent = table.partition_of.as_ref().is_some_and(|of| {
             find_table(self.desired, &of.parent.schema, &of.parent.name).is_none()
@@ -279,6 +311,19 @@ impl Emitter<'_> {
         let sql = format!("DROP TABLE {}", qualified(&table.schema, &table.name));
         let phase = self.drop_phase(object);
         self.push(Role::Drop, phase, object, operation, sql).destructive(true);
+    }
+
+    // A plan of some schemas must not drop what is in the others.
+    fn outside_partitions(&mut self, table: &TableObject) {
+        let live = self.live;
+        let below = live
+            .outside_partitions
+            .iter()
+            .filter(|p| p.table.schema == table.schema && p.table.name == table.name);
+        for found in below {
+            let partition = object_ref(ObjectKind::Table, &found.partition.schema, &found.partition.name, "");
+            self.cannot("partition of a dropped table outside the selected schemas", &partition);
+        }
     }
 
     pub(super) fn alter_table(&mut self, object: &ObjectRef, sides: &Sides<TableObject>) {
@@ -433,7 +478,17 @@ impl Emitter<'_> {
             // No `USING`: an explicit cast truncates what an assignment
             // refuses.
             let coercible = binary_coercible(&old.sql_type, &new.sql_type);
-            self.alter_step(at, &format!("TYPE {}{collate}", new.sql_type), Operation::Alter)
+            let mut sql = format!(
+                "ALTER TABLE {} ALTER COLUMN {} TYPE {}{collate}",
+                at.table,
+                ident(&at.object.member),
+                new.sql_type
+            );
+            if old.sql_type != new.sql_type && reads_settings(&old.sql_type, &new.sql_type) {
+                sql = under_database_settings(&sql);
+            }
+            self.push(Role::Define, Phase::Columns, at.object, Operation::Alter, sql)
+                .rank(at.rank)
                 .destructive(!coercible)
                 .locking(!coercible || old.collation != new.collation);
         }
@@ -505,7 +560,9 @@ impl Emitter<'_> {
                     identity.sequence.as_ref(),
                 );
                 let action = format!("ADD GENERATED {when} AS IDENTITY{sequence}");
-                self.alter_step(at, &action, Operation::Alter);
+                // The new sequence starts over among the values the column holds.
+                self.alter_step(at, &action, Operation::Alter)
+                    .destructive(!at.new_table);
             }
             (Some(_), None) => {
                 self.alter_step(at, "DROP IDENTITY", Operation::Alter).destructive(true);

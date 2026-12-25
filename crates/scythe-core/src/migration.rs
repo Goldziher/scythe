@@ -36,6 +36,7 @@ use std::ops::Range;
 use crate::dialect::SqlDialect;
 use crate::errors::ScytheError;
 use crate::sql_scan::{LexOptions, outside_mask, sql_regions};
+use crate::sql_split::line_starts;
 
 const BYTE_ORDER_MARK: char = '\u{FEFF}';
 
@@ -177,24 +178,29 @@ pub fn without_byte_order_mark(sql: &str) -> Cow<'_, str> {
 // The lines of `text`, each with its marker when it is one. A line is a marker
 // only when its first non-space byte opens a comment, not when it falls inside
 // a string, a block comment or a dollar-quoted body.
-fn lines(text: &str, regions: &[Range<usize>]) -> Vec<Line> {
-    let mut start = 0;
-    text.split_inclusive('\n')
+// Lines end where the dialect ends a `--` comment, so a marker after a lone
+// carriage return is found wherever SQL after it would run.
+fn lines(text: &str, regions: &[Range<usize>], options: LexOptions) -> Vec<Line> {
+    let starts = line_starts(text, options.cr_ends_line_comments);
+    let ends = starts.iter().copied().skip(1).chain([text.len()]);
+    starts
+        .iter()
+        .copied()
+        .zip(ends)
+        .filter(|(start, end)| start < end)
         .enumerate()
-        .map(|(index, raw)| {
-            let end = start + raw.len();
+        .map(|(index, (start, end))| {
+            let raw = &text[start..end];
             let first_byte = end - raw.trim_start().len();
             let opens_region = regions.binary_search_by_key(&first_byte, |region| region.start).is_ok();
             let marker = if opens_region { parse_directive(raw) } else { None };
-            let line = Line {
+            Line {
                 number: index + 1,
                 start,
                 end,
                 marker,
                 no_transaction: opts_out_of_transaction(marker, raw),
-            };
-            start = end;
-            line
+            }
         })
         .collect()
 }
@@ -223,7 +229,7 @@ fn first_down_marker(lines: &[Line]) -> Option<usize> {
 /// [`up_section`] to read a node-pg-migrate file.
 pub(crate) fn strip_down_section(sql: &str, options: LexOptions) -> Cow<'_, str> {
     let text = without_byte_order_mark(sql);
-    let end = first_down_marker(&lines(&text, &sql_regions(&text, options))).unwrap_or(text.len());
+    let end = first_down_marker(&lines(&text, &sql_regions(&text, options), options)).unwrap_or(text.len());
     match text {
         Cow::Borrowed(text) => Cow::Borrowed(&text[..end]),
         Cow::Owned(mut text) => {
@@ -244,17 +250,23 @@ pub fn without_down_section<'a>(sql: &'a str, dialect: &SqlDialect) -> Cow<'a, s
 /// [`without_down_section`] does not safely leave out, for a reader that must
 /// neither run a down section nor silently drop part of the schema: SQL follows
 /// a marker the cut keeps (node-pg-migrate's, or one inside an unclosed goose
-/// `StatementBegin`), or the cut is made at a marker with no up marker before it.
+/// `StatementBegin`), the cut is made at a marker with no up marker before it,
+/// or a dbmate or goose up marker follows the cut, which drops what it opens.
 pub fn unsafe_down_marker(sql: &str, dialect: &SqlDialect) -> Option<usize> {
     let options = LexOptions::for_dialect(dialect);
     let text = without_byte_order_mark(sql);
     let regions = sql_regions(&text, options);
     let outside = outside_mask(text.len(), &regions);
-    let lines = lines(&text, &regions);
+    let lines = lines(&text, &regions, options);
     let cut = first_down_marker(&lines).unwrap_or(text.len());
+    let cut_line = lines.iter().find(|line| line.start == cut).map(|line| line.number);
     let mut up = Vec::new();
     for line in &lines {
         match line.marker {
+            // node-pg-migrate's loose pattern also matches ordinary comments.
+            Some((format, Directive::Up)) if line.start > cut && format != SectionFormat::NodePgMigrate => {
+                return cut_line;
+            }
             Some((format, Directive::Up)) => up.push(format),
             Some((format, Directive::Down)) => {
                 let unsafe_cut = line.start == cut && !up.contains(&format);
@@ -301,7 +313,7 @@ pub fn read_up_section(sql: &str, format: SectionFormat, dialect: &SqlDialect) -
     let options = LexOptions::for_dialect(dialect);
     let text = without_byte_order_mark(sql);
     let regions = sql_regions(&text, options);
-    let lines = lines(&text, &regions);
+    let lines = lines(&text, &regions, options);
     let up = up_range(&text, &lines, &outside_mask(text.len(), &regions), format)?;
     let no_transaction = lines
         .iter()
@@ -374,11 +386,13 @@ fn up_range(text: &str, lines: &[Line], outside: &[bool], format: SectionFormat)
     Ok(start..text.len())
 }
 
-// `text` with every byte outside `keep` replaced by a space, except `\n`.
+// `text` with every byte outside `keep` replaced by a space, except `\n` and a
+// `\r` that ends a line on its own.
 fn blank_outside(text: &str, keep: &Range<usize>) -> String {
     let mut blanked = String::with_capacity(text.len());
     for (index, character) in text.char_indices() {
-        if keep.contains(&index) || character == '\n' {
+        let lone_cr = character == '\r' && text.as_bytes().get(index + 1) != Some(&b'\n');
+        if keep.contains(&index) || character == '\n' || lone_cr {
             blanked.push(character);
         } else {
             blanked.extend(std::iter::repeat_n(' ', character.len_utf8()));
@@ -491,6 +505,20 @@ mod tests {
     }
 
     #[test]
+    fn should_end_a_marker_line_at_a_lone_carriage_return_where_the_dialect_does() {
+        for (up, down) in [("-- +goose Up", "-- +goose Down"), ("-- migrate:up", "-- migrate:down")] {
+            let sql = format!("{up}\rCREATE TABLE t (id int);\r{down}\rDROP TABLE t;\r");
+            let kept = format!("{up}\rCREATE TABLE t (id int);\r");
+            assert_eq!(without_down_section(&sql, &SqlDialect::PostgreSQL), kept);
+        }
+        let sql = "-- +goose Up\rCREATE TABLE t (id int);\r-- +goose Down\rDROP TABLE t;\r";
+        let up = up_section(sql, SectionFormat::Goose, &SqlDialect::PostgreSQL).unwrap();
+        // The line breaks stay, so a finding keeps its line.
+        assert_eq!(up.matches('\r').count(), 4);
+        assert_eq!(up.trim(), "CREATE TABLE t (id int);");
+    }
+
+    #[test]
     fn should_ignore_a_byte_order_mark_when_stripping_the_down_section() {
         let input = "\u{FEFF}-- migrate:up\r\nCREATE TABLE t (id int);\r\n-- migrate:down\r\nDROP TABLE t;\r\n";
 
@@ -510,6 +538,20 @@ mod tests {
         ];
         for input in cases {
             assert_eq!(strip_down_section(input, POSTGRES), input, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn should_report_a_down_marker_before_a_later_up_marker() {
+        for (up, down) in [("-- +goose Up", "-- +goose Down"), ("-- migrate:up", "-- migrate:down")] {
+            let sql = format!("{up}\nCREATE TABLE a (i int);\n{down}\nDROP TABLE a;\n{up}\nCREATE TABLE b (i int);\n");
+            assert_eq!(unsafe_down_marker(&sql, &SqlDialect::PostgreSQL), Some(3), "{sql}");
+            let ordinary = format!("{up}\nCREATE TABLE a (i int);\n{down}\nDROP TABLE a;\n");
+            assert_eq!(
+                unsafe_down_marker(&ordinary, &SqlDialect::PostgreSQL),
+                None,
+                "{ordinary}"
+            );
         }
     }
 

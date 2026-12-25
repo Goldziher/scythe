@@ -760,6 +760,7 @@ mod tests {
                 nullable: false,
                 position: 2,
                 source_relation: None,
+                sql_type: None,
             }];
         });
         let ctx = LintContext::new(

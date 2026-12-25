@@ -261,12 +261,25 @@ fn plan_keeps_the_migration_history_table_it_is_told_about() {
     let fixture = Fixture::new(
         "history",
         "CREATE SCHEMA ops; CREATE TABLE ops.versions (version text PRIMARY KEY); \
-         CREATE TABLE \"Applied\" (version text PRIMARY KEY)",
+         CREATE TABLE \"Applied\" (version text PRIMARY KEY); \
+         CREATE TABLE SchemaMigrations (version text PRIMARY KEY); \
+         CREATE TABLE ops.Ledger (version text PRIMARY KEY)",
     );
     fixture.declare("CREATE SCHEMA ops;\n");
 
     let clean = fixture
-        .scythe(&["plan", "--history-table", "ops.versions", "--history-table", "Applied"])
+        .scythe(&[
+            "plan",
+            "--history-table",
+            "ops.versions",
+            "--history-table",
+            "Applied",
+            // As `migrate --table` takes it, which creates it in lower case.
+            "--history-table",
+            "SchemaMigrations",
+            "--history-table",
+            "Ops.Ledger",
+        ])
         .code(0);
     let dropped = fixture.scythe(&["plan"]).code(2);
 
@@ -392,4 +405,50 @@ fn the_ci_gate_of_the_guide_passes_only_plans_that_need_no_allowance() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+#[test]
+fn apply_refuses_with_exit_2_to_revoke_as_a_role_that_does_not_own_the_object() {
+    let role = format!("scythe_weak_{}", std::process::id());
+    execute(
+        &url(),
+        &format!(
+            "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'plan_reader') THEN \
+               CREATE ROLE plan_reader; END IF; END $$; \
+             DROP ROLE IF EXISTS {role}; CREATE ROLE {role} LOGIN PASSWORD 'weak'; \
+             GRANT plan_reader TO {role}"
+        ),
+    );
+    execute(
+        &shadow_url(),
+        "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'plan_reader') THEN \
+           CREATE ROLE plan_reader; END IF; END $$",
+    );
+    let fixture = Fixture::new(
+        "revoker",
+        "CREATE TABLE t (id integer); GRANT SELECT ON t TO plan_reader",
+    );
+    fixture.declare("CREATE TABLE t (id integer);\n");
+    fixture.scythe(&["plan", "--grants", "--output", "plan.json"]).code(2);
+    let (_, server) = fixture
+        .target()
+        .split_once('@')
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .unwrap();
+    let weak = format!("postgres://{role}:weak@{server}");
+
+    let refused = fixture.scythe(&["apply", "plan.json", "--database-url", &weak]).code(2);
+    let held = block_on(async {
+        connect(&fixture.target())
+            .await
+            .query_one("SELECT has_table_privilege('plan_reader', 't', 'SELECT')", &[])
+            .await
+            .expect("query")
+            .get::<_, bool>(0)
+    });
+
+    fixture.drop_database();
+    execute(&url(), &format!("DROP ROLE {role}"));
+    assert!(stderr(&refused).contains("owner"), "{}", stderr(&refused));
+    assert!(held);
 }

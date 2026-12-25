@@ -17,27 +17,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   live database differs from it, object by object; `scythe_inspect::plan::diff` compares two catalogs without a
   database. The schema files run on a separate server unless the target's own is opted in to with a dedicated
   unprivileged role. Objects the comparison cannot plan are reported as unsupported, and nothing is detected as
-  renamed. Definitions that only the server's deparser tells apart count as equal, and what depends on a replaced
-  object is reported as created again. Schema files are trusted input.
+  renamed. Definitions that only the server's deparser tells apart count as equal. Only what differs is reported: a
+  dependent that a replacement would take along is not listed as created again. Schema files are trusted input.
 - `scythe_inspect::plan::Plan` turns that comparison into a versioned JSON plan: ordered SQL statements, each
   classified as destructive, locking or security relevant, a fingerprint of the live catalog and a readable rendering.
-  Changes it cannot make are reported as unsupported and leave the plan without steps.
+  Changes it cannot make are reported as unsupported and leave the plan without steps, a revoke of a grant another
+  role made and a drop that would take partitions of unselected schemas among them. Column type conversions that read
+  `TimeZone`, `DateStyle` or `IntervalStyle` run under the database's settings.
 - `scythe plan` prints the statements between a live PostgreSQL database and its schema files and saves them as JSON;
   `scythe apply` (`scythe_inspect::plan::apply`) runs a saved plan under an advisory lock and `lock_timeout`, after
   checking the server's major version and the fingerprint, with `--allow-destructive`, `--allow-locking` and
-  `--allow-security` gates. The plan file is trusted input. Migration history tables are not dropped:
+  `--allow-security` gates. A revoke the connecting role could not carry out refuses the plan. The plan file is
+  trusted input. Migration history tables are not dropped:
   `scythe_schema_migrations`, and those named with `--history-table`. Exit codes: 0 done or no changes, 1 error, 2 changes
   pending, an object that cannot be planned or a refused plan.
 - `[plan]` in `scythe.toml` sets the `schemas`, `grants`, `ownership` and `history_tables` of `scythe plan`.
   `scythe plan --format github` adds GitHub Actions annotations for flagged steps and unplannable objects, and the
   plan and apply guide has a CI gate workflow.
+- PostgreSQL system relations and functions resolve without schema stubs: the common `pg_catalog` tables and views,
+  the common `information_schema` views (qualified only), and system functions such as `sha256`, `convert_to`,
+  `to_regclass`, `pg_get_*` and `has_*_privilege`, whose bare `$n` arguments are typed. Relations and functions the
+  schema declares still win. DuckDB and Redshift are unaffected (#418).
+- `oid` and `reg*` types map to `int64`. As with system columns, selecting a value of an internal catalog type
+  (`oid`, `reg*`, `xid`, `xid8`, `cid`, `tid`, an array of one of these, `"char"`, `"char"[]`, `pg_node_tree`,
+  `aclitem[]`, `oidvector`, `int2vector`) is an error that names the cast to add, unless the backend decodes it.
+  The value keeps its type through casts to such a type, `coalesce`, `CASE`, scalar subqueries, aggregates, set
+  operations and declared function results.
+- The system columns (`tableoid`, `xmin`, ...) of the built-in system tables resolve.
+- `Catalog::from_ddl_for_engine` and `from_up_ddl_for_engine` set the engine before the schema is replayed.
+- A `$n` parameter that PostgreSQL types (at its first use) as `oid`, `reg*`, `"char"` or an array of one is likewise
+  an error naming the cast (`$1::bigint::oid`, `$1::text::regclass`), including for your own `oid` columns and system
+  columns, but only where the generated code cannot bind it: every such type for `rust-sqlx` and
+  `rust-tokio-postgres`, `reg*` and `"char"` for `python-asyncpg`, and `regnamespace`, `regrole` and `regcollation`
+  for the Elixir backends.
+- `AnalyzedParam` has a new `sql_type` field carrying that type. Code that builds the struct field by field has to set
+  it (`sql_type: None`).
 
 ### Fixed
 
 - Splitting PostgreSQL SQL ends a `--` comment at a carriage return, as the server does. A file with CR line endings
-  was read as one comment.
+  was read as one comment. A migration marker after a lone carriage return is found the same way, so a down
+  section in such a file is left out rather than run.
 - `scythe inspect` no longer fails the unused-index (SC-INS15) or table-bloat (SC-INS25) check as a whole when an index
   or table is dropped while it runs.
+- A placeholder under nested casts inside `= ANY(...)` (`$1::bigint[]::oid[]`) is bound instead of reported as unbound.
+- The CLI now tells the analyzer which `engine` a schema is for, views in the schema included; before, every engine of
+  the PostgreSQL dialect was analyzed as PostgreSQL itself. Redshift and DuckDB queries no longer resolve
+  PostgreSQL's system catalog, functions, system columns or nested `json_agg` structs, CockroachDB no longer gets the
+  system columns, and `@optional` on a Redshift `LIMIT` or `OFFSET` is rejected.
 - A rejected `@optional` in a `SET` assignment now names `@nullable` as the annotation to use.
 - A set-returning function called with a column definition list (`jsonb_to_recordset($1::jsonb) AS r(id BIGINT, name TEXT)`, and `json_to_recordset`, `jsonb_to_record`, `json_to_record`) is analyzed with the list as its output columns, in `FROM`, `LATERAL` joins, CTEs and `INSERT ... SELECT`, instead of failing with `UNKNOWN_TABLE` or `UNKNOWN_FUNCTION` (#413). Columns are nullable, as a missing JSON key yields NULL. Only these built-ins (bare or `pg_catalog.`-qualified) qualify; functions declared in the schema keep their declared columns and types, and a misspelled or otherwise qualified name still fails. A declared function that returns `record` or `SETOF record` has no columns of its own, so it takes them from the list too instead of failing with `UNRESOLVED_TYPE`.
 

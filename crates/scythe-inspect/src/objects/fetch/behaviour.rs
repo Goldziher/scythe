@@ -21,8 +21,12 @@ fn grantee(role: Option<String>) -> Grantee {
 
 // `pg_get_functiondef` prints the `SET` clauses in the order they were set, so
 // two equal functions could differ. A value may span lines: a clause ends where
-// its quotes are balanced.
-fn sort_settings(definition: &str) -> String {
+// its quotes are balanced. A body may hold such lines too, so only the
+// `settings` clauses of the header are sorted.
+fn sort_settings(definition: &str, settings: usize) -> String {
+    if settings == 0 {
+        return definition.to_string();
+    }
     let unbalanced = |text: &str| text.matches('\'').count() % 2 == 1;
     let lines: Vec<&str> = definition.split('\n').collect();
     let mut quoted = false;
@@ -36,7 +40,7 @@ fn sort_settings(definition: &str) -> String {
     };
     let mut clauses: Vec<String> = Vec::new();
     let mut end = start;
-    while end < lines.len() && lines[end].starts_with(" SET ") {
+    while clauses.len() < settings && end < lines.len() && lines[end].starts_with(" SET ") {
         let mut clause = lines[end].to_string();
         end += 1;
         while unbalanced(&clause) && end < lines.len() {
@@ -51,6 +55,14 @@ fn sort_settings(definition: &str) -> String {
     sorted.extend(clauses.iter().map(String::as_str));
     sorted.extend(&lines[end..]);
     sorted.join("\n")
+}
+
+// What the privilege query finds; `delegated` repeats some of `grants`.
+#[derive(Default)]
+pub(super) struct Grants {
+    pub(super) grants: Vec<GrantObject>,
+    pub(super) revocations: Vec<GrantObject>,
+    pub(super) delegated: Vec<GrantObject>,
 }
 
 fn grant(row: &Row) -> Result<GrantObject, InspectError> {
@@ -97,6 +109,7 @@ impl Reader<'_> {
             .map(|row| {
                 let mut config: Vec<String> = row.get("config");
                 config.sort();
+                let settings = config.len();
                 Ok(FunctionObject {
                     schema: row.get("schema"),
                     name: row.get("name"),
@@ -112,7 +125,7 @@ impl Reader<'_> {
                     language: row.get("language"),
                     security_definer: row.get("security_definer"),
                     config,
-                    definition: sort_settings(deparsed(row, "functions", "definition")?.trim()),
+                    definition: sort_settings(deparsed(row, "functions", "definition")?.trim(), settings),
                 })
             })
             .collect()
@@ -194,7 +207,7 @@ impl Reader<'_> {
             .collect()
     }
 
-    pub(super) async fn grants(&self) -> Result<(Vec<GrantObject>, Vec<GrantObject>), InspectError> {
+    pub(super) async fn grants(&self) -> Result<Grants, InspectError> {
         // An object with a NULL ACL has the built-in privileges `acldefault`
         // names; columns have none. Grants by several grantors are one.
         let relation_scope = owned_in_scope("pg_class", "c.oid");
@@ -232,13 +245,14 @@ impl Reader<'_> {
              ) \
              SELECT o.target, o.schema, o.name, o.signature, o.column_name, \
                     CASE WHEN x.grantee <> 0 THEN pg_get_userbyid(x.grantee)::text END AS grantee, \
-                    x.privilege_type AS privilege, bool_or(x.is_grantable) AS grantable, false AS revoked \
+                    x.privilege_type AS privilege, bool_or(x.is_grantable) AS grantable, false AS revoked, \
+                    bool_or(x.grantor <> o.owner) AS delegated \
              FROM object o CROSS JOIN LATERAL aclexplode(o.acl) x \
              WHERE x.grantee <> o.owner \
              GROUP BY 1, 2, 3, 4, 5, 6, 7 \
              UNION ALL \
              SELECT o.target, o.schema, o.name, o.signature, o.column_name, \
-                    pg_get_userbyid(o.owner)::text, x.privilege_type, false, true \
+                    pg_get_userbyid(o.owner)::text, x.privilege_type, false, true, false \
              FROM object o CROSS JOIN LATERAL aclexplode(acldefault(o.letter, o.owner)) x \
              WHERE o.letter IS NOT NULL AND x.grantee = o.owner \
                AND NOT EXISTS (SELECT 1 FROM aclexplode(o.acl) held \
@@ -248,17 +262,19 @@ impl Reader<'_> {
             type_scope = owned_in_scope("pg_type", "t.oid"),
         );
         let rows = self.rows("grants", &sql).await?;
-        let mut grants = Vec::new();
-        let mut revocations = Vec::new();
+        let mut out = Grants::default();
         for row in &rows {
+            if row.get("delegated") {
+                out.delegated.push(grant(row)?);
+            }
             let list = if row.get("revoked") {
-                &mut revocations
+                &mut out.revocations
             } else {
-                &mut grants
+                &mut out.grants
             };
             list.push(grant(row)?);
         }
-        Ok((grants, revocations))
+        Ok(out)
     }
 }
 
@@ -271,9 +287,25 @@ mod tests {
         let definition = "CREATE FUNCTION f()\n SET work_mem TO '4MB'\n SET app.note TO 'two\n SET lines'\n\
                           AS $$\n SET b TO 1\n SET a TO 2\n$$";
         assert_eq!(
-            sort_settings(definition),
+            sort_settings(definition, 2),
             "CREATE FUNCTION f()\n SET app.note TO 'two\n SET lines'\n SET work_mem TO '4MB'\n\
              AS $$\n SET b TO 1\n SET a TO 2\n$$"
         );
+    }
+
+    #[test]
+    fn should_leave_the_body_of_a_function_without_settings_alone() {
+        let definition = "CREATE FUNCTION f()\n RETURNS void\n LANGUAGE plpgsql\nAS $function$\nBEGIN\n \
+                          SET LOCAL app.mode = 'second';\n SET LOCAL app.mode = 'first';\nEND $function$";
+        assert_eq!(sort_settings(definition, 0), definition);
+    }
+
+    #[test]
+    fn should_sort_no_more_clauses_than_the_function_has_settings() {
+        let definition = "CREATE FUNCTION f()\n SET work_mem TO '4MB'\nBEGIN ATOMIC\n UPDATE t\n SET b = 1,\n a = 2;\n\
+                          END";
+        assert_eq!(sort_settings(definition, 1), definition);
+        let adjacent = "CREATE FUNCTION f()\n SET work_mem TO '4MB'\n SET a = 1";
+        assert_eq!(sort_settings(adjacent, 1), adjacent);
     }
 }

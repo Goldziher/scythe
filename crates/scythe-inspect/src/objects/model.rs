@@ -47,6 +47,14 @@ pub struct ObjectCatalog {
     /// Default privileges the owner of an object no longer holds. Empty unless
     /// grants were asked for.
     pub owner_revocations: Vec<GrantObject>,
+    /// Those of [`Self::grants`] that a role other than the object's owner
+    /// made. Revoking as the owner leaves them in place.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub delegated_grants: Vec<GrantObject>,
+    /// Partitions, at any depth, of a table that was read which are themselves
+    /// in a schema that was not. Dropping the table drops them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outside_partitions: Vec<OutsidePartition>,
     /// What can be changed on the objects an extension owns. Both sides of a
     /// comparison have the extension's own, so only a difference matters.
     pub extension_state: Vec<ExtensionState>,
@@ -192,6 +200,14 @@ pub struct SequenceObject {
 pub struct QualifiedName {
     pub schema: String,
     pub name: String,
+}
+
+/// A partition that was not read, below a table that was.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct OutsidePartition {
+    /// The table that was read.
+    pub table: QualifiedName,
+    pub partition: QualifiedName,
 }
 
 /// The parent of a partition and the rows it takes.
@@ -522,6 +538,8 @@ impl ObjectCatalog {
         self.policies.sort();
         self.grants.sort();
         self.owner_revocations.sort();
+        self.delegated_grants.sort();
+        self.outside_partitions.sort();
         self.extension_state.sort();
         self.comments.sort();
         self.dependencies.sort();
