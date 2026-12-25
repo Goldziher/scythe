@@ -12,7 +12,9 @@ use super::super::{
     OutsidePartition, PartitionOf, QualifiedName, SequenceObject, SequenceSettings, TableObject, TableSecurity,
     ViewObject,
 };
-use super::{COLUMN_OPTIONS, Reader, deparsed, expression, in_scope, owned_in_scope};
+use super::{
+    COLUMN_COMPRESSION, COLUMN_OPTIONS, COLUMN_STORAGE, Reader, deparsed, expression, in_scope, owned_in_scope,
+};
 
 // `reloptions` in a fixed order: the server keeps the order they were set in.
 // Those of a table's TOAST relation are the table's `toast.` parameters.
@@ -169,9 +171,7 @@ impl Reader<'_> {
              a.attnotnull AS not_null, a.attgenerated::text AS generated, a.attidentity::text AS identity, \
              d.adbin IS NOT NULL AS has_default, pg_get_expr(d.adbin, d.adrelid) AS default_expr, sc.relname::text AS seq_name, {SEQUENCE_COLUMNS}, \
              nullif(a.attstattarget, -1)::int4 AS statistics, \
-             CASE WHEN a.attstorage <> ty.typstorage THEN CASE a.attstorage WHEN 'p' THEN 'PLAIN' \
-                  WHEN 'e' THEN 'EXTERNAL' WHEN 'm' THEN 'MAIN' ELSE 'EXTENDED' END END AS storage, \
-             CASE to_jsonb(a) ->> 'attcompression' WHEN 'p' THEN 'pglz' WHEN 'l' THEN 'lz4' END AS compression, \
+             {COLUMN_STORAGE} AS storage, {COLUMN_COMPRESSION} AS compression, \
              {COLUMN_OPTIONS} AS column_options \
              FROM pg_attribute a \
              JOIN pg_class c ON c.oid = a.attrelid \
