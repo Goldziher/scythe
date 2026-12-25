@@ -94,7 +94,7 @@ The `version` input accepts `0.20.1` or `v0.20.1`; omit it or pass `latest` to r
 release. Set `github-token` only when the default workflow token cannot read release metadata.
 
 Every download is checked against the release's SHA-256 checksum file before installation. The
-action supports native x64 and ARM64 Linux runners and ARM64 macOS runners; Intel macOS runners fail with an error. Windows x64 and ARM64 runners install
+action supports native x64 and ARM64 Linux runners and ARM64 macOS runners; on Intel macOS runners it installs only releases before 0.23.0. Windows x64 and ARM64 runners install
 the x64 Windows binary; Windows ARM64 therefore requires x64 emulation.
 
 The step exposes these outputs:
