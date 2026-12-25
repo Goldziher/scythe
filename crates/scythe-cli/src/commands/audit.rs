@@ -22,6 +22,7 @@ use scythe_core::dialect::SqlDialect;
 use scythe_core::fragments::FragmentLibrary;
 use scythe_core::maintenance::{MaintenanceKind, classify_maintenance_statement};
 use scythe_core::parser::{Annotations, rewrite_postgres_row_locks, rewrite_postgres_trigger_arguments};
+use scythe_core::sql_scan::{SqlSpanKind, tokenize_sql};
 use scythe_lint::audit::lock_table::{Rewrite, StatementLock};
 use scythe_lint::reporters::{Finding, Format};
 use scythe_lint::rules::parse::{UnanalysedStatement, UnparseableQuery};
@@ -1652,6 +1653,7 @@ pub(crate) fn run_security_rules_over_sql(
         starts,
     } = parse_statements_lenient(dialect, sql);
     let suppressions = SuppressionSet::from_statement_starts(sql, &starts, dialect);
+    let uncommented = blank_comments(sql, *dialect);
     let mut file = build_file_context(sql, file_options.clone().for_dialect(*dialect), &starts, &statements);
     if !ignore_suppressions {
         file = file.with_suppressions(suppressions.clone());
@@ -1724,7 +1726,7 @@ pub(crate) fn run_security_rules_over_sql(
             }
         };
 
-        let annotations = if declares_optional_parameter(sql, &starts, idx) {
+        let annotations = if declares_optional_parameter(sql, &uncommented, &starts, idx) {
             &optional_annotations
         } else {
             &empty_annotations
@@ -1769,23 +1771,48 @@ fn statement_source<'a>(sql: &'a str, starts: &[usize], idx: usize) -> &'a str {
     sql.get(starts[idx]..end).unwrap_or(sql)
 }
 
+/// `sql` with its comments blanked byte for byte, line breaks kept, so a line
+/// holds only comments exactly where it is blank here.
+fn blank_comments(sql: &str, dialect: SqlDialect) -> String {
+    tokenize_sql(sql, dialect)
+        .into_iter()
+        .map(|(kind, text)| match kind {
+            SqlSpanKind::LineComment | SqlSpanKind::BlockComment => text
+                .bytes()
+                .map(|byte| if byte == b'\n' { '\n' } else { ' ' })
+                .collect(),
+            _ => text,
+        })
+        .collect()
+}
+
 /// Whether statement `idx` is annotated `@optional`: in the comment lines above
 /// it, or inside it. The text up to the next statement ends with that
-/// statement's comment lines, which are not this one's.
-fn declares_optional_parameter(sql: &str, starts: &[usize], idx: usize) -> bool {
-    let is_comment_or_blank = |line: &&str| {
-        let line = line.trim_start();
-        line.is_empty() || line.starts_with("--")
-    };
+/// statement's comment lines, which are not this one's. `uncommented` is `sql`
+/// through [`blank_comments`].
+fn declares_optional_parameter(sql: &str, uncommented: &str, starts: &[usize], idx: usize) -> bool {
     let marks = |line: &str| line.contains("@optional");
-    let above = sql.get(..starts[idx]).unwrap_or_default();
-    let mut body: Vec<&str> = statement_source(sql, starts, idx).lines().collect();
+    let is_comment_or_blank = |(_, code): &(&str, &str)| code.trim().is_empty();
+    let start = starts[idx];
+    let end = starts.get(idx + 1).copied().unwrap_or(sql.len());
+    let lines = |range: std::ops::Range<usize>| {
+        let text = sql.get(range.clone()).unwrap_or_default();
+        let code = uncommented.get(range).unwrap_or_default();
+        text.lines().zip(code.lines()).collect::<Vec<_>>()
+    };
+    let above = lines(0..start);
+    let mut body = lines(start..end);
     if idx + 1 < starts.len() {
         while body.last().is_some_and(is_comment_or_blank) {
             body.pop();
         }
     }
-    above.lines().rev().take_while(is_comment_or_blank).any(marks) || body.into_iter().any(marks)
+    above
+        .iter()
+        .rev()
+        .take_while(|line| is_comment_or_blank(line))
+        .chain(&body)
+        .any(|(line, _)| marks(line))
 }
 
 /// The per-file migration context: transaction state, search path and

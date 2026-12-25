@@ -1707,6 +1707,7 @@ impl Catalog {
                     let mut nullable = !is_serial;
                     let mut default = None;
                     let mut primary_key = false;
+                    let mut deferrable_key = false;
 
                     for opt_def in &column_def.options {
                         match &opt_def.option {
@@ -1715,8 +1716,9 @@ impl Catalog {
                             ColumnOption::Default(expr) => {
                                 default = Some(expr.to_string());
                             }
-                            ColumnOption::PrimaryKey(_) => {
+                            ColumnOption::PrimaryKey(key) => {
                                 primary_key = true;
+                                deferrable_key |= is_deferrable(key);
                                 // SQLite supports neither adding a
                                 // primary-key column nor `WITHOUT
                                 // ROWID`/`STRICT` on an existing table, so
@@ -1735,6 +1737,7 @@ impl Catalog {
                         }
                     }
 
+                    table.primary_key_unproven |= deferrable_key;
                     table.columns.push(Column {
                         name: col_name,
                         sql_type,

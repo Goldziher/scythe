@@ -153,23 +153,47 @@ struct SelectHits<'a> {
     hits: Vec<MatcherHit>,
     // CTE names visible to the current `SELECT`; later entries shadow earlier ones.
     ctes: CteScope,
-    // How many names each enclosing query added to `ctes`, innermost last.
-    frames: Vec<usize>,
+    // One entry per enclosing query, innermost last.
+    frames: Vec<Frame>,
+}
+
+struct Frame {
+    // The length of `ctes` before this query added its names.
+    outer: usize,
+    // The bodies of a `WITH` without `RECURSIVE`, each of which sees only the names before it.
+    bodies: Vec<*const Query>,
+    // The names taken out of scope while this query, one of those bodies, is visited.
+    hidden: CteScope,
 }
 
 impl Visitor for SelectHits<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        let hidden = self.frames.last().map_or_else(Vec::new, |parent| {
+            match parent.bodies.iter().position(|body| std::ptr::eq(*body, query)) {
+                Some(index) => self.ctes.split_off(parent.outer + index),
+                None => Vec::new(),
+            }
+        });
         let outer = self.ctes.len();
         self.proof.bind_ctes(query, &mut self.ctes);
-        self.frames.push(self.ctes.len() - outer);
+        let bodies = query
+            .with
+            .iter()
+            .filter(|with| !with.recursive)
+            .flat_map(|with| &with.cte_tables)
+            .map(|cte| std::ptr::from_ref(cte.query.as_ref()))
+            .collect();
+        self.frames.push(Frame { outer, bodies, hidden });
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
-        let added = self.frames.pop().unwrap_or(0);
-        self.ctes.truncate(self.ctes.len() - added);
+        if let Some(frame) = self.frames.pop() {
+            self.ctes.truncate(frame.outer);
+            self.ctes.extend(frame.hidden);
+        }
         ControlFlow::Continue(())
     }
 
