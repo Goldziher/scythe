@@ -15,8 +15,29 @@ use crate::objects::{ObjectCatalog, ObjectKind, ObjectRef, UnsupportedObject};
 
 use super::change::{Change, ChangeDetail, Operation};
 use super::diff::{DiffOptions, differences, object_ref};
-use super::format::{Phase, PlanOptions, Step};
+use super::format::{Phase, PlanOptions, SESSION, Step};
 use super::{Comparison, order};
+
+// `statement` run under the settings the database gives the session, which
+// its data was written under, in place of those the plan's text needs.
+fn under_database_settings(statement: &str) -> String {
+    const CONVERSION: [&str; 3] = ["timezone", "datestyle", "intervalstyle"];
+    let mut body = String::from(" BEGIN ");
+    for name in CONVERSION {
+        body.push_str(&format!("SET LOCAL {name} TO DEFAULT; "));
+    }
+    body.push_str(&format!("{statement}; "));
+    for setting in SESSION {
+        let restored = setting
+            .strip_prefix("SET ")
+            .filter(|rest| CONVERSION.iter().any(|name| rest.starts_with(name)));
+        if let Some(restored) = restored {
+            body.push_str(&format!("SET LOCAL {restored}; "));
+        }
+    }
+    body.push_str("END ");
+    format!("DO {}", sql::dollar_quoted(&body))
+}
 
 /// What a statement does to its object, which decides how it is ordered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

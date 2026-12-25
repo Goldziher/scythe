@@ -445,6 +445,37 @@ fn should_flag_a_query_or_body_that_changes_what_is_shown() {
 }
 
 #[test]
+fn should_flag_an_identity_added_to_a_column_that_holds_values() {
+    let side = |identity: Option<IdentityColumn>| {
+        let mut side = catalog();
+        let numbered = ColumnObject {
+            not_null: true,
+            identity,
+            ..column("id", "integer")
+        };
+        add_table(&mut side, "t", vec![numbered], false);
+        side
+    };
+    let identity = IdentityColumn {
+        always: true,
+        sequence_name: Some("t_id_seq".into()),
+        sequence: None,
+    };
+
+    let plan = plan(side(None), side(Some(identity)));
+
+    assert_eq!(
+        flagged(&plan),
+        [(
+            "ALTER TABLE \"public\".\"t\" ALTER COLUMN \"id\" ADD GENERATED ALWAYS AS IDENTITY".to_string(),
+            true,
+            false,
+            false
+        )]
+    );
+}
+
+#[test]
 fn should_refuse_to_turn_a_serial_column_into_an_identity_column() {
     let mut live = catalog();
     let mut serial = column("id", "integer");

@@ -195,7 +195,8 @@ those steps come first and are committed one by one.
 - The fingerprint is a SHA-256 of the serialised live `ObjectCatalog`. Any change to anything read invalidates the
   plan. `scythe_inspect::plan::live_fingerprint` reads it again.
 - Destructive: dropping a table, column, type, schema, sequence, extension, identity, composite attribute or
-  materialized view (also to create it again), and a column type change that is not binary coercible.
+  materialized view (also to create it again), a column type change that is not binary coercible, and adding an
+  identity to an existing column, whose new sequence starts over among the values already there.
 - Security: every step that can widen access. Creating, altering or dropping a policy; disabling or un-forcing
   row-level security; adding a grant; a new `SECURITY DEFINER` function and every change to an existing function,
   since policies and views rest on what it answers; a changed query of an existing view, computing a materialized
@@ -219,8 +220,16 @@ other.
 The plan has no steps, and lists the reason under `unsupported`, for: a change of a partition key or of a partition's
 parent; a generated column that starts to be one, a changed generation expression before PostgreSQL 17 and dropping
 one before 13; a column type change that a generated column of the table may use; between a serial and an identity
-column, which would start the numbers over; a renamed identity sequence; replacing a type that a table uses; and a
-dependency cycle.
+column, which would start the numbers over; a renamed identity sequence; replacing a type that a table uses; revoking
+a privilege, or its grant option, that a role other than the object's owner granted, which a `REVOKE` by the owner
+leaves in place; dropping a table with a partition, at any depth, in a schema that is not selected; dropping a function
+that a check of an unchanged domain calls, as when a defaulted argument is added to it; and a dependency cycle.
+
+A column type change whose conversion may depend on `TimeZone`, `DateStyle` or `IntervalStyle`, such as `timestamp` to
+`timestamptz`, runs in a `DO` block that first resets the three to what the applying session started with, from the
+database, the role and the connection, and then restores the plan's. Check that this is what the data was written
+under. Other expressions evaluated for existing rows, such as the default of a new column, run under the plan's
+settings, `TimeZone = 'UTC'` among them.
 
 Values are not migrated. A step that the data does not allow, such as `SET NOT NULL` on a column holding nulls, fails
 when it is applied.

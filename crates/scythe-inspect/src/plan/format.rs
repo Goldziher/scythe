@@ -17,7 +17,7 @@ pub const FORMAT_VERSION: u32 = 1;
 
 // Server-deparsed text is schema qualified and was written under these, so it
 // has to be read back under them.
-const SESSION: [&str; 6] = [
+pub(super) const SESSION: [&str; 6] = [
     "SET search_path = pg_catalog",
     "SET check_function_bodies = off",
     "SET standard_conforming_strings = on",

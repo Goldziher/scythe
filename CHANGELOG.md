@@ -22,7 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   command uses it yet.
 - `scythe_inspect::plan::Plan` turns that comparison into a versioned JSON plan: ordered SQL statements, each
   classified as destructive, locking or security relevant, a fingerprint of the live catalog and a readable rendering.
-  Changes it cannot make are reported as unsupported and leave the plan without steps. No command applies it yet.
+  Changes it cannot make are reported as unsupported and leave the plan without steps, a revoke of a grant another
+  role made and a drop that would take partitions of unselected schemas among them. Column type conversions that read
+  `TimeZone`, `DateStyle` or `IntervalStyle` run under the database's settings. No command applies it yet.
 
 ### Fixed
 

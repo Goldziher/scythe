@@ -57,6 +57,14 @@ fn sort_settings(definition: &str, settings: usize) -> String {
     sorted.join("\n")
 }
 
+// What the privilege query finds; `delegated` repeats some of `grants`.
+#[derive(Default)]
+pub(super) struct Grants {
+    pub(super) grants: Vec<GrantObject>,
+    pub(super) revocations: Vec<GrantObject>,
+    pub(super) delegated: Vec<GrantObject>,
+}
+
 fn grant(row: &Row) -> Result<GrantObject, InspectError> {
     let target = match row.get::<_, String>("target").as_str() {
         "schema" => GrantTarget::Schema,
@@ -199,7 +207,7 @@ impl Reader<'_> {
             .collect()
     }
 
-    pub(super) async fn grants(&self) -> Result<(Vec<GrantObject>, Vec<GrantObject>), InspectError> {
+    pub(super) async fn grants(&self) -> Result<Grants, InspectError> {
         // An object with a NULL ACL has the built-in privileges `acldefault`
         // names; columns have none. Grants by several grantors are one.
         let relation_scope = owned_in_scope("pg_class", "c.oid");
@@ -237,13 +245,14 @@ impl Reader<'_> {
              ) \
              SELECT o.target, o.schema, o.name, o.signature, o.column_name, \
                     CASE WHEN x.grantee <> 0 THEN pg_get_userbyid(x.grantee)::text END AS grantee, \
-                    x.privilege_type AS privilege, bool_or(x.is_grantable) AS grantable, false AS revoked \
+                    x.privilege_type AS privilege, bool_or(x.is_grantable) AS grantable, false AS revoked, \
+                    bool_or(x.grantor <> o.owner) AS delegated \
              FROM object o CROSS JOIN LATERAL aclexplode(o.acl) x \
              WHERE x.grantee <> o.owner \
              GROUP BY 1, 2, 3, 4, 5, 6, 7 \
              UNION ALL \
              SELECT o.target, o.schema, o.name, o.signature, o.column_name, \
-                    pg_get_userbyid(o.owner)::text, x.privilege_type, false, true \
+                    pg_get_userbyid(o.owner)::text, x.privilege_type, false, true, false \
              FROM object o CROSS JOIN LATERAL aclexplode(acldefault(o.letter, o.owner)) x \
              WHERE o.letter IS NOT NULL AND x.grantee = o.owner \
                AND NOT EXISTS (SELECT 1 FROM aclexplode(o.acl) held \
@@ -253,17 +262,19 @@ impl Reader<'_> {
             type_scope = owned_in_scope("pg_type", "t.oid"),
         );
         let rows = self.rows("grants", &sql).await?;
-        let mut grants = Vec::new();
-        let mut revocations = Vec::new();
+        let mut out = Grants::default();
         for row in &rows {
+            if row.get("delegated") {
+                out.delegated.push(grant(row)?);
+            }
             let list = if row.get("revoked") {
-                &mut revocations
+                &mut out.revocations
             } else {
-                &mut grants
+                &mut out.grants
             };
             list.push(grant(row)?);
         }
-        Ok((grants, revocations))
+        Ok(out)
     }
 }
 
