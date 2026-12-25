@@ -20,3 +20,6 @@ members = [
 # ~keep 95.6 MB against a 78.6 MB ratchet, and the symbols benefit nobody who runs
 # ~keep the binary rather than debug it.
 strip = "symbols"
+# ~keep Whole-program optimisation keeps the CLI within release/duckdb-binary-sizes.json.
+lto = "fat"
+codegen-units = 1
