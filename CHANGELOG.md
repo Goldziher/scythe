@@ -7,8 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- PostgreSQL system relations and functions resolve without schema stubs: the common `pg_catalog` tables and views,
+  the common `information_schema` views (qualified only), and system functions such as `sha256`, `convert_to`,
+  `to_regclass`, `pg_get_*` and `has_*_privilege`, whose bare `$n` arguments are typed. Relations and functions the
+  schema declares still win. DuckDB and Redshift are unaffected (#418).
+- `oid` and `reg*` types map to `int64`. As with system columns, selecting a value of an internal catalog type
+  (`oid`, `reg*`, `xid`, `xid8`, `cid`, `tid`, an array of one of these, `"char"`, `"char"[]`, `pg_node_tree`,
+  `aclitem[]`, `oidvector`, `int2vector`) is an error that names the cast to add, unless the backend decodes it.
+  The value keeps its type through casts to such a type, `coalesce`, `CASE`, scalar subqueries, aggregates, set
+  operations and declared function results.
+- The system columns (`tableoid`, `xmin`, ...) of the built-in system tables resolve.
+- `Catalog::from_ddl_for_engine` and `from_up_ddl_for_engine` set the engine before the schema is replayed.
+- A `$n` parameter that PostgreSQL types (at its first use) as `oid`, `reg*`, `"char"` or an array of one is likewise
+  an error naming the cast (`$1::bigint::oid`, `$1::text::regclass`), including for your own `oid` columns and system
+  columns, but only where the generated code cannot bind it: every such type for `rust-sqlx` and
+  `rust-tokio-postgres`, `reg*` and `"char"` for `python-asyncpg`, and `regnamespace`, `regrole` and `regcollation`
+  for the Elixir backends.
+- `AnalyzedParam` has a new `sql_type` field carrying that type. Code that builds the struct field by field has to set
+  it (`sql_type: None`).
+
 ### Fixed
 
+- A placeholder under nested casts inside `= ANY(...)` (`$1::bigint[]::oid[]`) is bound instead of reported as unbound.
+- The CLI now tells the analyzer which `engine` a schema is for, views in the schema included; before, every engine of
+  the PostgreSQL dialect was analyzed as PostgreSQL itself. Redshift and DuckDB queries no longer resolve
+  PostgreSQL's system catalog, functions, system columns or nested `json_agg` structs, CockroachDB no longer gets the
+  system columns, and `@optional` on a Redshift `LIMIT` or `OFFSET` is rejected.
 - A rejected `@optional` in a `SET` assignment now names `@nullable` as the annotation to use.
 - A set-returning function called with a column definition list (`jsonb_to_recordset($1::jsonb) AS r(id BIGINT, name TEXT)`, and `json_to_recordset`, `jsonb_to_record`, `json_to_record`) is analyzed with the list as its output columns, in `FROM`, `LATERAL` joins, CTEs and `INSERT ... SELECT`, instead of failing with `UNKNOWN_TABLE` or `UNKNOWN_FUNCTION` (#413). Columns are nullable, as a missing JSON key yields NULL. Only these built-ins (bare or `pg_catalog.`-qualified) qualify; functions declared in the schema keep their declared columns and types, and a misspelled or otherwise qualified name still fails. A declared function that returns `record` or `SETOF record` has no columns of its own, so it takes them from the list too instead of failing with `UNRESOLVED_TYPE`.
 

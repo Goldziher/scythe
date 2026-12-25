@@ -67,6 +67,7 @@ fn composite_query(command: QueryCommand) -> AnalyzedQuery {
             nullable: true,
             position: 1,
             source_relation: None,
+            sql_type: None,
         }];
         query.composites = vec![address_composite()];
     })
@@ -146,6 +147,7 @@ fn jvm_backends_cast_only_live_composite_placeholders() {
                 nullable: false,
                 position,
                 source_relation: None,
+                sql_type: None,
             })
             .collect();
         query.composites = vec![address_composite()];
