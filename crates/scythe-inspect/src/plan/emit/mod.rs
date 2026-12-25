@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use crate::objects::{ObjectCatalog, ObjectKind, ObjectRef, UnsupportedObject};
 
 use super::change::{Change, ChangeDetail, Operation};
-use super::diff::{DiffOptions, in_place, object_ref};
+use super::diff::{DiffOptions, differences, object_ref};
 use super::format::{Phase, PlanOptions, Step};
 use super::{Comparison, order};
 
@@ -257,10 +257,9 @@ pub(super) fn steps(
     if !diff.unsupported.is_empty() {
         return (Vec::new(), diff.unsupported.clone());
     }
-    // `diff` lists as created all that depends on a replaced object. What of it
-    // really is dropped is found below, and gets its live owner and privileges
-    // back.
-    let changes = in_place(live, desired, compared).changes;
+    // Compared again under the plan's options, which may differ from those the
+    // comparison was made with. What a change takes along is found below.
+    let changes = differences(live, desired, compared).changes;
     let mut emitter = Emitter {
         live,
         desired,

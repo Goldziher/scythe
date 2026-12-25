@@ -17,8 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   live database differs from it, object by object; `scythe_inspect::plan::diff` compares two catalogs without a
   database. The schema files run on a separate server unless the target's own is opted in to with a dedicated
   unprivileged role. Objects the comparison cannot plan are reported as unsupported, and nothing is detected as
-  renamed. Definitions that only the server's deparser tells apart count as equal, and what depends on a replaced
-  object is reported as created again. Schema files are trusted input. No command uses it yet.
+  renamed. Definitions that only the server's deparser tells apart count as equal. Only what differs is reported: a
+  dependent that a replacement would take along is not listed as created again. Schema files are trusted input. No
+  command uses it yet.
 - `scythe_inspect::plan::Plan` turns that comparison into a versioned JSON plan: ordered SQL statements, each
   classified as destructive, locking or security relevant, a fingerprint of the live catalog and a readable rendering.
   Changes it cannot make are reported as unsupported and leave the plan without steps. No command applies it yet.
@@ -26,7 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Splitting PostgreSQL SQL ends a `--` comment at a carriage return, as the server does. A file with CR line endings
-  was read as one comment.
+  was read as one comment. A migration marker after a lone carriage return is found the same way, so a down
+  section in such a file is left out rather than run.
 - `scythe inspect` no longer fails the unused-index (SC-INS15) or table-bloat (SC-INS25) check as a whole when an index
   or table is dropped while it runs.
 - A rejected `@optional` in a `SET` assignment now names `@nullable` as the annotation to use.

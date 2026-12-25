@@ -151,10 +151,9 @@ compares two catalogs without a database.
   policy expression, trigger, column default or generation expression that differs is therefore created once more in
   the shadow database from both sides, rolled back, and compared again. When they agree, the desired catalog carries
   the live text. Function bodies are compared as printed.
-- Replacing or recreating a table, view, type, function or column drops what depends on it. Every dependent the
-  desired state keeps is reported as a create, with its row-level-security flags, comments, and, as far as they are
-  compared, owner and privileges. A dependent only the live database has is reported as a drop. Dependents are taken
-  from the dependency edges of both catalogs; for a replaced column they are found by name, which may include more.
+- Only what differs is reported. Replacing or recreating a table, view, type, function or column can take what depends
+  on it along, but a dependent that does not differ is not a change: much is replaced in place and keeps it. The plan
+  works out from the live catalog what has to be dropped and created again.
 - A validated constraint satisfies a desired `NOT VALID` one, and a valid index a desired invalid one.
 - Row-level-security flags, owners, privileges and comments are changes of the object that carries them.
 - The `public` schema of the desired state is that of `template0` as the schema files leave it.

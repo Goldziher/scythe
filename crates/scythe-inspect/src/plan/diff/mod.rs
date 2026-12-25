@@ -4,7 +4,6 @@ pub(crate) mod access;
 pub(crate) mod annotations;
 mod behaviour;
 pub(crate) mod deparse;
-mod dependents;
 mod relations;
 #[cfg(test)]
 mod tests;
@@ -37,9 +36,11 @@ pub struct DiffOptions {
 /// privileges `options` leaves uncompared. Objects are matched by name,
 /// functions by name and input argument types; nothing is detected as renamed.
 ///
-/// Replacing or recreating a table, view, type, function or column drops what
-/// depends on it. Each dependent the desired state keeps is then reported as
-/// created, with its row-level-security flags, comments, owner and privileges.
+/// Only what differs is reported. Replacing or recreating a table, view, type,
+/// function or column can take what depends on it along; a dependent that does
+/// not differ is not a change. Much is replaced in place and keeps its
+/// dependents, so what has to be dropped and created again is for whoever makes
+/// the statements to decide.
 ///
 /// # Errors
 ///
@@ -52,31 +53,18 @@ pub fn diff(live: &ObjectCatalog, desired: &ObjectCatalog, options: &DiffOptions
             desired: desired.server_major,
         });
     }
-    let mut out = in_place(live, desired, options);
-    if let Some(remaining) = dependents::remaining(live, desired, &out.changes) {
-        out.changes.clear();
-        objects(&remaining, desired, options, &mut out);
-        sort(&mut out);
-    }
-    Ok(out)
+    Ok(differences(live, desired, options))
 }
 
-/// The differences from the live catalog as it is, as if no change took
-/// anything else with it. A plan starts from these, because it decides itself
-/// what to drop: much is replaced in place and keeps its dependents, with their
-/// owners, privileges and comments.
-pub(crate) fn in_place(live: &ObjectCatalog, desired: &ObjectCatalog, options: &DiffOptions) -> Diff {
+/// [`diff`] of two catalogs known to come from one major.
+pub(crate) fn differences(live: &ObjectCatalog, desired: &ObjectCatalog, options: &DiffOptions) -> Diff {
     let mut out = Diff::default();
     annotations::unsupported(live, desired, options, &mut out);
     objects(live, desired, options, &mut out);
-    sort(&mut out);
-    out
-}
-
-fn sort(out: &mut Diff) {
     out.changes.sort();
     out.unsupported.sort();
     out.unsupported.dedup();
+    out
 }
 
 fn objects(live: &ObjectCatalog, desired: &ObjectCatalog, options: &DiffOptions, out: &mut Diff) {
