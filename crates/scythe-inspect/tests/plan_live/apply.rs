@@ -867,14 +867,14 @@ async fn should_convert_data_under_the_settings_of_the_database() {
                 ALTER DATABASE plan_conversion SET timezone = 'Europe/Berlin'; \
                 ALTER DATABASE plan_conversion SET datestyle = 'SQL, DMY'";
     let (target, client) = suite.target("plan_conversion", live).await;
-    // Database settings reach the sessions opened after they were set.
-    let session = connect(&target).await;
     let desired = "CREATE TABLE t (at timestamptz, day text);";
 
     let comparison = compare(&target, desired, &defaults()).await.expect("compare");
     let plan = Plan::new(&comparison, &defaults());
     assert_eq!(plan.unsupported, [], "{plan}");
-    apply(&session, &plan).await;
+    apply(&target, &plan, &ALLOW_ALL).await.expect("apply");
+    // Database settings reach the sessions opened after they were set.
+    let session = connect(&target).await;
     let row = session
         .query_one(
             "SELECT to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI'), day FROM t",
