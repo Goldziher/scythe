@@ -8,7 +8,7 @@ use super::super::change::{Operation, Sides};
 use super::super::diff::{self, object_ref};
 use super::sql::qualified;
 use super::tables::{Target, ancestors, find_table};
-use super::{Emitter, Role, column_ref, rebuild};
+use super::{Emitter, Role, column_ref};
 
 fn table_ref(table: &TableObject) -> ObjectRef {
     object_ref(ObjectKind::Table, &table.schema, &table.name, "")
@@ -30,43 +30,6 @@ fn with_partitions<'a>(catalog: &'a ObjectCatalog, table: &ObjectRef) -> Vec<&'a
             .any(|t| t.schema == table.schema && t.name == table.name)
     };
     catalog.tables.iter().filter(below).collect()
-}
-
-// Whether the text the server deparses for `object` names `column`.
-fn uses(catalog: &ObjectCatalog, object: &ObjectRef, column: &str) -> bool {
-    let ObjectRef {
-        schema, name, member, ..
-    } = object;
-    let names = |text: &String| rebuild::names(text, column);
-    match object.kind {
-        ObjectKind::Index => catalog
-            .indexes
-            .iter()
-            .any(|i| i.schema == *schema && i.name == *name && names(&i.definition)),
-        ObjectKind::View => catalog
-            .views
-            .iter()
-            .any(|v| v.schema == *schema && v.name == *name && names(&v.query)),
-        ObjectKind::Constraint => catalog
-            .constraints
-            .iter()
-            .any(|c| c.schema == *schema && c.table == *name && c.name == *member && names(&c.definition)),
-        ObjectKind::Trigger => catalog
-            .triggers
-            .iter()
-            .any(|t| t.schema == *schema && t.table == *name && t.name == *member && names(&t.definition)),
-        ObjectKind::Policy => catalog.policies.iter().any(|p| {
-            p.schema == *schema
-                && p.table == *name
-                && p.name == *member
-                && p.using.iter().chain(&p.with_check).any(names)
-        }),
-        ObjectKind::Function => catalog
-            .functions
-            .iter()
-            .any(|f| f.schema == *schema && f.name == *name && f.signature == *member && names(&f.definition)),
-        _ => false,
-    }
 }
 
 impl Emitter<'_> {
@@ -149,17 +112,27 @@ impl Emitter<'_> {
                 matches!(referenced.kind, ObjectKind::Type | ObjectKind::Extension)
                     && find_table(self.desired, &above.schema, &above.name).is_some()
             }
-            // An inherited default is cleared and set again with the parent's.
-            ObjectKind::Column => {
-                let default = |t: &TableObject| find_column(t, &dependent.member).and_then(|c| c.default.clone());
-                default(table) == default(above)
-                    && ancestors(self.live, table).any(|t| {
-                        let column = column_ref(&t.schema, &t.name, &dependent.member);
-                        self.rebuild.defaults.contains(&column)
-                    })
-            }
+            // An inherited default goes or changes with the parent's.
+            ObjectKind::Column => ancestors(self.live, table)
+                .find_map(|t| find_table(self.desired, &t.schema, &t.name))
+                .is_some_and(|declared| self.takes_back_default(table, declared, &dependent.member)),
             _ => false,
         }
+    }
+
+    // Whether the partition's default of `column` is that of the table above it
+    // that stays, which drops it, changes it or clears it for now.
+    fn takes_back_default(&self, partition: &TableObject, declared: &TableObject, column: &str) -> bool {
+        let Some(live) = find_table(self.live, &declared.schema, &declared.name) else {
+            return false;
+        };
+        let default = |table: &TableObject| find_column(table, column).and_then(|c| c.default.clone());
+        default(partition) == default(live)
+            && (find_column(declared, column).is_none_or(|c| c.default != default(live))
+                || self
+                    .rebuild
+                    .defaults
+                    .contains(&column_ref(&live.schema, &live.name, column)))
     }
 
     fn sequences_owned(&self, goes: impl Fn(&ObjectRef, &str) -> bool) -> Vec<ObjectRef> {
@@ -181,12 +154,16 @@ impl Emitter<'_> {
     fn needing_column(&self, column: &ObjectRef) -> Vec<ObjectRef> {
         let tables: BTreeSet<ObjectRef> = with_partitions(self.live, column).into_iter().map(table_ref).collect();
         let mut out = self.sequences_owned(|table, owner| tables.contains(table) && owner == column.member);
+        let columns: BTreeSet<ObjectRef> = tables
+            .iter()
+            .map(|table| column_ref(&table.schema, &table.name, &column.member))
+            .collect();
         out.extend(
             self.live
-                .dependencies
+                .column_dependencies
                 .iter()
-                .filter(|edge| tables.contains(&edge.referenced))
-                .filter(|edge| uses(self.live, &edge.dependent, &column.member))
+                // A column's own default goes with it.
+                .filter(|edge| columns.contains(&edge.referenced) && edge.dependent != edge.referenced)
                 .map(|edge| edge.dependent.clone()),
         );
         out
@@ -255,6 +232,10 @@ impl Emitter<'_> {
             if old.storage != new.storage || old.sql_type != new.sql_type {
                 before.storage.clone_from(&new.storage);
             }
+            // And the compression.
+            if old.compression != new.compression || old.sql_type != new.sql_type {
+                before.compression.clone_from(&new.compression);
+            }
         }
         if default && column.default != inherited.default {
             let action = column
@@ -269,6 +250,9 @@ impl Emitter<'_> {
         }
         if column.storage == inherited.storage {
             before.storage.clone_from(&column.storage);
+        }
+        if column.compression == inherited.compression {
+            before.compression.clone_from(&column.compression);
         }
         self.column_settings(at, Some(&before), column);
     }

@@ -54,6 +54,9 @@ pub struct ObjectCatalog {
     pub comments: Vec<CommentObject>,
     /// Which objects need which others to exist first.
     pub dependencies: Vec<DependencyEdge>,
+    /// The dependencies that are of or on single columns, which `dependencies`
+    /// folds into their tables. An end that is one has [`ObjectKind::Column`].
+    pub column_dependencies: Vec<DependencyEdge>,
     /// Objects found that the model cannot describe, by kind, schema and name.
     /// A planner reports these rather than ignoring them.
     pub unsupported: Vec<UnsupportedObject>,

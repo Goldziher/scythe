@@ -172,6 +172,7 @@ impl Reader<'_> {
             extension_state: self.extension_state().await?,
             comments: self.comments().await?,
             dependencies: self.dependencies().await?,
+            column_dependencies: self.column_dependencies().await?,
             unsupported: self.unsupported(grants).await?,
         })
     }

@@ -22,6 +22,8 @@ pub(in crate::plan) struct Rebuild {
     pub(super) reused: BTreeSet<ObjectRef>,
     /// Columns whose default is removed first and set again.
     pub(super) defaults: BTreeSet<ObjectRef>,
+    /// Dropped domains whose checks and default are removed first.
+    pub(super) stripped: BTreeSet<ObjectRef>,
 }
 
 impl Rebuild {
@@ -50,7 +52,7 @@ fn alterable_composite(live: &[CompositeAttribute], desired: &[CompositeAttribut
 
 // Whether the deparsed `expression` has `column` as an identifier, not inside a
 // string or a longer name.
-pub(super) fn names(expression: &str, column: &str) -> bool {
+fn names(expression: &str, column: &str) -> bool {
     let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     let mut rest = expression;
     while let Some(first) = rest.chars().next() {
@@ -210,7 +212,7 @@ impl Emitter<'_> {
                         .functions
                         .iter()
                         .any(|f| f.schema == object.schema && f.name == object.name);
-                    if name_stays && !self.held_by_a_column(object) {
+                    if name_stays {
                         self.rebuild.early.insert(object.clone());
                         walk.queue.push(object.clone());
                     }
@@ -325,23 +327,15 @@ impl Emitter<'_> {
         }
     }
 
-    // Whether a type that needs `function` is that of a column, so that neither
-    // can go before the column has another type.
-    fn held_by_a_column(&self, function: &ObjectRef) -> bool {
-        let mut reached = BTreeSet::from([function.clone()]);
-        let mut pending = vec![function.clone()];
-        while let Some(object) = pending.pop() {
-            for edge in self.live.dependencies.iter().filter(|e| e.referenced == object) {
-                if edge.dependent.kind == ObjectKind::Table {
-                    if object.kind == ObjectKind::Type {
-                        return true;
-                    }
-                } else if reached.insert(edge.dependent.clone()) {
-                    pending.push(edge.dependent.clone());
-                }
-            }
-        }
-        false
+    // A domain on its way out stays until no column has it, so it lets go of the
+    // function it calls ahead of that.
+    fn going_domain(&self, object: &ObjectRef) -> bool {
+        !exists(self.desired, object)
+            && self.live.types.iter().any(|t| {
+                t.schema == object.schema
+                    && t.name == object.name
+                    && matches!(t.definition, TypeDefinition::Domain { .. })
+            })
     }
 
     // Everything that depends on what goes away has to go first.
@@ -357,8 +351,11 @@ impl Emitter<'_> {
                     | ObjectKind::Index
                     | ObjectKind::Constraint
                     | ObjectKind::Policy
-                    | ObjectKind::Trigger
-                    | ObjectKind::Type => self.stand_aside(dependent, &mut walk),
+                    | ObjectKind::Trigger => self.stand_aside(dependent, &mut walk),
+                    ObjectKind::Type if object.kind == ObjectKind::Function && self.going_domain(dependent) => {
+                        self.rebuild.stripped.insert(dependent.clone());
+                    }
+                    ObjectKind::Type => self.stand_aside(dependent, &mut walk),
                     ObjectKind::Column => self.clear_default(dependent),
                     ObjectKind::Table if stays && self.rebuild.objects.contains(&object) => {
                         self.cannot("replacement of an object a table is built on", &object);

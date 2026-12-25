@@ -237,3 +237,103 @@ CREATE FUNCTION queue.size() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FRO
     suite.drop("plan_apply_ignored_schema", client).await;
     assert_eq!(summary(&same.diff), Vec::<String>::new());
 }
+
+#[tokio::test]
+async fn should_let_a_parent_take_back_what_an_ignored_partition_only_inherited() {
+    const RUNTIME: &str = "CREATE TABLE p_rt PARTITION OF p FOR VALUES IN (1);";
+    let parent = |v: &str| format!("CREATE TABLE p (k int{v}) PARTITION BY LIST (k);");
+    let function = "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1';";
+    let sequence = "CREATE SEQUENCE s;";
+    let mood = "CREATE TYPE mood AS ENUM ('ok');";
+    let cases = [
+        (parent(", v serial"), parent("")),
+        (
+            format!("{sequence} {}", parent(", v bigint DEFAULT nextval('s')")),
+            parent(", v bigint"),
+        ),
+        (
+            format!("{sequence} {}", parent(", v bigint DEFAULT nextval('s')")),
+            parent(""),
+        ),
+        (format!("{function} {}", parent(", v int DEFAULT f()")), parent("")),
+        (
+            format!("{function} {}", parent(", v int DEFAULT f()")),
+            parent(", v int DEFAULT 2"),
+        ),
+        (format!("{mood} {}", parent(", v mood DEFAULT 'ok'")), parent("")),
+    ];
+    let suite = suite().await;
+    for (old, new) in &cases {
+        let live = format!("{old} {RUNTIME}");
+        let (target, client) = suite.target("plan_apply_partition_inherits", &live).await;
+        converge(&target, &client, new, &ignoring(&["p_rt"])).await;
+        suite.drop("plan_apply_partition_inherits", client).await;
+    }
+}
+
+#[tokio::test]
+async fn should_keep_the_storage_and_compression_of_an_ignored_partition_over_a_retype() {
+    const SETTINGS: &str = "SELECT attstorage::text || attcompression::text FROM pg_attribute \
+                            WHERE attrelid = 'p_rt'::regclass AND attname = 'v'";
+    let parent = |v: &str| format!("CREATE TABLE p (k int, v {v}) PARTITION BY LIST (k);");
+    let live = format!(
+        "{} CREATE TABLE p_rt PARTITION OF p FOR VALUES IN (1);
+         ALTER TABLE p_rt ALTER COLUMN v SET STORAGE EXTERNAL;
+         ALTER TABLE p_rt ALTER COLUMN v SET COMPRESSION pglz;",
+        parent("varchar(8)")
+    );
+    let suite = suite().await;
+    let (target, client) = suite.target("plan_apply_partition_storage", &live).await;
+
+    converge(&target, &client, &parent("text"), &ignoring(&["p_rt"])).await;
+    let after: String = client.query_one(SETTINGS, &[]).await.expect("settings").get(0);
+
+    suite.drop("plan_apply_partition_storage", client).await;
+    assert_eq!(after, "ep");
+}
+
+#[tokio::test]
+async fn should_drop_a_column_an_ignored_object_only_shares_the_name_of() {
+    let live = "CREATE TABLE m (id int PRIMARY KEY, k int, j int);
+                CREATE TABLE tmp_refs (k int REFERENCES m (id), j int);
+                CREATE INDEX tmp_j ON tmp_refs (j);
+                CREATE VIEW tmp_v AS SELECT id AS k, 0 AS j FROM m;";
+    let suite = suite().await;
+    let (target, client) = suite.target("plan_apply_shared_name", live).await;
+
+    let desired = "CREATE TABLE m (id int PRIMARY KEY);";
+    converge(&target, &client, desired, &ignoring(&["tmp_*"])).await;
+
+    suite.drop("plan_apply_shared_name", client).await;
+}
+
+#[tokio::test]
+async fn should_rebind_the_callers_of_a_function_a_dropped_domain_checks_with() {
+    const OLD: &str = "CREATE FUNCTION valid(a int) RETURNS boolean IMMUTABLE LANGUAGE sql AS 'SELECT a > 0';";
+    const NEW: &str =
+        "CREATE FUNCTION valid(a int, b int DEFAULT 0) RETURNS boolean IMMUTABLE LANGUAGE sql AS 'SELECT a > b';";
+    const DOMAIN: &str = "CREATE DOMAIN d AS int DEFAULT 1 CHECK (valid(VALUE));";
+    const VIEW: &str = "CREATE VIEW v AS SELECT valid(1) AS ok;";
+    let live = format!("{OLD} {DOMAIN} CREATE TABLE t (a d); {VIEW}");
+    let suite = suite().await;
+
+    let (target, client) = suite.target("plan_apply_domain_callers", &live).await;
+    converge(
+        &target,
+        &client,
+        &format!("{NEW} CREATE TABLE t (a int); {VIEW}"),
+        &defaults(),
+    )
+    .await;
+    suite.drop("plan_apply_domain_callers", client).await;
+
+    // The domain stays on the column, and cannot be rebuilt under it.
+    let (target, client) = suite.target("plan_apply_domain_kept", &live).await;
+    let desired = format!("{NEW} {DOMAIN} CREATE TABLE t (a d); {VIEW}");
+    let comparison = compare(&target, &desired, &defaults()).await.expect("compare");
+    let plan = Plan::new(&comparison, &defaults());
+    suite.drop("plan_apply_domain_kept", client).await;
+    assert_eq!(plan.steps, [], "{plan}");
+    assert_eq!(plan.unsupported.len(), 1, "{plan}");
+    assert_eq!(plan.unsupported[0].name, "d", "{plan}");
+}

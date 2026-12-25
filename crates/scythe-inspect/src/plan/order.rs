@@ -51,7 +51,8 @@ struct Nodes(BTreeMap<ObjectRef, Vec<usize>>);
 impl Nodes {
     fn of(drafts: &[Draft], role: Role) -> Self {
         let mut nodes = Self::default();
-        for (at, draft) in drafts.iter().enumerate().filter(|(_, d)| d.role == role) {
+        let of_role = |d: &&Draft| d.role == role && !d.releases;
+        for (at, draft) in drafts.iter().enumerate().filter(|(_, d)| of_role(d)) {
             nodes.0.entry(draft.step.object.clone()).or_default().push(at);
         }
         nodes
@@ -84,7 +85,17 @@ fn edges(drafts: &[Draft], live: &ObjectCatalog, desired: &ObjectCatalog) -> BTr
     for edge in &desired.dependencies {
         link(defines.resolve(&edge.referenced), defines.resolve(&edge.dependent));
     }
+    let releases = |object: &ObjectRef| -> Vec<usize> {
+        let releasing = |d: &Draft| d.releases && d.step.object == *object;
+        (0..drafts.len()).filter(|&at| releasing(&drafts[at])).collect()
+    };
     for edge in &live.dependencies {
+        // Once a domain has let go of a function, nothing of it is in the way.
+        let released = releases(&edge.dependent);
+        if edge.referenced.kind == ObjectKind::Function && !released.is_empty() {
+            link(&released, drops.resolve(&edge.referenced));
+            continue;
+        }
         // An index of a dropped table has no step of its own: it goes with the
         // table.
         let dependent = Some(drops.resolve(&edge.dependent))

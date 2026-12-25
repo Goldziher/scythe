@@ -39,7 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nests a conjunction or disjunction inside the same one, as `BETWEEN` does.
 - `scythe plan` reads and creates the comment of a partitioned table.
 - `scythe plan` rebuilds the policies, views, constraints and defaults that call a function which another of the same
-  name replaces, such as one with a further defaulted argument; `scythe apply` failed on such a plan.
+  name replaces, such as one with a further defaulted argument, and drops the checks of a dropped domain that call it
+  first; `scythe apply` failed on such a plan.
 - `scythe plan` no longer alters the columns of a partition it is about to drop.
 - `scythe plan` sets a partition's own default after its parent's, which overwrote it when the parent's default waited
   for a new function.

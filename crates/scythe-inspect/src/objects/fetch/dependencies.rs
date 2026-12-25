@@ -503,7 +503,42 @@ impl Reader<'_> {
                AND (a.kind, a.schema, a.name, a.member) IS DISTINCT FROM (b.kind, b.schema, b.name, b.member) \
                AND (cardinality($1::text[]) = 0 OR a.schema = '' OR a.schema = ANY($1::text[]))"
         );
-        let rows = self.rows("dependencies", &sql).await?;
+        self.edges("dependencies", &sql).await
+    }
+
+    pub(super) async fn column_dependencies(&self) -> Result<Vec<DependencyEdge>, InspectError> {
+        // A table's end of an edge is a column when it has a column number.
+        let end = |end: &str, side: &str, column: &str| {
+            format!(
+                "CASE WHEN {column}.attname IS NOT NULL AND {end}.kind = 'table' THEN 'column' ELSE {end}.kind END \
+                     AS {side}_kind, \
+                 {end}.schema AS {side}_schema, {end}.name AS {side}_name, \
+                 CASE WHEN {column}.attname IS NOT NULL AND {end}.kind = 'table' THEN {column}.attname::text \
+                      ELSE {end}.member END AS {side}_member"
+            )
+        };
+        let sql = format!(
+            "WITH {OBJECTS} \
+             SELECT DISTINCT {from}, {to} \
+             FROM pg_depend d \
+             JOIN object a ON a.classid = d.classid AND a.objid = d.objid \
+             JOIN object b ON b.classid = d.refclassid AND b.objid = d.refobjid \
+             LEFT JOIN pg_attribute fa ON d.classid = 'pg_class'::regclass AND fa.attrelid = d.objid \
+               AND fa.attnum = d.objsubid \
+             LEFT JOIN pg_attribute ta ON d.refclassid = 'pg_class'::regclass AND ta.attrelid = d.refobjid \
+               AND ta.attnum = d.refobjsubid \
+             WHERE d.deptype IN ('n', 'a') AND NOT a.owned \
+               AND NOT (a.kind = 'sequence' AND d.deptype = 'a') \
+               AND (fa.attname IS NOT NULL OR ta.attname IS NOT NULL) \
+               AND (cardinality($1::text[]) = 0 OR a.schema = '' OR a.schema = ANY($1::text[]))",
+            from = end("a", "from", "fa"),
+            to = end("b", "to", "ta"),
+        );
+        self.edges("column dependencies", &sql).await
+    }
+
+    async fn edges(&self, what: &'static str, sql: &str) -> Result<Vec<DependencyEdge>, InspectError> {
+        let rows = self.rows(what, sql).await?;
         rows.iter()
             .map(|row| {
                 Ok(DependencyEdge {

@@ -41,6 +41,8 @@ pub(super) struct Draft {
     /// Further objects whose definition, or removal, comes first.
     pub(super) after: Vec<ObjectRef>,
     pub(super) after_drop: Vec<ObjectRef>,
+    /// A drop step that removes only what needs a function.
+    pub(super) releases: bool,
 }
 
 impl Draft {
@@ -116,6 +118,7 @@ impl Emitter<'_> {
             rank: 0,
             after: Vec::new(),
             after_drop: Vec::new(),
+            releases: false,
         });
         let last = self.drafts.len() - 1;
         &mut self.drafts[last]
@@ -246,6 +249,7 @@ impl Emitter<'_> {
             self.create(&object, operation);
         }
         self.clear_defaults();
+        self.strip_domains();
         self.restore_and_annotate();
     }
 }

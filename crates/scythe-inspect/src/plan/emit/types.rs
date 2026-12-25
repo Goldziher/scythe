@@ -185,6 +185,27 @@ impl Emitter<'_> {
         self.push(Role::Define, Phase::Types, object, operation, sql);
     }
 
+    // What a domain calls a function for, ahead of dropping the domain.
+    pub(super) fn strip_domains(&mut self) {
+        for object in self.rebuild.stripped.clone() {
+            let Some(TypeDefinition::Domain {
+                default, constraints, ..
+            }) = find_type(self.live, &object).map(|t| &t.definition)
+            else {
+                continue;
+            };
+            let head = format!("ALTER DOMAIN {}", qualified(&object.schema, &object.name));
+            let checks = constraints
+                .iter()
+                .map(|check| format!("{head} DROP CONSTRAINT {}", ident(&check.name)));
+            let default = default.iter().map(|_| format!("{head} DROP DEFAULT"));
+            for sql in checks.chain(default).collect::<Vec<_>>() {
+                self.push(Role::Drop, Phase::Clear, &object, Operation::Alter, sql)
+                    .releases = true;
+            }
+        }
+    }
+
     pub(super) fn drop_type(&mut self, object: &ObjectRef, operation: Operation) {
         let Some(found) = find_type(self.live, object) else {
             return;
