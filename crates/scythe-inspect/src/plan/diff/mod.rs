@@ -11,7 +11,7 @@ mod tests;
 use std::collections::BTreeMap;
 
 use crate::error::InspectError;
-use crate::objects::{ObjectCatalog, ObjectKind, ObjectRef};
+use crate::objects::{ObjectCatalog, ObjectKind, ObjectRef, TableObject};
 use crate::schema_diff::IgnoreObjects;
 
 use super::change::{Change, ChangeDetail, Diff, Operation, Sides};
@@ -110,17 +110,59 @@ fn keep_migration_history(live: &ObjectCatalog, desired: &ObjectCatalog, named: 
             .iter()
             .any(|table| table.schema == schema && table.name == name)
     };
-    out.changes.retain(|change| {
-        let object = &change.object;
-        let part_of_a_table = matches!(
-            object.kind,
-            ObjectKind::Table | ObjectKind::Column | ObjectKind::Constraint | ObjectKind::Policy | ObjectKind::Trigger
-        );
-        !(part_of_a_table
-            && is_history(&object.schema, &object.name)
-            && declares(live, &object.schema, &object.name)
-            && !declares(desired, &object.schema, &object.name))
-    });
+    let kept: Vec<&TableObject> = live
+        .tables
+        .iter()
+        .filter(|t| is_history(&t.schema, &t.name) && !declares(desired, &t.schema, &t.name))
+        .collect();
+    let is_kept = |schema: &str, name: &str| kept.iter().any(|t| t.schema == schema && t.name == name);
+    out.changes
+        .retain(|change| !holds_history(live, desired, &change.object, &is_kept));
+}
+
+// Whether `object` is a kept history table, part of one, or what it cannot do
+// without: its indexes, its sequences and its schema.
+fn holds_history(
+    live: &ObjectCatalog,
+    desired: &ObjectCatalog,
+    object: &ObjectRef,
+    is_kept: &dyn Fn(&str, &str) -> bool,
+) -> bool {
+    let ObjectRef { kind, schema, name, .. } = object;
+    let undeclared = || !annotations::exists(desired, object);
+    match kind {
+        ObjectKind::Table | ObjectKind::Column | ObjectKind::Constraint | ObjectKind::Policy | ObjectKind::Trigger => {
+            is_kept(schema, name)
+        }
+        ObjectKind::Index => {
+            let mut indexes = live.indexes.iter();
+            undeclared() && indexes.any(|i| i.schema == *schema && i.name == *name && is_kept(&i.schema, &i.table))
+        }
+        ObjectKind::Sequence => {
+            let owned = live.sequences.iter().any(|s| {
+                s.schema == *schema
+                    && s.name == *name
+                    && s.owned_by.as_ref().is_some_and(|by| is_kept(&by.schema, &by.table))
+            });
+            // An identity column's sequence is not listed.
+            let identity = live
+                .tables
+                .iter()
+                .filter(|t| t.schema == *schema && is_kept(&t.schema, &t.name))
+                .flat_map(|t| &t.columns)
+                .filter_map(|c| c.identity.as_ref())
+                .any(|identity| identity.sequence_name.as_ref() == Some(name));
+            undeclared() && (owned || identity)
+        }
+        ObjectKind::Schema => {
+            undeclared()
+                && live
+                    .tables
+                    .iter()
+                    .any(|t| t.schema == *name && is_kept(&t.schema, &t.name))
+        }
+        ObjectKind::Extension | ObjectKind::Type | ObjectKind::View | ObjectKind::Function => false,
+    }
 }
 
 /// Whether `object` is left alone: it, or the table it belongs to, matches

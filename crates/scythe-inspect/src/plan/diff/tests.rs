@@ -3,10 +3,10 @@
 use super::*;
 use crate::objects::UnsupportedObject;
 use crate::objects::{
-    ColumnObject, CommentObject, ConstraintObject, ConstraintType, DependencyEdge, ExtensionObject, ExtensionState,
-    FunctionObject, GeneratedColumn, GrantObject, GrantTarget, Grantee, IdentityColumn, IndexObject, PartitionOf,
-    PolicyCommand, PolicyObject, QualifiedName, RoutineKind, SequenceObject, SequenceSettings, TableObject,
-    TableSecurity, TypeDefinition, TypeObject, ViewObject,
+    ColumnObject, ColumnReference, CommentObject, ConstraintObject, ConstraintType, DependencyEdge, ExtensionObject,
+    ExtensionState, FunctionObject, GeneratedColumn, GrantObject, GrantTarget, Grantee, IdentityColumn, IndexObject,
+    PartitionOf, PolicyCommand, PolicyObject, QualifiedName, RoutineKind, SchemaObject, SequenceObject,
+    SequenceSettings, TableObject, TableSecurity, TypeDefinition, TypeObject, ViewObject,
 };
 
 fn unsupported(kind: &str, schema: &str, name: String) -> UnsupportedObject {
@@ -769,4 +769,66 @@ fn should_report_only_what_differs_when_a_view_or_function_is_replaced() {
         summary(&diff),
         ["Replace view app.v.", "Replace function app.f.integer"]
     );
+}
+
+#[test]
+fn should_keep_the_schema_indexes_and_sequences_of_a_history_table() {
+    let mut live = catalog();
+    live.schemas.push(SchemaObject {
+        name: "app".into(),
+        owner: "owner".into(),
+    });
+    let identity = ColumnObject {
+        identity: Some(IdentityColumn {
+            always: true,
+            sequence_name: Some("history_b_seq".into()),
+            sequence: None,
+        }),
+        ..column("b")
+    };
+    live.tables.push(table("history", vec![column("a"), identity]));
+    live.indexes.push(IndexObject {
+        schema: "app".into(),
+        table: "history".into(),
+        name: "history_a".into(),
+        definition: "CREATE INDEX history_a ON app.history (a)".into(),
+        valid: true,
+    });
+    live.sequences.push(SequenceObject {
+        schema: "app".into(),
+        name: "history_a_seq".into(),
+        owner: "owner".into(),
+        settings: SequenceSettings {
+            data_type: "integer".into(),
+            start: "1".into(),
+            increment: "1".into(),
+            minimum: "1".into(),
+            maximum: "9".into(),
+            cache: "1".into(),
+            cycle: false,
+        },
+        owned_by: Some(ColumnReference {
+            schema: "app".into(),
+            table: "history".into(),
+            column: "a".into(),
+        }),
+    });
+    live.grants = vec![
+        GrantObject {
+            schema: "app".into(),
+            privilege: "USAGE".into(),
+            ..grant(GrantTarget::Schema, "app", "reader")
+        },
+        grant(GrantTarget::Sequence, "history_b_seq", "reader"),
+    ];
+    let options = DiffOptions {
+        grants: true,
+        history_tables: vec!["app.history".into()],
+        ..DiffOptions::default()
+    };
+
+    let kept = diff(&live, &catalog(), &options).expect("comparable");
+
+    assert_eq!(summary(&kept), Vec::<String>::new());
+    assert!(!run(&live, &catalog()).changes.is_empty());
 }

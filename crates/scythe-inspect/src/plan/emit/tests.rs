@@ -131,7 +131,15 @@ fn should_classify_column_changes() {
         [
             at("ALTER COLUMN \"a\" TYPE character varying(16)", false, false),
             at("ALTER COLUMN \"b\" TYPE integer", true, true),
-            at("ADD COLUMN \"d\" integer DEFAULT random()", false, true),
+            // A call may read the database's settings.
+            (
+                super::under_database_settings(
+                    "ALTER TABLE \"public\".\"t\" ADD COLUMN \"d\" integer DEFAULT random()"
+                ),
+                false,
+                true,
+                false,
+            ),
             at("DROP COLUMN \"c\"", true, false),
         ]
     );
@@ -697,4 +705,164 @@ fn should_keep_a_line_break_of_a_string_and_say_when_it_cannot_show_the_sql() {
     assert!(!crlf.contains("not executable"), "{crlf:?}");
     assert!(lone.contains("IS 'a\\rb';"), "{lone:?}");
     assert!(lone.contains("-- not executable as shown"), "{lone:?}");
+}
+
+#[test]
+fn should_fill_a_new_column_under_the_database_settings_only_when_its_default_is_evaluated() {
+    let mut live = catalog();
+    add_table(&mut live, "t", Vec::new(), false);
+    let mut desired = catalog();
+    let mut dated = column("d", "date");
+    dated.default = Some("CURRENT_DATE".into());
+    let mut fixed = column("e", "date");
+    fixed.default = Some("'2020-01-01'::date".into());
+    add_table(&mut desired, "t", vec![dated, fixed], false);
+
+    let plan = plan(live, desired);
+
+    let sql: Vec<_> = plan.steps.iter().map(|s| s.sql.clone()).collect();
+    assert_eq!(
+        sql,
+        [
+            super::under_database_settings("ALTER TABLE \"public\".\"t\" ADD COLUMN \"d\" date DEFAULT CURRENT_DATE"),
+            "ALTER TABLE \"public\".\"t\" ADD COLUMN \"e\" date DEFAULT '2020-01-01'::date".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn should_flag_a_table_made_unlogged_as_destructive_but_not_the_reverse() {
+    let mut logged = catalog();
+    add_table(&mut logged, "t", Vec::new(), false);
+    let mut unlogged = logged.clone();
+    unlogged.tables[0].unlogged = true;
+
+    let to_unlogged = plan(logged.clone(), unlogged.clone());
+    let to_logged = plan(unlogged, logged);
+
+    let step = |kind: &str, destructive| {
+        (
+            format!("ALTER TABLE \"public\".\"t\" SET {kind}"),
+            destructive,
+            true,
+            false,
+        )
+    };
+    assert_eq!(flagged(&to_unlogged), [step("UNLOGGED", true)]);
+    assert_eq!(flagged(&to_logged), [step("LOGGED", false)]);
+}
+
+#[test]
+fn should_refuse_to_rebuild_an_object_with_a_grant_another_role_made() {
+    let mut live = catalog();
+    live.functions.push(function("CREATE f", false));
+    let delegated = GrantObject {
+        target: GrantTarget::Function,
+        schema: "public".into(),
+        name: "f".into(),
+        signature: String::new(),
+        column: String::new(),
+        grantee: Grantee::Role("reader".into()),
+        privilege: "EXECUTE".into(),
+        grantable: false,
+    };
+    live.grants = vec![delegated.clone()];
+    live.delegated_grants = vec![delegated];
+    let mut desired = catalog();
+    let mut returning = function("CREATE f", false);
+    returning.returns = Some("bigint".into());
+    desired.functions.push(returning);
+
+    let plan = plan(live, desired);
+
+    assert_eq!(plan.steps, []);
+    assert_eq!(
+        plan.unsupported[0].kind,
+        "recreation of an object with a grant another role made"
+    );
+}
+
+#[test]
+fn should_name_the_table_owner_as_that_of_an_identity_sequence() {
+    let mut live = catalog();
+    let mut identity = column("id", "integer");
+    identity.identity = Some(IdentityColumn {
+        always: true,
+        sequence_name: Some("t_id_seq".into()),
+        sequence: None,
+    });
+    add_table(&mut live, "t", vec![identity], false);
+
+    let owner = super::owner_of(&live, &object(ObjectKind::Sequence, "t_id_seq", ""));
+
+    assert_eq!(owner.as_deref(), Some("owner"));
+}
+
+#[test]
+fn should_create_what_a_generated_column_calls_before_its_new_table() {
+    let mut desired = catalog();
+    let mut generated = column("g", "integer");
+    generated.generated = Some(GeneratedColumn {
+        expression: "public.f(a)".into(),
+        stored: true,
+    });
+    generated.statistics = Some(10);
+    add_table(&mut desired, "t", vec![column("a", "integer"), generated], false);
+    desired.functions.push(function("CREATE f", false));
+    desired.dependencies = vec![DependencyEdge {
+        dependent: object(ObjectKind::Column, "t", "g"),
+        referenced: object(ObjectKind::Function, "f", ""),
+    }];
+
+    let plan = plan(catalog(), desired);
+
+    let sql: Vec<_> = plan.steps.iter().map(|s| s.sql.as_str()).collect();
+    assert_eq!(sql.len(), 3, "{plan}");
+    assert_eq!(sql[0], "CREATE f");
+    assert!(sql[1].starts_with("CREATE TABLE"), "{plan}");
+    assert!(sql[2].ends_with("SET STATISTICS 10"), "{plan}");
+}
+
+#[test]
+fn should_keep_the_not_null_of_an_ignored_partition() {
+    let mut required = column("c", "integer");
+    required.not_null = true;
+    let mut live = catalog();
+    add_table(&mut live, "p", vec![required.clone()], false);
+    add_table(&mut live, "p_rt", vec![required], false);
+    live.tables[0].partition_key = Some("LIST (c)".into());
+    live.tables[1].partition_of = Some(PartitionOf {
+        parent: QualifiedName {
+            schema: "public".into(),
+            name: "p".into(),
+        },
+        bound: "FOR VALUES IN (1)".into(),
+    });
+    let mut desired = catalog();
+    add_table(&mut desired, "p", vec![column("c", "integer")], false);
+    desired.tables[0].partition_key = Some("LIST (c)".into());
+    let options = CompareOptions {
+        ignore_objects: crate::schema_diff::IgnoreObjects::new(&["p_rt"]).expect("glob"),
+        ..CompareOptions::default()
+    };
+    let compared = DiffOptions {
+        ignore_objects: options.ignore_objects.clone(),
+        ..DiffOptions::default()
+    };
+    let diff = diff(&live, &desired, &compared).expect("diff");
+
+    let plan = Plan::new(&Comparison { live, desired, diff }, &options);
+
+    let step = |table: &str, action: &str, locking| {
+        (
+            format!("ALTER TABLE \"public\".\"{table}\" ALTER COLUMN \"c\" {action}"),
+            false,
+            locking,
+            false,
+        )
+    };
+    assert_eq!(
+        flagged(&plan),
+        [step("p", "DROP NOT NULL", false), step("p_rt", "SET NOT NULL", true)]
+    );
 }

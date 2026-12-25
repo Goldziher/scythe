@@ -47,8 +47,9 @@ const TABLE_KINDS: &str = "'r', 'p', 'f'";
 // `pg_range.rngmultitypid`.
 const MULTIRANGE_VERSION: i32 = 140_000;
 
-// Starts the transaction every query of a snapshot runs in.
-pub(crate) const BEGIN: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL search_path = pg_catalog";
+// Starts a snapshot's transaction; `pg_temp` comes last so that it shadows no catalog.
+pub(crate) const BEGIN: &str =
+    "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL search_path = pg_catalog, pg_temp";
 
 // The suffix `pg_get_constraintdef` gives a constraint that is not valid.
 pub(crate) const NOT_VALID: &str = " NOT VALID";
@@ -62,7 +63,6 @@ pub(crate) fn not_extension_member(class: &str, oid: &str) -> String {
     )
 }
 
-// `quote_ident(schema) || '.' || quote_ident(name)`.
 pub(crate) fn qualified_sql(schema: &str, name: &str) -> String {
     format!("quote_ident({schema}) || '.' || quote_ident({name})")
 }

@@ -242,3 +242,22 @@ fn ownership_from_the_config_is_refused_on_the_targets_own_server() {
     let message = stderr(&assert);
     assert!(message.contains("owners cannot be compared"), "{message}");
 }
+
+#[test]
+fn a_missing_database_url_names_the_ways_to_give_one() {
+    let dir = project("engine = \"postgresql\"\nschema = [\"schema.sql\"]\n");
+    std::fs::write(
+        dir.path().join("plan.json"),
+        "{\"format_version\":1,\"server_major\":17,\"options\":{\"schemas\":[],\"grants\":false,\"ownership\":false},\
+         \"fingerprint\":\"\",\"session\":[],\"steps\":[],\"unsupported\":[]}",
+    )
+    .unwrap();
+
+    for args in [&["apply", "plan.json"][..], &["plan", "schema.sql"][..]] {
+        let assert = scythe(&dir, args).code(1);
+
+        let message = stderr(&assert);
+        assert!(message.contains("--database-url"), "{message}");
+        assert!(!message.contains("positional"), "{message}");
+    }
+}

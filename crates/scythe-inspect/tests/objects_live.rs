@@ -1165,6 +1165,52 @@ async fn should_report_partition_index_parameters_and_extension_changes() {
 }
 
 #[tokio::test]
+async fn should_report_privileges_changed_on_a_schema_of_an_extension() {
+    let _lock = suite_lock().await;
+    let client = fixture(
+        "obj_xs",
+        "DROP EXTENSION IF EXISTS citext CASCADE;
+         DROP SCHEMA IF EXISTS \"obj_xs_Owned\" CASCADE;
+         CREATE EXTENSION citext SCHEMA obj_xs;
+         CREATE SCHEMA \"obj_xs_Owned\";
+         ALTER EXTENSION citext ADD SCHEMA \"obj_xs_Owned\";
+         GRANT USAGE ON SCHEMA \"obj_xs_Owned\" TO PUBLIC;",
+    )
+    .await;
+    let catalog = read(&["obj_xs_Owned"], true).await;
+    client
+        .batch_execute("DROP EXTENSION citext CASCADE")
+        .await
+        .expect("cleanup extension");
+    drop_schemas(&["obj_xs"]).await;
+
+    let privileges: Vec<_> = unsupported_in(&catalog, "")
+        .into_iter()
+        .filter(|(kind, _)| *kind == "extension privileges")
+        .collect();
+    assert_eq!(privileges, vec![("extension privileges", "\"obj_xs_Owned\"")]);
+}
+
+#[tokio::test]
+async fn should_read_the_catalogs_past_temporary_tables_named_like_them() {
+    let _lock = suite_lock().await;
+    let client = fixture("obj_shadow", "CREATE TABLE t (id int);").await;
+    client
+        .batch_execute("CREATE TEMP TABLE pg_class (x int); CREATE TEMP TABLE pg_namespace (x int)")
+        .await
+        .expect("temporary tables");
+    let options = IntrospectOptions {
+        schemas: vec!["obj_shadow".into()],
+        grants: false,
+    };
+
+    let catalog = introspect_objects(&client, &options).await;
+    drop_schemas(&["obj_shadow"]).await;
+
+    assert_eq!(catalog.expect("introspect the objects").tables.len(), 1);
+}
+
+#[tokio::test]
 async fn should_report_a_pending_partition_detach() {
     let _lock = suite_lock().await;
     // `DETACH ... CONCURRENTLY` exists from PostgreSQL 14.

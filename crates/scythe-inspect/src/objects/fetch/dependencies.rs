@@ -438,7 +438,8 @@ fn security_labels() -> String {
 }
 
 // Privileges on an extension's objects that differ from those its installation
-// gave them, which `pg_init_privs` records.
+// gave them, which `pg_init_privs` records. A schema is in no schema, so it is
+// filtered by its own name; `pg_identify_object` quotes both.
 fn extension_privileges() -> String {
     let sorted = |acl: &str| format!("ARRAY(SELECT x::text FROM unnest({acl}) x ORDER BY 1)");
     format!(
@@ -461,8 +462,9 @@ fn extension_privileges() -> String {
          LEFT JOIN pg_init_privs i ON i.classoid = a.classid AND i.objoid = a.objid AND i.objsubid = a.objsubid \
          CROSS JOIN LATERAL pg_identify_object(a.classid, a.objid, a.objsubid) o \
          WHERE a.acl IS NOT NULL AND {held} IS DISTINCT FROM {given} \
-           AND o.schema <> 'pg_catalog' AND o.schema <> 'information_schema' \
-           AND (cardinality($1::text[]) = 0 OR o.schema = ANY($1::text[]))",
+           AND coalesce(o.schema, o.identity) NOT IN ('pg_catalog', 'information_schema') \
+           AND (cardinality($1::text[]) = 0 \
+                OR coalesce(o.schema, o.identity) IN (SELECT quote_ident(s) FROM unnest($1::text[]) s))",
         held = sorted("a.acl"),
         given = sorted("coalesce(i.initprivs, a.def)"),
     )

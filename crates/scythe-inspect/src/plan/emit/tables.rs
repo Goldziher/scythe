@@ -1,5 +1,7 @@
 //! Tables and their columns.
 
+use std::collections::BTreeSet;
+
 use crate::objects::{
     ColumnObject, ObjectCatalog, ObjectKind, ObjectRef, SequenceSettings, TableObject, TypeDefinition,
 };
@@ -166,6 +168,28 @@ fn may_rewrite(default: Option<&String>) -> bool {
     default.is_some_and(|d| d.contains('('))
 }
 
+// Whether evaluating `default` may read `TimeZone`, `DateStyle` or
+// `IntervalStyle`. A constant was written under the plan's own settings, so
+// only a call or a SQL value function such as `CURRENT_DATE` can.
+fn reads_session(default: &str) -> bool {
+    ["(", "CURRENT_", "LOCALTIME"]
+        .iter()
+        .any(|found| default.contains(found))
+}
+
+// The default a column of the domain `sql_type` takes when it has none.
+fn domain_default<'a>(catalog: &'a ObjectCatalog, sql_type: &str) -> Option<&'a String> {
+    let (schema, rest) = identifier(sql_type)?;
+    let (name, "") = identifier(rest.strip_prefix('.')?)? else {
+        return None;
+    };
+    let found = catalog.types.iter().find(|t| t.schema == schema && t.name == name)?;
+    match &found.definition {
+        TypeDefinition::Domain { default, .. } => default.as_ref(),
+        _ => None,
+    }
+}
+
 // The first identifier of `text`, unquoted, and what follows it.
 fn identifier(text: &str) -> Option<(String, &str)> {
     let Some(quoted) = text.strip_prefix('"') else {
@@ -270,8 +294,39 @@ impl Emitter<'_> {
             .partition_of
             .as_ref()
             .is_some_and(|of| !self.new_table(&of.parent.schema, &of.parent.name));
+        // A generation expression is part of this statement, while the column
+        // may have steps of its own, which would otherwise take the dependency.
+        // A partition inherits its parent's.
+        let generated: BTreeSet<&str> = table
+            .columns
+            .iter()
+            .filter(|c| c.generated.is_some() && parent.is_none())
+            .map(|c| c.name.as_str())
+            .collect();
+        let used: Vec<ObjectRef> = self
+            .desired
+            .dependencies
+            .iter()
+            .filter(|edge| {
+                let ObjectRef {
+                    kind,
+                    schema,
+                    name,
+                    member,
+                } = &edge.dependent;
+                *kind == ObjectKind::Column
+                    && *schema == table.schema
+                    && *name == table.name
+                    && generated.contains(member.as_str())
+            })
+            .map(|edge| &edge.referenced)
+            // Its own columns come with it.
+            .filter(|used| used.schema != table.schema || used.name != table.name)
+            .cloned()
+            .collect();
         let draft = self.push(Role::Define, Phase::Tables, object, operation, sql);
         draft.rank(rank).locking(locks_parent);
+        draft.after.extend(used);
         if let Some(parent) = parent {
             draft.after(parent);
         } else {
@@ -360,6 +415,8 @@ impl Emitter<'_> {
             let logged = if desired.unlogged { "UNLOGGED" } else { "LOGGED" };
             let sql = format!("ALTER TABLE {name} SET {logged}");
             self.push(Role::Follow, Phase::Tables, object, Operation::Alter, sql)
+                // An unlogged table is emptied after a crash and not replicated.
+                .destructive(desired.unlogged)
                 .locking(true);
         }
         for clause in option_changes(&live.options, &desired.options) {
@@ -435,11 +492,17 @@ impl Emitter<'_> {
     }
 
     fn add_column(&mut self, at: &Target<'_>, table: &TableObject, column: &ColumnObject) {
-        let sql = format!(
+        let mut sql = format!(
             "ALTER TABLE {} ADD COLUMN {}",
             at.table,
             column_definition(&table.schema, column, column.default.as_ref())
         );
+        // The default fills the existing rows, as the database's settings have it.
+        let default = column.default.as_ref();
+        let filled = default.or_else(|| domain_default(self.desired, &column.sql_type));
+        if filled.is_some_and(|d| reads_session(d)) {
+            sql = under_database_settings(&sql);
+        }
         let rewrites = column.generated.is_some()
             || column.identity.is_some()
             || may_rewrite(column.default.as_ref())

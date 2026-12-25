@@ -15,7 +15,9 @@ impl Reader<'_> {
         // A member table's columns, constraints and indexes are not members
         // themselves, so which of them a user added cannot be told from one
         // database. A trusted extension's objects belong to the bootstrap
-        // superuser, whose OID is 10, whoever installed it.
+        // superuser, whose OID is 10, whoever installed it. `concat_ws` skips
+        // the NULL `pg_get_expr` gives for a column dropped during the read, so
+        // the whole definition is made NULL, which fails the read.
         let member = |class: &str, oid: &str| {
             format!(
                 "JOIN pg_depend m ON m.classid = '{class}'::regclass AND m.objid = {oid} AND m.deptype = 'e' \
@@ -32,7 +34,9 @@ impl Reader<'_> {
         let collation = collation_name("a.attcollation", "ty.typcollation");
         let sql = format!(
             "SELECT x.extname::text AS extension, n.nspname::text AS schema, c.relname::text AS name, 'column' AS kind, \
-                    a.attname::text AS member, concat_ws(' ', format_type(a.atttypid, a.atttypmod), \
+                    a.attname::text AS member, \
+                    CASE WHEN d.adbin IS NULL OR pg_get_expr(d.adbin, d.adrelid) IS NOT NULL THEN \
+                    concat_ws(' ', format_type(a.atttypid, a.atttypmod), \
                     'COLLATE ' || {collation}, 'STORAGE ' || {COLUMN_STORAGE}, \
                     'COMPRESSION ' || {COLUMN_COMPRESSION}, CASE WHEN a.attnotnull THEN 'NOT NULL' END, \
                     CASE a.attidentity WHEN 'a' THEN 'GENERATED ALWAYS AS IDENTITY' \
@@ -46,7 +50,7 @@ impl Reader<'_> {
                     CASE WHEN a.attgenerated = '' THEN pg_get_expr(d.adbin, d.adrelid) \
                          ELSE 'GENERATED ALWAYS AS (' || pg_get_expr(d.adbin, d.adrelid) || ') ' \
                               || CASE a.attgenerated WHEN 's' THEN 'STORED' ELSE 'VIRTUAL' END END, \
-                    'STATISTICS ' || nullif(a.attstattarget, -1), nullif(array_to_string({COLUMN_OPTIONS}, ' '), '')) AS definition \
+                    'STATISTICS ' || nullif(a.attstattarget, -1), nullif(array_to_string({COLUMN_OPTIONS}, ' '), '')) END AS definition \
              FROM {relations} {table} \
              JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped \
              JOIN pg_type ty ON ty.oid = a.atttypid \

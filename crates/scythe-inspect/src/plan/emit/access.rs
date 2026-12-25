@@ -31,6 +31,7 @@ const PRIVILEGES: [&str; 11] = [
 ];
 
 const DELEGATED: &str = "revoke of a grant another role made";
+const DELEGATED_REBUILD: &str = "recreation of an object with a grant another role made";
 
 // How the statements about one owned object name it.
 struct Named {
@@ -286,6 +287,11 @@ impl Emitter<'_> {
         let Some(named) = named(self.desired, object) else {
             return;
         };
+        // Granted again by another role, a delegated grant would outlive a
+        // cascading revoke of the grant option it came from.
+        if rebuilt && self.live.delegated_grants.iter().any(|g| grant_holder(g) == *object) {
+            self.cannot(DELEGATED_REBUILD, object);
+        }
         let sql = revoke_all(&named);
         self.push(Role::Follow, Phase::Grants, object, Operation::Alter, sql);
         let secdef = find_function(self.desired, object).is_some_and(|f| f.security_definer);
@@ -487,11 +493,28 @@ pub(in crate::plan) fn owner_of(catalog: &ObjectCatalog, object: &ObjectRef) -> 
                 .owner
         }
         ObjectKind::Sequence => {
-            &catalog
+            let listed = catalog
                 .sequences
                 .iter()
-                .find(|s| s.schema == *schema && s.name == *name)?
-                .owner
+                .find(|s| s.schema == *schema && s.name == *name);
+            match listed {
+                Some(sequence) => &sequence.owner,
+                // An identity column's sequence is not listed; its table's owner
+                // owns it.
+                None => {
+                    &catalog
+                        .tables
+                        .iter()
+                        .find(|t| {
+                            t.schema == *schema
+                                && t.columns.iter().any(|column| {
+                                    let identity = column.identity.as_ref();
+                                    identity.is_some_and(|i| i.sequence_name.as_ref() == Some(name))
+                                })
+                        })?
+                        .owner
+                }
+            }
         }
         ObjectKind::Type => {
             &catalog

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use scythe_inspect::plan::{ApplyOptions, Plan, Step, apply};
 use scythe_inspect::{CompareOptions, IgnoreObjects, ShadowServer, compare_with_schema_files};
-use scythe_inspect::{ConfigError, parse_inspect_section};
+use scythe_inspect::{ConfigError, InspectError, parse_inspect_section};
 use sha2::{Digest, Sha256};
 
 use super::inspect::resolve_postgres_url;
@@ -299,7 +299,16 @@ fn target_url(database_url: Option<&str>, config_path: Option<&str>) -> Result<S
     } else {
         None
     };
-    resolve_postgres_url(database_url, config_url.as_deref())
+    resolve_postgres_url(database_url, config_url.as_deref()).map_err(|error| {
+        // `plan` and `apply` take no positional URL, which the shared message names.
+        if matches!(error.downcast_ref::<InspectError>(), Some(InspectError::UrlMissing)) {
+            "no database URL provided — pass --database-url, set DATABASE_URL or SCYTHE_DATABASE_URL, or set \
+             [inspect].database_url"
+                .into()
+        } else {
+            error
+        }
+    })
 }
 
 // The TOML parser quotes the line it fails on, which may be a `database_url`
