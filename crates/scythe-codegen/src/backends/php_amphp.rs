@@ -20,7 +20,8 @@ const DEFAULT_MANIFEST_MYSQL: &str = include_str!("../../manifests/php-amphp.mys
 
 fn php_param_value(param: &ResolvedParam, raw: &str) -> String {
     if param.neutral_type.starts_with("composite::") {
-        format!("{raw}?->toPgText()")
+        let access = if param.nullable { "?->" } else { "->" };
+        format!("{raw}{access}toPgText()")
     } else if param.neutral_type.starts_with("enum::") {
         format!("{raw}->value")
     } else {

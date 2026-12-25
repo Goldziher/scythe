@@ -27,30 +27,38 @@ const DEFAULT_MANIFEST_SNOWFLAKE: &str = include_str!("../../manifests/php-pdo.s
 
 /// The function mapped over a list's elements before [`list_params::PHP_PG_ARRAY_HELPER`]
 /// encodes them, when their PHP value is not their SQL text.
-fn php_array_element_conversion(element: &str) -> Option<&'static str> {
-    if element.starts_with("composite::") {
-        Some("static fn ($v) => $v?->toPgText()")
+///
+/// Only a list that accepts NULL elements guards against them: PHPStan rejects `?->` and a
+/// `=== null` test on a value its docblock types as non-null.
+fn php_array_element_conversion(element: &str, nullable: bool) -> Option<String> {
+    let access = if nullable { "?->" } else { "->" };
+    let guard = if nullable { "$v === null ? null : " } else { "" };
+    let body = if element.starts_with("composite::") {
+        format!("$v{access}toPgText()")
     } else if element.starts_with("enum::") {
-        Some("static fn ($v) => $v?->value")
+        format!("$v{access}value")
     } else if element == "json" {
-        Some("static fn ($v) => $v === null ? null : json_encode($v, JSON_THROW_ON_ERROR)")
+        format!("{guard}json_encode($v, JSON_THROW_ON_ERROR)")
     } else if element == "bytes" {
-        Some(r"static fn ($v) => $v === null ? null : '\x' . bin2hex($v)")
+        format!(r"{guard}'\x' . bin2hex($v)")
     } else {
-        None
-    }
+        return None;
+    };
+    Some(format!("static fn ($v) => {body}"))
 }
 
 fn php_param_value(param: &ResolvedParam, raw: &str) -> String {
     if let Some(element) = list_params::element_type(&param.neutral_type) {
-        let values = match php_array_element_conversion(element) {
+        let nullable_elements = list_params::elements_nullable(&param.neutral_type);
+        let values = match php_array_element_conversion(element, nullable_elements) {
             Some(convert) if param.nullable => format!("{raw} === null ? null : array_map({convert}, {raw})"),
             Some(convert) => format!("array_map({convert}, {raw})"),
             None => raw.to_string(),
         };
         format!("PgArrayLiteral::encode({values})")
     } else if param.neutral_type.starts_with("composite::") {
-        format!("{raw}?->toPgText()")
+        let access = if param.nullable { "?->" } else { "->" };
+        format!("{raw}{access}toPgText()")
     } else if param.neutral_type.starts_with("enum::") {
         format!("{raw}->value")
     } else {
