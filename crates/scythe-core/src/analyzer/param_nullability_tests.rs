@@ -1052,6 +1052,31 @@ fn a_function_argument_stays_required_when_the_where_clause_compares_it() {
 }
 
 #[test]
+fn a_function_argument_accepts_null_when_a_row_is_returned_without_a_match() {
+    for body in [
+        "SELECT gadget_ready($1, $2), count(*) FROM gadgets WHERE id = $1 AND epoch = $2",
+        "SELECT gadget_ready($1, $2) FROM gadgets WHERE id = $1 AND epoch = $2 ORDER BY max(epoch)",
+        "SELECT gadget_ready($1, $2) FROM gadgets WHERE id = $1 AND epoch = $2 HAVING true",
+        "SELECT gadget_ready($1, $2), count(*) FROM gadgets WHERE id = $1 AND epoch = $2 GROUP BY ROLLUP (label)",
+    ] {
+        let nullable: Vec<bool> = function_params(body).into_iter().map(|(_, _, n)| n).collect();
+        assert_eq!(nullable, [true, true], "{body}");
+    }
+}
+
+#[test]
+fn a_grouped_or_windowed_aggregate_keeps_a_compared_function_argument_required() {
+    for body in [
+        "SELECT gadget_ready($1, $2), count(*) FROM gadgets WHERE id = $1 AND epoch = $2 GROUP BY label",
+        "SELECT gadget_ready($1, $2), count(*) OVER () FROM gadgets WHERE id = $1 AND epoch = $2",
+        "SELECT gadget_ready($1, $2), (SELECT count(*) FROM gadgets) FROM gadgets WHERE id = $1 AND epoch = $2",
+    ] {
+        let nullable: Vec<bool> = function_params(body).into_iter().map(|(_, _, n)| n).collect();
+        assert_eq!(nullable, [false, false], "{body}");
+    }
+}
+
+#[test]
 fn a_function_argument_accepts_null_when_the_statement_can_still_match() {
     for body in [
         "SELECT gadget_ready($1, $2)",

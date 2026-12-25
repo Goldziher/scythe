@@ -1,8 +1,8 @@
 use std::borrow::Cow;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 
 use ahash::AHashSet;
-use sqlparser::ast::{self, BinaryOperator, Expr, InTarget, WindowType};
+use sqlparser::ast::{self, BinaryOperator, Expr, InTarget, Visit, WindowType};
 use sqlparser::tokenizer::Span;
 
 use crate::dialect::SqlDialect;
@@ -1023,8 +1023,9 @@ impl<'a> Analyzer<'a> {
 
 /// The `$n` placeholders compared by an `AND`ed condition of the statement's
 /// own `WHERE`: with a NULL the condition is unknown for every row. Empty for
-/// a set operation, and for a query whose `WITH` writes data, which runs
-/// whether or not the `WHERE` matches.
+/// a set operation, for a query whose `WITH` writes data, which runs whether
+/// or not the `WHERE` matches, and for one that returns a row even when no row
+/// matches (see [`yields_a_row_without_input`]).
 pub(super) fn filtering_placeholders(stmt: &ast::Statement) -> AHashSet<i64> {
     let selection = match stmt {
         ast::Statement::Query(query) => {
@@ -1035,7 +1036,9 @@ pub(super) fn filtering_placeholders(stmt: &ast::Statement) -> AHashSet<i64> {
                 )
             });
             match query.body.as_ref() {
-                ast::SetExpr::Select(select) if !writes => select.selection.as_ref(),
+                ast::SetExpr::Select(select) if !writes && !yields_a_row_without_input(query, select) => {
+                    select.selection.as_ref()
+                }
                 _ => None,
             }
         }
@@ -1069,6 +1072,97 @@ pub(super) fn filtering_placeholders(stmt: &ast::Statement) -> AHashSet<i64> {
     }
     positions
 }
+
+// Whether `select` can return a row, and so evaluate its select list, when its
+// `WHERE` matches nothing: under `HAVING`, under grouping sets that include the
+// empty one, or as an ungrouped aggregate.
+fn yields_a_row_without_input(query: &ast::Query, select: &ast::Select) -> bool {
+    if select.having.is_some() {
+        return true;
+    }
+    if let ast::GroupByExpr::Expressions(exprs, modifiers) = &select.group_by
+        && !(exprs.is_empty() && modifiers.is_empty())
+    {
+        return !modifiers.is_empty()
+            || exprs.iter().any(|expr| match expr {
+                Expr::Rollup(_) | Expr::Cube(_) | Expr::GroupingSets(_) => true,
+                Expr::Tuple(members) => members.is_empty(),
+                _ => false,
+            });
+    }
+    let mut finder = AggregateFinder { query_depth: 0 };
+    select.projection.iter().any(|item| item.visit(&mut finder).is_break())
+        || query.order_by.iter().any(|order| order.visit(&mut finder).is_break())
+}
+
+// Breaks on an aggregate call that belongs to the walked query itself, not to a
+// subquery or to a window.
+struct AggregateFinder {
+    query_depth: usize,
+}
+
+impl ast::Visitor for AggregateFinder {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &ast::Query) -> ControlFlow<()> {
+        self.query_depth += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &ast::Query) -> ControlFlow<()> {
+        self.query_depth -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if self.query_depth == 0
+            && let Expr::Function(func) = expr
+            && func.over.is_none()
+        {
+            let name = object_name_to_string(&func.name).to_lowercase();
+            if func.filter.is_some()
+                || !func.within_group.is_empty()
+                || is_aggregate_function_name(&name)
+                || OTHER_AGGREGATES.contains(&name.trim_start_matches("pg_catalog."))
+            {
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+// PostgreSQL aggregates that `is_aggregate_function_name` leaves out because it
+// also drives result typing.
+const OTHER_AGGREGATES: &[&str] = &[
+    "any_value",
+    "bit_and",
+    "bit_or",
+    "bit_xor",
+    "corr",
+    "covar_pop",
+    "covar_samp",
+    "json_arrayagg",
+    "json_objectagg",
+    "range_agg",
+    "range_intersect_agg",
+    "regr_avgx",
+    "regr_avgy",
+    "regr_count",
+    "regr_intercept",
+    "regr_r2",
+    "regr_slope",
+    "regr_sxx",
+    "regr_sxy",
+    "regr_syy",
+    "stddev",
+    "stddev_pop",
+    "stddev_samp",
+    "var_pop",
+    "var_samp",
+    "variance",
+    "xmlagg",
+];
 
 // The number of a `$n` placeholder, possibly cast or parenthesized.
 fn numbered_placeholder(expr: &Expr) -> Option<i64> {

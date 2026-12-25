@@ -811,17 +811,16 @@ fn is_trigger_argument_list(list: &str) -> bool {
         .into_iter()
         .filter(|token| !matches!(token, SqlToken::Whitespace(_)));
     loop {
-        let argument = matches!(
-            tokens.next(),
+        let argument = match tokens.next() {
+            // A Unicode escape can spell NUL, which PostgreSQL rejects.
             Some(
-                SqlToken::SingleQuotedString(_)
-                    | SqlToken::EscapedStringLiteral(_)
-                    | SqlToken::UnicodeStringLiteral(_)
-                    | SqlToken::DollarQuotedString(_)
-                    | SqlToken::Number(_, false)
-                    | SqlToken::Word(_)
-            )
-        );
+                SqlToken::SingleQuotedString(value)
+                | SqlToken::EscapedStringLiteral(value)
+                | SqlToken::UnicodeStringLiteral(value),
+            ) => !value.contains('\0'),
+            Some(SqlToken::DollarQuotedString(_) | SqlToken::Number(_, false) | SqlToken::Word(_)) => true,
+            _ => false,
+        };
         match tokens.next() {
             None => return argument,
             Some(SqlToken::Comma) if argument => {}
@@ -2327,6 +2326,7 @@ SELECT id FROM users WHERE id = $1";
         for sql in [
             "CREATE TRIGGER t BEFORE UPDATE ON g EXECUTE FUNCTION f(-1)",
             "CREATE TRIGGER t BEFORE UPDATE ON g EXECUTE FUNCTION f(1L)",
+            "CREATE TRIGGER t BEFORE UPDATE ON g EXECUTE FUNCTION f(U&'\\0000')",
             "CREATE TRIGGER t BEFORE UPDATE ON g EXECUTE FUNCTION f(a.b)",
             "CREATE TRIGGER t BEFORE UPDATE ON g EXECUTE FUNCTION f('a',)",
             "CREATE TRIGGER t BEFORE UPDATE ON g EXECUTE FUNCTION f('a' 'b')",

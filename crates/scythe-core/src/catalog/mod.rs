@@ -1727,6 +1727,12 @@ impl Catalog {
         for parent in ct.inherits.iter().flatten() {
             self.mark_primary_key_unproven(&object_name_to_key(parent));
         }
+        // A partition has its parent's key, so it is no better proven.
+        let parent_key_unproven = ct
+            .partition_of
+            .as_ref()
+            .and_then(|parent| self.get_table(&object_name_to_key(parent)))
+            .is_some_and(|parent| parent.primary_key_unproven);
         let deferrable_key = ct
             .constraints
             .iter()
@@ -1747,7 +1753,7 @@ impl Catalog {
             self.domain_columns.insert(table_name.clone(), domain_columns);
         }
         let mut table = Table::base(columns, raw_name, has_implicit_columns);
-        table.primary_key_unproven = deferrable_key;
+        table.primary_key_unproven = deferrable_key || parent_key_unproven;
         self.tables.insert(table_name, table);
         Ok(())
     }

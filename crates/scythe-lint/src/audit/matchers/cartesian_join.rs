@@ -47,6 +47,7 @@ use sqlparser::ast::{
 };
 
 use scythe_core::catalog::{Catalog, Column, FunctionReturn};
+use scythe_core::dialect::SqlDialect;
 
 use crate::audit::registry::MatcherHit;
 use crate::types::LintContext;
@@ -139,6 +140,7 @@ pub fn match_cartesian_join(ctx: &LintContext<'_>, _args: &toml::Table) -> Vec<M
             // An `@optional` parameter turns its comparison into one that
             // matches every row when the value is `NULL`.
             keyed_by_parameters: ctx.annotations.optional_params.is_empty(),
+            quoted_names_keep_case: ctx.dialect == SqlDialect::PostgreSQL,
         },
         hits: Vec::new(),
         ctes: Vec::new(),
@@ -208,23 +210,60 @@ struct Proof<'a> {
     catalog: &'a Catalog,
     // Whether `column = $n` restricts to the rows holding one value.
     keyed_by_parameters: bool,
+    // Whether a quoted CTE name differs from the same letters in another case.
+    quoted_names_keep_case: bool,
 }
 
 impl Proof<'_> {
     // Adds the names `query`'s `WITH` binds, each proved with the ones before
-    // it in scope.
+    // it in scope. Under `RECURSIVE` a body also sees the later names, so all
+    // are bound, unproven, before any body is proved.
     fn bind_ctes(&self, query: &Query, ctes: &mut CteScope) {
-        for cte in query.with.iter().flat_map(|with| &with.cte_tables) {
-            let single = self.query_is_single_row(&cte.query, ctes);
-            ctes.push((cte.alias.name.value.to_lowercase(), single));
+        let Some(with) = &query.with else {
+            return;
+        };
+        let first = ctes.len();
+        if with.recursive {
+            ctes.extend(
+                with.cte_tables
+                    .iter()
+                    .map(|cte| (self.cte_name(&cte.alias.name), false)),
+            );
         }
+        for (index, cte) in with.cte_tables.iter().enumerate() {
+            let single = self.query_is_single_row(&cte.query, ctes);
+            if with.recursive {
+                ctes[first + index].1 = single;
+            } else {
+                ctes.push((self.cte_name(&cte.alias.name), single));
+            }
+        }
+    }
+
+    fn cte_name(&self, ident: &Ident) -> String {
+        if self.quoted_names_keep_case && ident.quote_style.is_some() {
+            ident.value.clone()
+        } else {
+            ident.value.to_lowercase()
+        }
+    }
+
+    // The CTE an unqualified relation name resolves to.
+    fn bound_cte<'a>(&self, name: &ObjectName, ctes: &'a [(String, bool)]) -> Option<&'a (String, bool)> {
+        let [part] = name.0.as_slice() else {
+            return None;
+        };
+        let wanted = self.cte_name(part.as_ident()?);
+        ctes.iter().rev().find(|(cte, _)| *cte == wanted)
     }
 
     // Whether `factor` provably yields at most one row: a CTE resolved by
     // name, or a derived table whose query is single-row.
     fn is_single_row(&self, factor: &TableFactor, ctes: &[(String, bool)]) -> bool {
         match factor {
-            TableFactor::Table { name, args: None, .. } => bound_cte(name, ctes).is_some_and(|(_, single)| *single),
+            TableFactor::Table { name, args: None, .. } => {
+                self.bound_cte(name, ctes).is_some_and(|(_, single)| *single)
+            }
             TableFactor::Derived {
                 lateral: false,
                 subquery,
@@ -294,7 +333,7 @@ impl Proof<'_> {
             || !select.lateral_views.is_empty()
             || !is_ungrouped(select)
             || alias.as_ref().is_some_and(|a| !a.columns.is_empty());
-        if expands_rows || bound_cte(name, ctes).is_some() {
+        if expands_rows || self.bound_cte(name, ctes).is_some() {
             return false;
         }
         let Some(table) = object_key(name) else {
@@ -350,15 +389,6 @@ impl Proof<'_> {
             _ => false,
         }
     }
-}
-
-// The CTE an unqualified relation name resolves to.
-fn bound_cte<'a>(name: &ObjectName, ctes: &'a [(String, bool)]) -> Option<&'a (String, bool)> {
-    let [part] = name.0.as_slice() else {
-        return None;
-    };
-    let wanted = part.as_ident()?.value.to_lowercase();
-    ctes.iter().rev().find(|(cte, _)| *cte == wanted)
 }
 
 // The catalog's lower-cased, dot-separated key for `name`.
@@ -1437,6 +1467,28 @@ mod tests {
             "WITH one AS (WITH gadgets AS (SELECT gadget_id AS id FROM widgets) SELECT id FROM gadgets WHERE id = $1) SELECT w.id FROM widgets w CROSS JOIN one",
         ] {
             assert_eq!(keyed_messages(sql, &[]).len(), 1, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_recursive_cte_body_reads_a_later_cte_not_the_table() {
+        let sql = "WITH RECURSIVE one AS (SELECT id FROM gadgets WHERE id = $1), \
+                   gadgets AS (SELECT id FROM public.gadgets UNION ALL SELECT id FROM public.gadgets) \
+                   SELECT w.id FROM widgets w CROSS JOIN one";
+        assert_eq!(keyed_messages(sql, &[]), [MSG_UNCONSTRAINED_JOIN]);
+    }
+
+    #[test]
+    fn a_quoted_cte_name_keeps_its_case() {
+        let base_table = "WITH \"GADGETS\" AS (SELECT id FROM public.gadgets WHERE id = $1) \
+                          SELECT w.id FROM widgets w CROSS JOIN gadgets";
+        assert_eq!(keyed_messages(base_table, &[]), [MSG_UNCONSTRAINED_JOIN]);
+        for reference in ["\"GADGETS\"", "lk"] {
+            let sql = format!(
+                "WITH \"GADGETS\" AS (SELECT id FROM public.gadgets WHERE id = $1), \
+                 \"lk\" AS (SELECT 1 AS x) SELECT w.id FROM widgets w CROSS JOIN {reference}"
+            );
+            assert_eq!(keyed_messages(&sql, &[]), Vec::<String>::new(), "{sql}");
         }
     }
 

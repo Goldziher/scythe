@@ -21,7 +21,9 @@ use scythe_core::catalog::Catalog;
 use scythe_core::dialect::SqlDialect;
 use scythe_core::fragments::FragmentLibrary;
 use scythe_core::maintenance::{MaintenanceKind, classify_maintenance_statement};
-use scythe_core::parser::{Annotations, rewrite_postgres_row_locks, rewrite_postgres_trigger_arguments};
+use scythe_core::parser::{
+    Annotations, read_annotation, rewrite_postgres_row_locks, rewrite_postgres_trigger_arguments,
+};
 use scythe_core::sql_scan::{SqlSpanKind, tokenize_sql};
 use scythe_lint::audit::lock_table::{Rewrite, StatementLock};
 use scythe_lint::reporters::{Finding, Format};
@@ -1792,7 +1794,7 @@ fn blank_comments(sql: &str, dialect: SqlDialect) -> String {
 /// statement's comment lines, which are not this one's. `uncommented` is `sql`
 /// through [`blank_comments`].
 fn declares_optional_parameter(sql: &str, uncommented: &str, starts: &[usize], idx: usize) -> bool {
-    let marks = |line: &str| line.contains("@optional");
+    let marks = |line: &str| read_annotation(line).is_some_and(|(keyword, _)| keyword == "optional");
     let is_comment_or_blank = |(_, code): &(&str, &str)| code.trim().is_empty();
     let start = starts[idx];
     let end = starts.get(idx + 1).copied().unwrap_or(sql.len());
@@ -1801,7 +1803,14 @@ fn declares_optional_parameter(sql: &str, uncommented: &str, starts: &[usize], i
         let code = uncommented.get(range).unwrap_or_default();
         text.lines().zip(code.lines()).collect::<Vec<_>>()
     };
-    let above = lines(0..start);
+    // Backwards and lazily: collecting everything before each statement is
+    // quadratic in the size of the file.
+    let above = sql
+        .get(..start)
+        .unwrap_or_default()
+        .lines()
+        .rev()
+        .zip(uncommented.get(..start).unwrap_or_default().lines().rev());
     let mut body = lines(start..end);
     if idx + 1 < starts.len() {
         while body.last().is_some_and(is_comment_or_blank) {
@@ -1809,10 +1818,8 @@ fn declares_optional_parameter(sql: &str, uncommented: &str, starts: &[usize], i
         }
     }
     above
-        .iter()
-        .rev()
-        .take_while(|line| is_comment_or_blank(line))
-        .chain(&body)
+        .take_while(is_comment_or_blank)
+        .chain(body)
         .any(|(line, _)| marks(line))
 }
 

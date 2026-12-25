@@ -94,6 +94,12 @@ fn an_optional_parameter_is_reported_on_its_own_query_only() {
     assert_eq!(sec08_lines(&format!("{OPTIONAL}\n{KEYED}")), ["4"]);
 }
 
+// Generation reads the keyword in any case.
+#[test]
+fn an_optional_keyword_in_capitals_is_read() {
+    assert_eq!(sec08_lines(&OPTIONAL.replace("@optional", "@OPTIONAL")), ["4"]);
+}
+
 // The `@optional` header may be followed by a block comment.
 #[test]
 fn an_optional_header_above_a_block_comment_is_read() {
@@ -120,6 +126,24 @@ later AS (SELECT w.id FROM widgets w CROSS JOIN gadgets)
 SELECT * FROM later CROSS JOIN gadgets;
 ";
     assert_eq!(sec08_lines(preceding), Vec::<String>::new());
+}
+
+#[test]
+fn a_partition_of_a_table_that_lost_its_key_proves_nothing() {
+    for (drop, expected) in [
+        ("ALTER TABLE parts DROP CONSTRAINT parts_pkey;", vec!["3"]),
+        ("", vec![]),
+    ] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let schema = format!(
+            "CREATE TABLE parts (id uuid PRIMARY KEY) PARTITION BY RANGE (id);
+{drop}
+CREATE TABLE gadgets PARTITION OF parts DEFAULT;
+CREATE TABLE widgets (id uuid PRIMARY KEY, gadget_id uuid NOT NULL);
+"
+        );
+        assert_eq!(sec08_lines_over(dir.path(), &schema, KEYED), expected, "{drop}");
+    }
 }
 
 #[test]

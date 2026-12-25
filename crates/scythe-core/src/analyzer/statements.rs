@@ -801,11 +801,6 @@ impl<'a> Analyzer<'a> {
             .map(|name| object_name_to_string(name).to_lowercase())
             .collect();
 
-        if let Some(ref source) = insert.source {
-            self.collect_insert_params(&table_name, &target_cols, &source.body)?;
-            self.collect_row_count_params(source);
-        }
-
         let do_update = match &insert.on {
             Some(ast::OnInsert::OnConflict(oc)) => match &oc.action {
                 ast::OnConflictAction::DoUpdate(do_update) => Some(do_update),
@@ -819,8 +814,21 @@ impl<'a> Analyzer<'a> {
             None
         };
 
+        // ~keep The first name of a placeholder wins: one written as is by the
+        // source, then by a conflict assignment, both before any expression
+        // that reads it.
+        if let Some(ref source) = insert.source {
+            self.name_inserted_params(&table_name, &target_cols, &source.body);
+        }
         if let (Some(do_update), Some(scope)) = (do_update, &scope) {
             self.name_assigned_params(&do_update.assignments, scope, &table_name)?;
+        }
+        if let Some(ref source) = insert.source {
+            self.collect_insert_params(&table_name, &target_cols, &source.body)?;
+            self.collect_row_count_params(source);
+        }
+
+        if let (Some(do_update), Some(scope)) = (do_update, &scope) {
             for assign in &do_update.assignments {
                 for (target_table, column, value) in assigned_values(assign, scope, &table_name)? {
                     if let Some(col_type) = self.get_column_type(target_table, &column) {
@@ -870,6 +878,30 @@ impl<'a> Analyzer<'a> {
         Ok(())
     }
 
+    // Name the placeholders `source` inserts as is after their columns.
+    fn name_inserted_params(&mut self, table_name: &str, target_cols: &[String], source: &SetExpr) {
+        let effective_cols = self.insert_target_columns(table_name, target_cols);
+        let written: Vec<(&Expr, &str)> = match source {
+            SetExpr::Values(values) => values
+                .rows
+                .iter()
+                .flat_map(|row| row.iter().zip(&effective_cols))
+                .filter_map(|(expr, column)| Some((expr, column.as_ref()?.0.as_str())))
+                .collect(),
+            SetExpr::Select(select) => select
+                .projection
+                .iter()
+                .take_while(|item| !is_wildcard_item(item))
+                .zip(&effective_cols)
+                .filter_map(|(item, column)| Some((projected_expr(item)?, column.as_ref()?.0.as_str())))
+                .collect(),
+            _ => Vec::new(),
+        };
+        for (expr, column) in written {
+            self.name_written_param(expr, column);
+        }
+    }
+
     fn collect_insert_params(
         &mut self,
         table_name: &str,
@@ -881,16 +913,6 @@ impl<'a> Analyzer<'a> {
                 // A position with no known column falls back to inferring the
                 // expression's own type, so placeholders are never dropped silently.
                 let effective_cols = self.insert_target_columns(table_name, target_cols);
-
-                // A placeholder written as is names its parameter, even when
-                // an expression of another column reads it first.
-                for row in &values.rows {
-                    for (expr, column) in row.iter().zip(&effective_cols) {
-                        if let Some((col_name, ..)) = column {
-                            self.name_written_param(expr, col_name);
-                        }
-                    }
-                }
 
                 for row in &values.rows {
                     for (i, expr) in row.iter().enumerate() {
