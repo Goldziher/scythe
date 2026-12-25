@@ -108,30 +108,61 @@ fn ts_parse_composite_fields_helper(name: &str) -> String {
     )
 }
 
+/// The exported `encode{Name}` function that renders a composite as PostgreSQL's record text, in
+/// TypeScript or, under `js_mode`, in JSDoc-typed JavaScript. A nested composite goes through its
+/// own encoder, so every composite a field names needs one too.
 pub(super) fn ts_encode_composite_helper(
     composite: &CompositeInfo,
     naming: &scythe_backend::naming::NamingConfig,
+    js_mode: bool,
 ) -> String {
     let fields = composite
         .fields
         .iter()
-        .map(|field| format!("${{encode(value.{})}}", to_camel_case(&field.name)))
+        .map(|field| {
+            let value = ts_member_access("value", &to_camel_case(&field.name));
+            let text = if let Some(nested) = field.neutral_type.strip_prefix("composite::") {
+                format!("encode{}({value})", composite_type_name(nested, naming))
+            } else if field.neutral_type == "json" {
+                format!("{value} === null ? null : JSON.stringify({value})")
+            } else if field.neutral_type == "bytes" {
+                format!("{value} === null ? null : \"\\\\x\" + {value}.toString(\"hex\")")
+            } else {
+                value
+            };
+            format!("${{encode({text})}}")
+        })
         .collect::<Vec<_>>()
         .join(",");
+    let name = composite_type_name(&composite.sql_name, naming);
+    let (signature, parameter) = if js_mode {
+        (
+            format!(
+                "/**\n * @param {{{name} | null}} value\n * @returns {{string | null}}\n */\n\
+export function encode{name}(value) {{"
+            ),
+            "/** @type {unknown} */ field",
+        )
+    } else {
+        (
+            format!("export function encode{name}(value: {name} | null): string | null {{"),
+            "field: unknown",
+        )
+    };
+    let return_type = if js_mode { "" } else { ": string" };
     format!(
-        "export function encode{name}(value: {name} | null): string | null {{\n\
+        "{signature}\n\
 \tif (value === null) return null;\n\
-\tconst encode = (field: unknown): string => {{\n\
+\tconst encode = ({parameter}){return_type} => {{\n\
 \t\tif (field === null || field === undefined) return \"\";\n\
-\t\tconst text = String(field);\n\
+\t\tconst text = field instanceof Date ? field.toISOString() : String(field);\n\
 \t\tif (text === \"\" || /[(),\\\"\\\\\\s]/.test(text)) {{\n\
 \t\t\treturn `\"${{text.replaceAll(\"\\\\\", \"\\\\\\\\\").replaceAll('\\\"', '\\\"\\\"')}}\"`;\n\
 \t\t}}\n\
 \t\treturn text;\n\
 \t}};\n\
 \treturn `({fields})`;\n\
-}}",
-        name = composite_type_name(&composite.sql_name, naming),
+}}"
     )
 }
 
@@ -1339,7 +1370,7 @@ impl CodegenBackend for TypescriptPgBackend {
         }
         let _ = writeln!(out);
         let _ = writeln!(out);
-        out.push_str(&ts_encode_composite_helper(composite, &self.manifest.naming));
+        out.push_str(&ts_encode_composite_helper(composite, &self.manifest.naming, false));
         Ok(out)
     }
 
@@ -1807,11 +1838,12 @@ impl TypescriptPgBackend {
                 })?;
             fields.push((to_camel_case(&field.name).into_owned(), ts_type));
         }
-        Ok(generate_js_typedef(
-            &name,
-            &format!("Composite type {}.", composite.sql_name),
-            &fields,
-        ))
+        let typedef = generate_js_typedef(&name, &format!("Composite type {}.", composite.sql_name), &fields);
+        if composite.fields.is_empty() {
+            return Ok(typedef);
+        }
+        let encoder = ts_encode_composite_helper(composite, &self.manifest.naming, true);
+        Ok(format!("{typedef}\n\n{encoder}"))
     }
 }
 

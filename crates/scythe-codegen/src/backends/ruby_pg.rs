@@ -255,6 +255,14 @@ impl CodegenBackend for RubyPgBackend {
         // for why a signature naming `BigDecimal` or `Hash`/`Array` carries no directive at
         // all.
         let mut requires = String::new();
+        // ~keep `Time#iso8601` comes from the `time` library before Ruby 3.4.
+        if generated
+            .iter()
+            .filter_map(|code| code.query_fn.as_deref())
+            .any(|code| code.contains(".iso8601("))
+        {
+            requires.push_str("require \"time\"\n");
+        }
         if super::ruby_rbs::ruby_generated_code_needs_bigdecimal_util(generated) {
             requires.push_str("require \"bigdecimal/util\"\n");
         }

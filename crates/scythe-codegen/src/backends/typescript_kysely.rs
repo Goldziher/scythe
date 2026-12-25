@@ -21,6 +21,7 @@ use crate::backends::typescript_common::{
     generate_zod_union_row_struct, parse_bool_option, ts_index_access, ts_member_access, ts_property_key,
     ts_row_not_found_throw,
 };
+use crate::backends::typescript_pg::ts_encode_composite_helper;
 
 /// Board #204: whatever driver the caller's `Kysely<DB>`/`QueryExecutorProvider` wraps (`pg`
 /// by default), a user-defined composite column arrives through this `sql` tag as PostgreSQL's
@@ -80,30 +81,6 @@ fn ts_parse_composite_fields_helper(name: &str) -> String {
 \t}}\n\
 \treturn fields;\n\
 }}"
-    )
-}
-
-fn ts_encode_composite_helper(composite: &CompositeInfo, naming: &scythe_backend::naming::NamingConfig) -> String {
-    let fields = composite
-        .fields
-        .iter()
-        .map(|field| format!("${{encode(value.{})}}", to_camel_case(&field.name)))
-        .collect::<Vec<_>>()
-        .join(",");
-    format!(
-        "export function encode{name}(value: {name} | null): string | null {{\n\
-\tif (value === null) return null;\n\
-\tconst encode = (field: unknown): string => {{\n\
-\t\tif (field === null || field === undefined) return \"\";\n\
-\t\tconst text = String(field);\n\
-\t\tif (text === \"\" || /[(),\\\"\\\\\\s]/.test(text)) {{\n\
-\t\t\treturn `\"${{text.replaceAll(\"\\\\\", \"\\\\\\\\\").replaceAll('\\\"', '\\\"\\\"')}}\"`;\n\
-\t\t}}\n\
-\t\treturn text;\n\
-\t}};\n\
-\treturn `({fields})`;\n\
-}}",
-        name = composite_type_name(&composite.sql_name, naming),
     )
 }
 
@@ -949,7 +926,7 @@ impl CodegenBackend for TypescriptKyselyBackend {
         }
         let _ = writeln!(out);
         let _ = writeln!(out);
-        out.push_str(&ts_encode_composite_helper(composite, &self.manifest.naming));
+        out.push_str(&ts_encode_composite_helper(composite, &self.manifest.naming, false));
         Ok(out)
     }
 

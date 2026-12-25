@@ -208,6 +208,28 @@ fn ruby_times_keep_their_fraction_of_a_second() {
     let code = generated_from(schema, query, "ruby-pg");
     assert!(code.contains("v&.iso8601(6)"), "{code}");
     assert!(code.contains("&.iso8601(6)]"), "{code}");
+    assert!(code.contains("require \"time\"\n"), "{code}");
+}
+
+#[test]
+fn postgres_js_composite_list_casts_to_the_quoted_type_and_encodes_nested_values() {
+    let schema = "CREATE TYPE \"Point\" AS (at TIMESTAMPTZ); CREATE TYPE \"Address\" AS (spot \"Point\", tags JSONB); \
+        CREATE TABLE t (id INT PRIMARY KEY, many \"Address\"[]);";
+    let query = "-- @name Put\n-- @returns :exec\nUPDATE t SET many = $1;";
+    for backend in ["typescript-postgres", "javascript-postgres"] {
+        let code = generated_from(schema, query, backend);
+        assert!(code.contains("::text[]::\"Address\"[]"), "{backend}:\n{code}");
+        assert!(
+            code.contains("${encode(encodePoint(value.spot))}"),
+            "{backend}:\n{code}"
+        );
+        assert!(code.contains("export function encodePoint("), "{backend}:\n{code}");
+        assert!(code.contains("JSON.stringify(value.tags)"), "{backend}:\n{code}");
+        assert!(code.contains("field.toISOString()"), "{backend}:\n{code}");
+        let typed = backend == "typescript-postgres";
+        assert_eq!(code.contains("field: unknown"), typed, "{backend}:\n{code}");
+        assert_eq!(code.contains("value: Address | null"), typed, "{backend}:\n{code}");
+    }
 }
 
 #[test]
