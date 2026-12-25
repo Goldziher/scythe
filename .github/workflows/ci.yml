@@ -552,9 +552,7 @@ jobs:
             exit 1
           fi
       - name: Resolve JVM dependencies through a Maven Central mirror
-        run: |
-          install -D -m 644 .github/maven-central-mirror/settings.xml "$HOME/.m2/settings.xml"
-          install -D -m 644 .github/maven-central-mirror/init.gradle "$HOME/.gradle/init.d/maven-central-mirror.gradle"
+        run: bash .github/maven-central-mirror/install.sh
       - name: Compile/type-check every committed generated query file
         run: ./scripts/check-generated-syntax.sh --strict
       # Committed output is checked against sql/pg/schema.sql (29 lines, one
