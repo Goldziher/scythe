@@ -1,4 +1,4 @@
-// scythe:provenance v=0.22.2 backend=kotlin-r2dbc engine=postgresql schema=sch3:3a8aa4a12a3f0ab7 queries=q1:ff5be7cf0b005711 options=opt1:cbf29ce484222325
+// scythe:provenance v=0.23.0 backend=kotlin-r2dbc engine=postgresql schema=sch3:3a8aa4a12a3f0ab7 queries=q1:ff5be7cf0b005711 options=opt1:cbf29ce484222325
 package generated
 
 import io.r2dbc.spi.ConnectionFactory

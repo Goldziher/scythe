@@ -1,4 +1,4 @@
-# scythe:provenance v=0.22.2 backend=python-psycopg3 engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:9ff53cc56b9a2723 options=opt1:7b646550486abf0d  # noqa: E501
+# scythe:provenance v=0.23.0 backend=python-psycopg3 engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:9ff53cc56b9a2723 options=opt1:7b646550486abf0d  # noqa: E501
 import datetime  # noqa: F401
 import decimal  # noqa: F401
 import uuid  # noqa: F401

@@ -1,4 +1,4 @@
-# scythe:provenance v=0.22.2 backend=elixir-postgrex engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:9ff53cc56b9a2723 options=opt1:cbf29ce484222325
+# scythe:provenance v=0.23.0 backend=elixir-postgrex engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:9ff53cc56b9a2723 options=opt1:cbf29ce484222325
 defmodule UserStatus do
   @moduledoc "Enum type for user_status."
 
