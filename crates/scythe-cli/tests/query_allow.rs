@@ -11,13 +11,19 @@ const SCHEMA: &str = "CREATE TABLE users (id INT NOT NULL PRIMARY KEY, name TEXT
 const SIBLING: &str = "-- @name RenameEveryone\n-- @returns :exec\nUPDATE users SET name = $1;\n";
 
 fn project(dir: &Path, queries: &str) -> PathBuf {
+    project_with(dir, queries, "postgresql", "")
+}
+
+fn project_with(dir: &Path, queries: &str, engine: &str, extra_config: &str) -> PathBuf {
     std::fs::write(dir.join("schema.sql"), SCHEMA).unwrap();
     std::fs::write(dir.join("queries.sql"), queries).unwrap();
     let config_path = dir.join("scythe.toml");
     std::fs::write(
         &config_path,
-        "[scythe]\nversion = \"1\"\n\n[[sql]]\nname = \"main\"\nengine = \"postgresql\"\nschema = [\"schema.sql\"]\n\
-         queries = [\"queries.sql\"]\n\n[[sql.gen]]\nbackend = \"typescript-pg\"\noutput = \"gen\"\n",
+        format!(
+            "[scythe]\nversion = \"1\"\n\n[[sql]]\nname = \"main\"\nengine = \"{engine}\"\nschema = [\"schema.sql\"]\n\
+             queries = [\"queries.sql\"]\n\n[[sql.gen]]\nbackend = \"typescript-pg\"\noutput = \"gen\"\n\n{extra_config}"
+        ),
     )
     .unwrap();
     config_path
@@ -117,4 +123,101 @@ fn an_allow_that_suppresses_nothing_is_reported_as_a_warning() {
     assert!(output.status.success(), "a warning does not fail lint: {text}");
     assert!(text.contains("SC-ALLOW02"), "{text}");
     assert!(text.contains("suppresses no finding"), "{text}");
+}
+
+fn drop_table(allow_line: &str) -> String {
+    format!("-- @name DropScratch\n-- @returns :exec\n{allow_line}DROP TABLE IF EXISTS scratch;\n")
+}
+
+#[test]
+fn an_allow_suppresses_sc_mig01_on_a_drop_table_query_block() {
+    for args in COMMANDS {
+        let dir = TempDir::new().unwrap();
+        let config = project(
+            dir.path(),
+            &drop_table("-- @allow SC-MIG01 scratch table is rebuilt each run\n"),
+        );
+
+        let output = run(args, &config);
+
+        let text = output_text(&output);
+        assert!(output.status.success(), "{args:?}: {text}");
+        assert!(!text.contains("SC-MIG01"), "{args:?}: {text}");
+        assert!(!text.contains("SC-ALLOW"), "{args:?}: {text}");
+    }
+}
+
+#[test]
+fn a_drop_table_query_block_without_an_allow_reports_sc_mig01() {
+    for args in COMMANDS {
+        let dir = TempDir::new().unwrap();
+        let config = project(dir.path(), &drop_table(""));
+
+        let output = run(args, &config);
+
+        let text = output_text(&output);
+        assert!(!output.status.success(), "{args:?}: {text}");
+        assert!(text.contains("SC-MIG01"), "{args:?}: {text}");
+    }
+}
+
+#[test]
+fn an_allow_on_a_variant_query_covers_every_expanded_combination() {
+    let variant_query = "-- @name AllUsers\n-- @returns :many\n-- @variants col = name | id\n\
+                         -- @allow SC-S03 every column is wanted\nSELECT * FROM users ORDER BY {{col}};\n";
+    for args in COMMANDS {
+        let dir = TempDir::new().unwrap();
+        let config = project(dir.path(), variant_query);
+
+        let output = run(args, &config);
+
+        let text = output_text(&output);
+        assert!(output.status.success(), "{args:?}: {text}");
+        assert!(!text.contains("SC-S03"), "{args:?}: {text}");
+        assert!(!text.contains("SC-ALLOW"), "{args:?}: {text}");
+    }
+}
+
+#[test]
+fn a_variant_query_without_an_allow_reports_the_rule() {
+    let variant_query = "-- @name AllUsers\n-- @returns :many\n-- @variants col = name | id\n\
+                         SELECT * FROM users ORDER BY {{col}};\n";
+    let dir = TempDir::new().unwrap();
+    let config = project(dir.path(), variant_query);
+
+    let output = run(&["lint"], &config);
+
+    let text = output_text(&output);
+    assert!(text.contains("SC-S03"), "{text}");
+}
+
+#[test]
+fn an_allow_naming_a_rule_that_is_off_is_reported_as_unused() {
+    let dir = TempDir::new().unwrap();
+    let queries = allowed("-- @allow SC-S01 bulk reset is intended");
+    let config = project_with(
+        dir.path(),
+        &queries,
+        "postgresql",
+        "[lint.rules]\n\"SC-S01\" = \"off\"\n",
+    );
+
+    let output = run(&["lint"], &config);
+
+    let text = output_text(&output);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("SC-ALLOW02"), "{text}");
+}
+
+#[test]
+fn an_allow_naming_a_postgres_only_rule_on_another_engine_is_reported_as_unused() {
+    let dir = TempDir::new().unwrap();
+    let queries = drop_table("-- @allow SC-MIG01 scratch table is rebuilt each run\n");
+    let config = project_with(dir.path(), &queries, "mysql", "");
+
+    let output = run(&["lint"], &config);
+
+    let text = output_text(&output);
+    assert!(text.contains("SC-ALLOW02"), "{text}");
+    assert!(!text.contains("SC-ALLOW01"), "{text}");
 }

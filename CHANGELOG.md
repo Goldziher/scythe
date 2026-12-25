@@ -71,6 +71,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   section in such a file is left out rather than run.
 - `scythe inspect` no longer fails the unused-index (SC-INS15) or table-bloat (SC-INS25) check as a whole when an index
   or table is dropped while it runs.
+- A `[lint.rules]` entry that names no rule was silently ignored: a mistyped id left its rule on, and
+  `SC-ALLOW01` / `SC-ALLOW02`, whose severity is fixed, could not be switched off. `scythe check`,
+  `scythe lint` and `scythe audit` now warn once on stderr, naming the id and the closest known id.
+  The exit code of a config with such an entry is unchanged. An
+  `[audit] extra_rules` file that does not load is named beside the unknown ids.
 - A placeholder under nested casts inside `= ANY(...)` (`$1::bigint[]::oid[]`) is bound instead of reported as unbound.
 - The CLI now tells the analyzer which `engine` a schema is for, views in the schema included; before, every engine of
   the PostgreSQL dialect was analyzed as PostgreSQL itself. Redshift and DuckDB queries no longer resolve
@@ -78,6 +83,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   system columns, and `@optional` on a Redshift `LIMIT` or `OFFSET` is rejected.
 - A rejected `@optional` in a `SET` assignment now names `@nullable` as the annotation to use.
 - A set-returning function called with a column definition list (`jsonb_to_recordset($1::jsonb) AS r(id BIGINT, name TEXT)`, and `json_to_recordset`, `jsonb_to_record`, `json_to_record`) is analyzed with the list as its output columns, in `FROM`, `LATERAL` joins, CTEs and `INSERT ... SELECT`, instead of failing with `UNKNOWN_TABLE` or `UNKNOWN_FUNCTION` (#413). Columns are nullable, as a missing JSON key yields NULL. Only these built-ins (bare or `pg_catalog.`-qualified) qualify; functions declared in the schema keep their declared columns and types, and a misspelled or otherwise qualified name still fails. A declared function that returns `record` or `SETOF record` has no columns of its own, so it takes them from the list too instead of failing with `UNRESOLVED_TYPE`.
+
+### Changed
+
+- `scythe generate --strict` (and `strict = true` under `[scythe]`) exits 1 without writing anything when
+  `[lint.rules]` names an unknown rule id.
 
 ## [0.22.2] - 2026-12-18
 
