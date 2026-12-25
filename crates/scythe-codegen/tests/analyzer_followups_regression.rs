@@ -51,7 +51,9 @@ fn an_optional_citext_comparison_casts_every_placeholder_to_citext() {
                SELECT id FROM people WHERE email = $1 AND alias = $2;";
     for backend in ["rust-sqlx", "rust-tokio-postgres", "java-jdbc", "python-asyncpg"] {
         let code = query_fn(sql, backend);
-        assert_eq!(code.matches("::text::citext").count(), 4, "{backend}:\n{code}");
+        // The cast spells `citext` as the column does, `alias` with its schema.
+        assert_eq!(code.matches("::text::citext").count(), 2, "{backend}:\n{code}");
+        assert_eq!(code.matches("::text::public.citext").count(), 2, "{backend}:\n{code}");
     }
     let code = query_fn(sql, "rust-sqlx");
     assert!(
@@ -71,12 +73,6 @@ fn an_optional_citext_list_casts_the_array() {
         code.contains("($1::text[]::citext[] IS NULL OR email = ANY($1::text[]::citext[]))"),
         "{code}"
     );
-}
-
-#[test]
-fn a_required_citext_parameter_is_left_as_written() {
-    let query = analyzed("-- @name Find\n-- @returns :many\nSELECT id FROM people WHERE email = $1;");
-    assert_eq!(query.params[0].sql_type, None);
 }
 
 /// The server names these `?column?`, `case` or after the inner column, so `sqlx` needs an alias.

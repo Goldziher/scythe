@@ -4,6 +4,7 @@ pub mod backends;
 pub mod overrides;
 pub mod provenance;
 pub mod resolve;
+mod result_names;
 pub mod sql_literal;
 mod system_types;
 pub mod validation;
@@ -427,6 +428,8 @@ pub fn generate_with_backend_and_overrides_and_nested_composites(
     let analyzed = typed.as_ref().unwrap_or(analyzed);
     let composites = backends::with_typed_composite_placeholders(analyzed, backend);
     let analyzed = composites.as_ref().unwrap_or(analyzed);
+    let named = result_names::with_named_result_columns(analyzed, backend)?;
+    let analyzed = named.as_ref().unwrap_or(analyzed);
 
     let manifest = backend.manifest();
     let source_table = analyzed.source_table.as_deref().unwrap_or("");
@@ -1168,7 +1171,7 @@ pub fn load_or_default_manifest() -> Result<BackendManifest, ScytheError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use scythe_core::analyzer::{AnalyzedColumn, AnalyzedParam, AnalyzedQuery, GroupByConfig, NestedFieldInfo};
     use scythe_core::parser::QueryCommand;
@@ -2662,7 +2665,7 @@ mod tests {
 
     /// Every backend `get_backend` recognizes, keyed by its canonical
     /// (first-listed) name in `backends::get_backend`'s match arms.
-    const ALL_BACKEND_NAMES: &[&str] = &[
+    pub(crate) const ALL_BACKEND_NAMES: &[&str] = &[
         "rust-sqlx",
         "rust-tokio-postgres",
         "python-psycopg3",

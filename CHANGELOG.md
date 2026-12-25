@@ -28,7 +28,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - PostgreSQL composite parameters compared with `=` or `= ANY(...)` are cast to their type, and lists are converted
   element by element; several drivers failed at runtime before. A composite whose fields are all NULL no longer
   disables its `@optional` filter.
-- `@optional` on a `citext` column stays case-insensitive.
+- A PostgreSQL `citext` parameter, `@optional` or not, is cast to `citext`, spelled with the schema the column names,
+  so drivers that declare it as `text` no longer compare case-sensitively or insert it as `text`.
+- A `db_type` override matches a schema-qualified database type (`citext` matches `public.citext`) and the elements of
+  an array of one (`citext[]`). `overrides::find_override` returns `Option<Cow<str>>`.
+- Backends that read a row by column name alias the columns the database names differently: unnamed expressions such
+  as `a || b` or MySQL's `COUNT(*)`, and columns that share a name. Reading them failed at runtime before.
+- `ORDER BY` on the server's name of an aliased expression (`"exists"`, `"substring"`) no longer fails.
+- MySQL and MariaDB: `SUM` of an integer is `decimal`; unsigned arithmetic and bit operators stay unsigned; a `/`,
+  `%`, `DIV` or `MOD` whose divisor is not a non-zero literal is nullable; `IF()` and `IFNULL()` are known; arithmetic
+  on a `BOOLEAN` is an integer.
+- `rust-sqlx` on MySQL and MariaDB: `UNSIGNED` columns and results are `u16`, `u32` and `u64`, and nullable integer
+  literals and arithmetic compile whether the server sends `INT` or `BIGINT`.
+- `rust-sqlx` binds a parameter under the name in its signature (`as_`).
+- `typescript-postgres` casts a composite `@optional` guard once.
+- The migrate runner no longer says a whole file was rolled back when only its open transaction was (MySQL
+  `completion_type=CHAIN`).
 - MySQL and MariaDB integer arithmetic and literals are typed `int64` and integer `/` as `decimal`, as the server
   returns them, so `rust-sqlx` output compiles. Generated field types change for such columns.
 - `rust-sqlx`: unnamed nullable expressions get a column alias, `SELECT *` is followed through nested derived tables

@@ -208,14 +208,22 @@ pub fn sql_type_to_neutral(sql_type: &str, catalog: &Catalog) -> Cow<'static, st
     }
 }
 
-/// Whether `sql_type` is `citext`, an array of it or a domain over either. A text argument compares
-/// case-sensitively with such a column, so codegen has to cast it.
-pub(super) fn is_citext_type(sql_type: &str, catalog: &Catalog) -> bool {
-    let element = sql_type.strip_suffix("[]").unwrap_or(sql_type);
+/// The `citext` type that `sql_type` is, through any domain, spelled as the schema declares it
+/// (`ext.citext`, `citext[]`). A text argument compares case-sensitively with such a column, so
+/// codegen has to cast it.
+pub(super) fn citext_type_of(sql_type: &str, catalog: &Catalog) -> Option<String> {
+    let (element, array) = sql_type
+        .strip_suffix("[]")
+        .map_or((sql_type, ""), |element| (element, "[]"));
     if let Some(base) = catalog.get_domain_base_type(element) {
-        return is_citext_type(base, catalog);
+        let base = citext_type_of(base, catalog)?;
+        return Some(if base.ends_with("[]") {
+            base
+        } else {
+            format!("{base}{array}")
+        });
     }
-    is_citext_name(element)
+    is_citext_name(element).then(|| sql_type.to_string())
 }
 
 /// Whether `sql_type` names `citext` itself, or an array of it.

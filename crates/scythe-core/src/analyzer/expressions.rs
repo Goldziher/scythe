@@ -104,6 +104,47 @@ fn is_integer(neutral_type: &str) -> bool {
     matches!(neutral_type, "int16" | "int32" | "int64")
 }
 
+/// The result of MySQL's unsigned integer arithmetic and of its bit operators, `BIGINT UNSIGNED`.
+/// `int64` is the neutral type, as for an unsigned column; `sql_type` keeps the signedness.
+fn mysql_unsigned(nullable: bool) -> TypeInfo {
+    let mut ti = TypeInfo::new("int64", nullable);
+    ti.sql_type = Some("bigint unsigned".to_string());
+    ti
+}
+
+/// The `sql_type` of a MySQL signed integer whose width only the server knows: a literal, or
+/// integer arithmetic. The server sends `INT` or `BIGINT` for either, by the operands' lengths,
+/// `MariaDB` and MySQL differently, and a derived table narrows a literal to `INT`.
+pub(super) const MYSQL_ANY_WIDTH: &str = "int";
+
+/// MySQL computes a `BOOLEAN`, which is a `TINYINT`, as the integer it is.
+fn mysql_operand(ti: &TypeInfo) -> TypeInfo {
+    if ti.neutral_type == "bool" {
+        TypeInfo::new("int32", ti.nullable)
+    } else {
+        ti.clone()
+    }
+}
+
+fn is_unsigned(ti: &TypeInfo) -> bool {
+    is_integer(&ti.neutral_type) && ti.sql_type.as_deref().is_some_and(|sql| sql.ends_with(" unsigned"))
+}
+
+/// Whether `expr` is a numeric literal other than zero, so that dividing by it never gives NULL.
+fn is_nonzero_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Value(vws) => {
+            matches!(&vws.value, ast::Value::Number(text, _) if text.parse::<f64>().is_ok_and(|value| value != 0.0))
+        }
+        Expr::Nested(inner) => is_nonzero_literal(inner),
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus | UnaryOperator::Plus,
+            expr: inner,
+        } => is_nonzero_literal(inner),
+        _ => false,
+    }
+}
+
 impl<'a> Analyzer<'a> {
     /// MySQL computes and returns integer expressions as `BIGINT`, whatever the operands' width.
     /// MariaDB returns `INT` for some, which an `int64` still holds.
@@ -112,6 +153,87 @@ impl<'a> Analyzer<'a> {
             ti.neutral_type = "int64".to_string();
         }
         ti
+    }
+
+    /// The result of `+`, `-`, `*`, `%` or `DIV`, widened to the wider operand (#121). MySQL
+    /// computes integers as `BIGINT`, `UNSIGNED` when `unsigned`.
+    fn arithmetic(&self, left: &TypeInfo, right: &TypeInfo, unsigned: bool) -> TypeInfo {
+        if self.catalog.dialect() != SqlDialect::MySQL {
+            return widen_type_info(left, right);
+        }
+        let (left, right) = (mysql_operand(left), mysql_operand(right));
+        let widened = widen_type_info(&left, &right);
+        if !is_integer(&widened.neutral_type) {
+            return widened;
+        }
+        if unsigned {
+            return mysql_unsigned(widened.nullable);
+        }
+        let mut ti = self.widen_mysql_integer(widened);
+        // A string or placeholder operand can make the server compute something else.
+        if is_integer(&left.neutral_type) && is_integer(&right.neutral_type) {
+            ti.sql_type = Some(MYSQL_ANY_WIDTH.to_string());
+        }
+        ti
+    }
+
+    /// `-x` or `abs(x)`, which is `unsigned` for `abs` of an unsigned value.
+    fn unary_arithmetic(&self, ti: TypeInfo, unsigned: bool) -> TypeInfo {
+        if self.catalog.dialect() != SqlDialect::MySQL {
+            return ti;
+        }
+        self.arithmetic(&ti, &ti, unsigned)
+    }
+
+    /// MySQL and MariaDB give NULL, not an error, for a zero divisor.
+    fn nullable_by_zero(&self, mut ti: TypeInfo, divisor: &Expr) -> TypeInfo {
+        ti.nullable |= self.catalog.dialect() == SqlDialect::MySQL && !is_nonzero_literal(divisor);
+        ti
+    }
+
+    fn infer_mysql_mod_type(&mut self, func: &ast::Function, scope: &Scope) -> TypeInfo {
+        let args = self.get_function_args(func);
+        let [dividend, divisor] = args.as_slice() else {
+            return TypeInfo::new(UNRESOLVED_EXPR_MARKER, true);
+        };
+        let left = self.infer_expr_type(dividend, scope);
+        let right = self.infer_expr_type(divisor, scope);
+        let ti = self.arithmetic(&left, &right, is_unsigned(&left));
+        self.nullable_by_zero(ti, divisor)
+    }
+
+    /// MySQL's `IF(condition, then, otherwise)`.
+    fn infer_if_type(&mut self, func: &ast::Function, scope: &Scope) -> TypeInfo {
+        let args = self.get_function_args(func);
+        let [condition, then, otherwise] = args.as_slice() else {
+            return TypeInfo::new(UNRESOLVED_EXPR_MARKER, true);
+        };
+        let placeholder = |analyzer: &mut Self, expr: &Expr| match expr {
+            Expr::Value(vws) => {
+                value_is_placeholder(vws).and_then(|p| analyzer.resolve_placeholder_position(p, vws.span))
+            }
+            _ => None,
+        };
+        let _ = self.infer_expr_type(condition, scope);
+        if let Some(position) = placeholder(self, condition) {
+            self.register_param(
+                position,
+                Some("flag".to_string()),
+                Some("bool".to_string()),
+                false,
+                None,
+            );
+        }
+        let first = self.infer_expr_type(then, scope);
+        let second = self.infer_expr_type(otherwise, scope);
+        let result = widen_neutral_type(&first.neutral_type, &second.neutral_type);
+        for (branch, other) in [(then, otherwise), (otherwise, then)] {
+            if let Some(position) = placeholder(self, branch) {
+                let neutral = (result != "unknown").then(|| result.clone());
+                self.register_param(position, expr_name(other), neutral, false, None);
+            }
+        }
+        TypeInfo::new(result, first.nullable || second.nullable)
     }
 
     pub(super) fn infer_expr_type(&mut self, expr: &Expr, scope: &Scope) -> TypeInfo {
@@ -163,8 +285,16 @@ impl<'a> Analyzer<'a> {
                     // see #122. `literal_number_neutral_type` decides
                     // between int64/decimal/float64 from the literal's raw
                     // text.
-                    let literal = TypeInfo::new(literal_number_neutral_type(text), false);
-                    self.widen_mysql_integer(literal)
+                    let mut literal = TypeInfo::new(literal_number_neutral_type(text), false);
+                    let fits_int = literal.neutral_type == "int32";
+                    // MariaDB types a literal `INT` wherever it is read.
+                    if self.catalog.engine() != Some("mariadb") && is_integer(&literal.neutral_type) {
+                        literal = self.widen_mysql_integer(literal);
+                        if fits_int && self.catalog.dialect() == SqlDialect::MySQL {
+                            literal.sql_type = Some(MYSQL_ANY_WIDTH.to_string());
+                        }
+                    }
+                    literal
                 } else if value_is_string(vws) {
                     // A string literal is non-nullable everywhere except
                     // Oracle's `''`, which the engine stores as NULL --
@@ -240,25 +370,42 @@ impl<'a> Analyzer<'a> {
 
                 match op {
                     BinaryOperator::StringConcat => TypeInfo::new("string", left_ti.nullable || right_ti.nullable),
-                    BinaryOperator::Plus
-                    | BinaryOperator::Minus
-                    | BinaryOperator::Multiply
-                    | BinaryOperator::Modulo => {
-                        // Widen to the wider operand type instead of always
-                        // taking the left one -- see #121.
-                        let widened = widen_type_info(&left_ti, &right_ti);
-                        self.widen_mysql_integer(widened)
+                    BinaryOperator::Plus | BinaryOperator::Minus | BinaryOperator::Multiply => {
+                        let unsigned = is_unsigned(&left_ti) || is_unsigned(&right_ti);
+                        self.arithmetic(&left_ti, &right_ti, unsigned)
+                    }
+                    // The result of MySQL's `%` takes the dividend's signedness.
+                    BinaryOperator::Modulo => {
+                        let ti = self.arithmetic(&left_ti, &right_ti, is_unsigned(&left_ti));
+                        self.nullable_by_zero(ti, right)
                     }
                     BinaryOperator::Divide => {
-                        let mut widened = widen_type_info(&left_ti, &right_ti);
-                        if self.catalog.dialect() == SqlDialect::MySQL && is_integer(&widened.neutral_type) {
+                        let mysql = self.catalog.dialect() == SqlDialect::MySQL;
+                        let mut widened = if mysql {
+                            widen_type_info(&mysql_operand(&left_ti), &mysql_operand(&right_ti))
+                        } else {
+                            widen_type_info(&left_ti, &right_ti)
+                        };
+                        if mysql && is_integer(&widened.neutral_type) {
                             widened.neutral_type = "decimal".to_string();
                         }
-                        widened
+                        self.nullable_by_zero(widened, right)
                     }
                     BinaryOperator::MyIntegerDivide => {
-                        let widened = widen_type_info(&left_ti, &right_ti);
-                        self.widen_mysql_integer(widened)
+                        let unsigned = is_unsigned(&left_ti) || is_unsigned(&right_ti);
+                        let ti = self.arithmetic(&left_ti, &right_ti, unsigned);
+                        self.nullable_by_zero(ti, right)
+                    }
+                    BinaryOperator::BitwiseAnd
+                    | BinaryOperator::BitwiseOr
+                    | BinaryOperator::BitwiseXor
+                    | BinaryOperator::PGBitwiseShiftLeft
+                    | BinaryOperator::PGBitwiseShiftRight
+                        if self.catalog.dialect() == SqlDialect::MySQL
+                            && left_ti.neutral_type != "bytes"
+                            && right_ti.neutral_type != "bytes" =>
+                    {
+                        mysql_unsigned(left_ti.nullable || right_ti.nullable)
                     }
                     BinaryOperator::Eq
                     | BinaryOperator::NotEq
@@ -302,8 +449,14 @@ impl<'a> Analyzer<'a> {
                 let ti = self.infer_expr_type(inner, scope);
                 match op {
                     UnaryOperator::Not => TypeInfo::new("bool", ti.nullable),
-                    UnaryOperator::Minus => self.widen_mysql_integer(ti),
+                    // Negating an unsigned value gives a signed one.
+                    UnaryOperator::Minus => self.unary_arithmetic(ti, false),
                     UnaryOperator::Plus => ti,
+                    UnaryOperator::BitwiseNot
+                        if self.catalog.dialect() == SqlDialect::MySQL && ti.neutral_type != "bytes" =>
+                    {
+                        mysql_unsigned(ti.nullable)
+                    }
                     // Square root, absolute value, factorial and the like
                     // change the type, so the operand's declared type no
                     // longer describes the result.
@@ -666,9 +819,14 @@ impl<'a> Analyzer<'a> {
             "count" => TypeInfo::new("int64", false),
             "sum" => {
                 // See `sum_result_type` for the engine semantics this mirrors.
+                let mysql = self.catalog.dialect() == SqlDialect::MySQL;
                 let base_type = first_arg_ti
                     .as_ref()
-                    .map(|ti| sum_result_type(&ti.neutral_type))
+                    .map(|ti| match ti.neutral_type.as_str() {
+                        // MySQL sums every exact value, `BOOLEAN` included, as `DECIMAL`.
+                        neutral if mysql && (is_integer(neutral) || neutral == "bool") => "decimal".to_string(),
+                        neutral => sum_result_type(neutral),
+                    })
                     .unwrap_or_else(|| "int64".to_string());
                 if is_window {
                     TypeInfo::new(base_type, false)
@@ -743,7 +901,8 @@ impl<'a> Analyzer<'a> {
                     TypeInfo::new(format!("{UNKNOWN_FUNCTION_MARKER}{qualified_name}"), first_arg_nullable)
                 }),
 
-            "coalesce" => {
+            "if" if self.catalog.dialect() == SqlDialect::MySQL => self.infer_if_type(func, scope),
+            name if name == "coalesce" || (name == "ifnull" && self.catalog.dialect() == SqlDialect::MySQL) => {
                 let args = self.get_function_args(func);
                 let mut result_type = "unknown".to_string();
                 let mut any_non_nullable = false;
@@ -842,7 +1001,12 @@ impl<'a> Analyzer<'a> {
                 TypeInfo::new("int32", first_arg_nullable)
             }
 
-            "abs" | "sign" => self.widen_mysql_integer(first_arg_ti.unwrap_or_else(TypeInfo::unknown)),
+            "abs" => {
+                let ti = first_arg_ti.unwrap_or_else(TypeInfo::unknown);
+                let unsigned = is_unsigned(&ti);
+                self.unary_arithmetic(ti, unsigned)
+            }
+            "sign" => self.widen_mysql_integer(first_arg_ti.unwrap_or_else(TypeInfo::unknown)),
             "ceil" | "ceiling" | "floor" => {
                 let ti = first_arg_ti.unwrap_or_else(TypeInfo::unknown);
                 TypeInfo::new(ti.neutral_type, ti.nullable)
@@ -864,6 +1028,7 @@ impl<'a> Analyzer<'a> {
             "pi" | "random" => TypeInfo::new("float64", false),
             "power" | "sqrt" | "cbrt" | "log" | "ln" | "exp" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan"
             | "atan2" | "degrees" | "radians" => TypeInfo::new("float64", first_arg_nullable),
+            "mod" if self.catalog.dialect() == SqlDialect::MySQL => self.infer_mysql_mod_type(func, scope),
             "mod" => first_arg_ti.map_or_else(|| TypeInfo::new("int32", false), TypeInfo::computed),
             "div" => TypeInfo::new("int64", first_arg_nullable),
             "greatest" | "least" => {

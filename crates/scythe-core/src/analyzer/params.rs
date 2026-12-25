@@ -8,9 +8,10 @@ use sqlparser::tokenizer::Span;
 use crate::errors::{ErrorCode, ScytheError};
 use crate::parser::JSON_TYPED_PREFIX;
 
+use super::expressions::MYSQL_ANY_WIDTH;
 use super::helpers::*;
 use super::literal_input::input_error;
-use super::type_conversion::{datatype_to_neutral, is_citext_type, is_internal_param_type};
+use super::type_conversion::{citext_type_of, datatype_to_neutral, is_internal_param_type};
 use super::types::*;
 
 // The sources a join predicate can see: the first `base` sources of `scope`
@@ -87,7 +88,8 @@ impl<'a> Analyzer<'a> {
             return;
         };
         if self.catalog.has_postgresql_system_catalog()
-            && (is_internal_param_type(&sql_type) || is_citext_type(&sql_type, self.catalog))
+            && let Some(sql_type) = citext_type_of(&sql_type, self.catalog)
+                .or_else(|| is_internal_param_type(&sql_type).then(|| sql_type.clone()))
             && let Expr::Value(vws) = strip_nesting(expr)
             && let Some(placeholder) = value_is_placeholder(vws)
             && let Some(position) = self.resolve_placeholder_position(placeholder, vws.span)
@@ -509,7 +511,13 @@ impl<'a> Analyzer<'a> {
                     let compared = strip_nesting(col_side);
                     if is_literal_operand(compared) {
                         let evidence = LiteralEvidence::new(p, compared);
-                        self.register_literal_typed_param(pos, param_name, col_ti.neutral_type, nullable, evidence);
+                        // A placeholder has the literal's own width, not the one MySQL reads it at.
+                        let neutral = if col_ti.sql_type.as_deref() == Some(MYSQL_ANY_WIDTH) {
+                            "int32".to_string()
+                        } else {
+                            col_ti.neutral_type
+                        };
+                        self.register_literal_typed_param(pos, param_name, neutral, nullable, evidence);
                     } else {
                         self.register_param(
                             pos,

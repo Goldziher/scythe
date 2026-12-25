@@ -212,6 +212,9 @@ CREATE EXTENSION citext;
 CREATE TYPE pt AS (x INT);
 CREATE TABLE spots (id INT PRIMARY KEY, email citext NOT NULL, note TEXT, spot pt NOT NULL);
 INSERT INTO spots VALUES (1, 'Ann@Example.com', NULL, ROW(NULL)), (2, 'bob@example.com', 'b', ROW(2));
+CREATE DOMAIN dmail AS citext;
+CREATE TABLE mail (id INT PRIMARY KEY, tags citext[] NOT NULL, alias public.citext NOT NULL, dm dmail NOT NULL);
+INSERT INTO mail VALUES (1, '{Ann}', 'Ann', 'Ann@Example.com');
 CREATE TYPE mood AS ENUM ('happy', 'sad');
 CREATE TYPE address AS (street TEXT, city TEXT);
 CREATE TABLE users (
@@ -231,6 +234,8 @@ INSERT INTO users VALUES
     (1, 'ann', 'happy', NULL, '{happy,sad}', ROW('1 Main', 'Oslo'), NULL),
     (2, 'bob', 'sad', 'happy', '{}', ROW('2 Side', 'Rome'), ROW('3 Work', 'Bern'));
 INSERT INTO posts VALUES (10, 1, 'hello', NULL);
+CREATE TABLE letters (a INT NOT NULL, d DATE NOT NULL);
+INSERT INTO letters VALUES (1, '2024-01-02');
 ";
 
 const PG_QUERIES: &str = "\
@@ -335,6 +340,22 @@ SELECT s.* FROM (SELECT upper(name), id FROM users) s ORDER BY s.id;
 -- @optional email
 SELECT id FROM spots WHERE email = $1 ORDER BY id;
 
+-- @name RequiredEmail
+-- @returns :many
+SELECT id FROM spots WHERE email = $1;
+
+-- @name RequiredEmails
+-- @returns :many
+SELECT id FROM spots WHERE email = ANY($1) ORDER BY id;
+
+-- @name ByAlias
+-- @returns :many
+SELECT alias, tags FROM mail WHERE alias = $1 AND dm = $2;
+
+-- @name AddMail
+-- @returns :exec
+INSERT INTO mail (id, tags, alias, dm) VALUES ($1, $2, $3, $4);
+
 -- @name BySpot
 -- @returns :many
 -- @optional spot
@@ -368,6 +389,22 @@ SELECT * FROM \"MixedCase\" JOIN posts ON posts.id = \"MixedCase\".id + 9;
 -- @name MixedCaseAliasStar
 -- @returns :many
 SELECT * FROM users \"U\" JOIN posts ON posts.user_id = \"U\".id;
+
+-- @name ByAny
+-- @returns :many
+SELECT a FROM letters WHERE a = ANY($1);
+
+-- @name ByExists
+-- @returns :many
+SELECT EXISTS(SELECT 1) FROM letters ORDER BY \"exists\";
+
+-- @name ByExtract
+-- @returns :many
+SELECT extract(year FROM d) FROM letters ORDER BY \"extract\";
+
+-- @name BySubstring
+-- @returns :many
+SELECT substring(d::text FROM 1 FOR 4) FROM letters ORDER BY \"substring\";
 ";
 
 const PG_MAIN: &str = r#"
@@ -443,6 +480,12 @@ async fn main() -> Result<(), sqlx::Error> {
 
     assert_eq!(by_email(&pool, Some("ann@example.com")).await?.len(), 1);
     assert_eq!(by_email(&pool, None).await?.len(), 2);
+    assert_eq!(required_email(&pool, "ann@example.com").await?.len(), 1);
+    let emails = ["ANN@example.com".to_string(), "Bob@example.com".to_string()];
+    assert_eq!(required_emails(&pool, &emails).await?.len(), 2);
+    let mail = by_alias(&pool, "ann", "ann@example.com").await?;
+    assert_eq!((mail[0].alias.as_str(), mail[0].tags.as_slice()), ("Ann", &["Ann".to_string()][..]));
+    add_mail(&pool, 2, &["x".to_string()], "y", "z").await?;
     let all_null = Pt { x: None };
     assert_eq!(by_spot(&pool, Some(&all_null)).await?.len(), 1);
     assert_eq!(by_spot(&pool, None).await?.len(), 2);
@@ -452,6 +495,10 @@ async fn main() -> Result<(), sqlx::Error> {
     assert_eq!(negated(&pool).await?.iter().map(|row| row.id).collect::<Vec<_>>(), [-1, -2]);
     assert_eq!(nested_derived(&pool).await?.len(), 2);
     assert!(!schema_qualified(&pool).await?.is_empty());
+    assert_eq!(by_any(&pool, &[1]).await?.len(), 1);
+    assert_eq!(by_exists(&pool).await?.len(), 1);
+    assert_eq!(by_extract(&pool).await?.len(), 1);
+    assert_eq!(by_substring(&pool).await?.len(), 1);
     Ok(())
 }
 "#;
@@ -466,6 +513,10 @@ CREATE TABLE users (
 CREATE TABLE posts (id INT PRIMARY KEY, user_id INT NOT NULL, title VARCHAR(50) NOT NULL);
 INSERT INTO users VALUES (1, 'ann', 'happy', NULL), (2, 'bob', 'sad', 'happy');
 INSERT INTO posts VALUES (10, 1, 'hello');
+CREATE TABLE counters (id INT NOT NULL, z INT NOT NULL, u INT UNSIGNED NOT NULL, ub BIGINT UNSIGNED NOT NULL);
+INSERT INTO counters VALUES (7, 0, 3, 5), (9, 2, 4294967295, 18446744073709551615);
+CREATE TABLE lits (i INT NOT NULL, n INT, b BOOLEAN NOT NULL, sm SMALLINT);
+INSERT INTO lits VALUES (1, NULL, TRUE, NULL);
 ";
 
 const MYSQL_QUERIES: &str = "\
@@ -507,9 +558,52 @@ SELECT id + 1 AS a, id - 1 AS b, id * 2 AS c, id % 2 AS d, id DIV 2 AS e, -id AS
     abs(id) AS h, coalesce(id, 0) AS i, greatest(id, 1) AS j, CASE WHEN id > 0 THEN id ELSE 0 END AS k, 1 AS l
 FROM users ORDER BY id;
 
+-- @name Totalled
+-- @returns :one
+SELECT sum(id) AS ids, sum(u) AS us, sum(id > 0) AS positive FROM counters;
+
+-- @name Unsigned
+-- @returns :many
+SELECT u, ub, u + 1 AS plus, u * 2 AS times, u % 2 AS parity, id & 1 AS low, id | u AS either_bit, id ^ 1 AS flipped,
+    id << 1 AS doubled, id >> 1 AS halved, ~id AS inverted, abs(u) AS positive, -u AS negated
+FROM counters ORDER BY id;
+
+-- @name ByZero
+-- @returns :many
+SELECT id / z AS a, id % z AS b, id DIV z AS c, mod(id, z) AS e, id / 2 AS half FROM counters ORDER BY id;
+
+-- @name Conditionals
+-- @returns :many
+SELECT if(z > 0, counters.id, 0) AS picked, ifnull(second_mood, 'none') AS mood, ifnull(z, counters.id) AS z
+FROM counters JOIN users ON users.id = 1 ORDER BY counters.id;
+
 -- @name UnnamedNullable
 -- @returns :many
 SELECT concat(second_mood, 'x') FROM users ORDER BY id;
+
+-- @name CaseElse
+-- @returns :many
+SELECT CASE WHEN b THEN n ELSE 0 END AS v FROM lits;
+
+-- @name CaseOnly
+-- @returns :many
+SELECT CASE WHEN b THEN 1 END AS v FROM lits;
+
+-- @name UnionLiteral
+-- @returns :many
+SELECT n AS v FROM lits UNION SELECT 0;
+
+-- @name ScalarLiteral
+-- @returns :many
+SELECT (SELECT 1 FROM lits LIMIT 1) AS v FROM lits;
+
+-- @name DerivedLiteral
+-- @returns :many
+SELECT s.c AS v FROM lits t LEFT JOIN (SELECT 1 AS c, 1 AS k) s ON s.k = t.i;
+
+-- @name SmallArithmetic
+-- @returns :many
+SELECT sm + 1 AS v, sm * 2 AS w, -sm AS x, sm % 2 AS y, b + 1 AS z FROM lits;
 ";
 
 const MYSQL_MAIN: &str = r#"
@@ -537,6 +631,24 @@ async fn main() -> Result<(), sqlx::Error> {
     assert_eq!((sums[1].a, sums[1].f, sums[1].h, sums[1].l), (3, -2, 2, 1));
     assert_eq!(sums[1].g.to_string(), "1.0000");
     assert_eq!(unnamed_nullable(&pool).await?.len(), 2);
+    let totals = totalled(&pool).await?;
+    assert_eq!(totals.ids.map(|sum| sum.to_string()).as_deref(), Some("16"));
+    assert_eq!(totals.us.map(|sum| sum.to_string()).as_deref(), Some("4294967298"));
+    let bits = unsigned(&pool).await?;
+    assert_eq!((bits[1].u, bits[1].ub, bits[1].plus), (u32::MAX, u64::MAX, 4294967296_u64));
+    assert_eq!((bits[0].inverted, bits[0].negated), (!7_u64, -3));
+    let quotients = by_zero(&pool).await?;
+    assert!(quotients[0].a.is_none() && quotients[0].b.is_none() && quotients[0].c.is_none());
+    assert_eq!((quotients[1].c, quotients[0].half.to_string().as_str()), (Some(4), "3.5000"));
+    let picked = conditionals(&pool).await?;
+    assert_eq!((picked[1].picked, picked[0].mood.as_str()), (9, "none"));
+    assert_eq!(case_else(&pool).await?[0].v, None);
+    assert_eq!(case_only(&pool).await?[0].v.map(i64::from), Some(1));
+    assert_eq!(union_literal(&pool).await?.len(), 2);
+    assert_eq!(scalar_literal(&pool).await?[0].v.map(i64::from), Some(1));
+    assert_eq!(derived_literal(&pool).await?[0].v.map(i64::from), Some(1));
+    let small = small_arithmetic(&pool).await?;
+    assert_eq!((small[0].v.map(i64::from), i64::from(small[0].z)), (None, 2));
     Ok(())
 }
 "#;
@@ -619,6 +731,8 @@ CREATE TABLE users (
     note VARCHAR(50)
 );
 CREATE TABLE tags (Id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY, TagName VARCHAR(50) NOT NULL);
+CREATE TABLE lits (i INT NOT NULL, n INT, b BOOLEAN NOT NULL, sm SMALLINT);
+INSERT INTO lits VALUES (1, NULL, TRUE, NULL);
 ";
 
 const MARIADB_QUERIES: &str = "\
@@ -637,6 +751,30 @@ DELETE FROM users WHERE id = ? RETURNING name;
 -- @name AllUsers
 -- @returns :many
 SELECT id, name, mood, note FROM users;
+
+-- @name CaseElse
+-- @returns :many
+SELECT CASE WHEN b THEN n ELSE 0 END AS v FROM lits;
+
+-- @name CaseOnly
+-- @returns :many
+SELECT CASE WHEN b THEN 1 END AS v FROM lits;
+
+-- @name UnionLiteral
+-- @returns :many
+SELECT n AS v FROM lits UNION SELECT 0;
+
+-- @name ScalarLiteral
+-- @returns :many
+SELECT (SELECT 1 FROM lits LIMIT 1) AS v FROM lits;
+
+-- @name DerivedLiteral
+-- @returns :many
+SELECT s.c AS v FROM lits t LEFT JOIN (SELECT 1 AS c, 1 AS k) s ON s.k = t.i;
+
+-- @name SmallArithmetic
+-- @returns :many
+SELECT sm + 1 AS v, sm * 2 AS w, -sm AS x, sm % 2 AS y, b + 1 AS z FROM lits;
 ";
 
 const MARIADB_MAIN: &str = r#"
@@ -653,6 +791,13 @@ async fn main() -> Result<(), sqlx::Error> {
     assert_eq!((tag.id, tag.tagname.as_str()), (1, "new"));
     assert_eq!(remove_user(&pool, ann.id).await?.map(|row| row.name).as_deref(), Some("ann"));
     assert!(remove_user(&pool, ann.id).await?.is_none());
+    assert_eq!(case_else(&pool).await?[0].v, None);
+    assert_eq!(case_only(&pool).await?[0].v.map(i64::from), Some(1));
+    assert_eq!(union_literal(&pool).await?.len(), 2);
+    assert_eq!(scalar_literal(&pool).await?[0].v.map(i64::from), Some(1));
+    assert_eq!(derived_literal(&pool).await?[0].v.map(i64::from), Some(1));
+    let small = small_arithmetic(&pool).await?;
+    assert_eq!((small[0].v.map(i64::from), i64::from(small[0].z)), (None, 2));
     Ok(())
 }
 "#;

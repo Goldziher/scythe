@@ -41,23 +41,77 @@ pub struct ResultColumn<'a> {
 
 /// Whether the database names the result of the unaliased `expr` as the analyzer does. PostgreSQL
 /// names columns, calls and `CASE`; MySQL and SQLite name anything but a column by its text.
-fn database_names(dialect: SqlDialect, expr: &Expr) -> bool {
-    let postgres = dialect == SqlDialect::PostgreSQL;
+fn database_names(dialect: SqlDialect, names_by_text: bool, expr: &Expr) -> bool {
+    let postgres = dialect == SqlDialect::PostgreSQL && !names_by_text;
     match expr {
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::CompoundFieldAccess { .. } => true,
-        Expr::Nested(inner) => database_names(dialect, inner),
+        Expr::Nested(inner) => database_names(dialect, names_by_text, inner),
         // A cast of anything else is named after the type.
-        Expr::Cast { expr: inner, .. } => postgres && database_names(dialect, inner),
+        Expr::Cast { expr: inner, .. } => postgres && database_names(dialect, names_by_text, inner),
         Expr::Function(_) => postgres,
         // An `ELSE` column lends the `CASE` its name.
         Expr::Case { else_result, .. } => {
             postgres
                 && !else_result
                     .as_deref()
-                    .is_some_and(|other| database_names(dialect, other))
+                    .is_some_and(|other| database_names(dialect, names_by_text, other))
         }
         _ => false,
     }
+}
+
+/// The name PostgreSQL gives the result of the unaliased `expr`, where it is not `?column?`.
+fn postgres_name(expr: &Expr) -> Option<String> {
+    let name = match expr {
+        Expr::Nested(inner) | Expr::Collate { expr: inner, .. } => return postgres_name(inner),
+        Expr::Function(function) => function.name.0.last()?.as_ident()?.value.to_lowercase(),
+        Expr::Exists { .. } => "exists".to_string(),
+        Expr::Extract { .. } => "extract".to_string(),
+        Expr::Substring { shorthand: true, .. } => "substr".to_string(),
+        Expr::Substring { .. } => "substring".to_string(),
+        Expr::Trim { trim_where, .. } => match trim_where {
+            Some(ast::TrimWhereField::Leading) => "ltrim",
+            Some(ast::TrimWhereField::Trailing) => "rtrim",
+            Some(ast::TrimWhereField::Both) | None => "btrim",
+        }
+        .to_string(),
+        Expr::Position { .. } => "position".to_string(),
+        Expr::Overlay { .. } => "overlay".to_string(),
+        Expr::Array(_) => "array".to_string(),
+        Expr::Ceil { .. } => "ceil".to_string(),
+        Expr::Floor { .. } => "floor".to_string(),
+        Expr::AtTimeZone { .. } => "timezone".to_string(),
+        Expr::Tuple(_) => "row".to_string(),
+        Expr::Interval(_) => "interval".to_string(),
+        Expr::Case { .. } => "case".to_string(),
+        _ => return None,
+    };
+    Some(name)
+}
+
+/// The name PostgreSQL gave an expression that is now aliased.
+struct ServerName {
+    name: String,
+    column: usize,
+    /// The expression reads an input column of this name, which `GROUP BY` then means.
+    reads_input: bool,
+}
+
+/// Whether `expr` reads a column called `name`.
+fn mentions(expr: &Expr, name: &str) -> bool {
+    ast::visit_expressions(expr, |inner| {
+        let ident = match inner {
+            Expr::Identifier(ident) => Some(ident),
+            Expr::CompoundIdentifier(parts) => parts.last(),
+            _ => None,
+        };
+        if ident.is_some_and(|ident| quoted_sql_name(ident) == name) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
 }
 
 /// Whether `sql` contains a `LEFT`, `RIGHT` or `FULL` join.
@@ -124,6 +178,9 @@ const LIST_TERMINATORS: &[&str] = &[
 /// has no name for (`a + 1`), or names like another, is given the analyzed name
 /// inside that relation.
 ///
+/// `names_by_text` is for an engine of the PostgreSQL dialect that names an expression by its
+/// text, as DuckDB does.
+///
 /// Returns `Ok(None)` when no column is renamed, or when the statement's result
 /// list cannot be matched to `columns`; the caller then keeps `sql` as is.
 ///
@@ -135,6 +192,7 @@ pub fn alias_result_columns(
     sql: &str,
     dialect: SqlDialect,
     lateral_aliases: bool,
+    names_by_text: bool,
     columns: &[ResultColumn<'_>],
 ) -> Result<Option<String>, String> {
     let parser_dialect = dialect.to_sqlparser_dialect();
@@ -151,6 +209,7 @@ pub fn alias_result_columns(
         sql,
         dialect,
         lateral_aliases,
+        names_by_text,
         date_parts: date_part_keywords(&statement, dialect, if lateral_aliases { "redshift" } else { "" }),
         tokens: tokens
             .into_iter()
@@ -161,6 +220,7 @@ pub fn alias_result_columns(
             .collect(),
         columns,
         unnamed: RefCell::default(),
+        server_names: RefCell::default(),
     };
     let derived = derived::name_columns(dialect, &statement, columns);
     let mut columns = columns.to_vec();
@@ -191,6 +251,7 @@ struct Rewrite<'a> {
     sql: &'a str,
     dialect: SqlDialect,
     lateral_aliases: bool,
+    names_by_text: bool,
     date_parts: AHashSet<Span>,
     /// The statement's tokens without whitespace and comments.
     tokens: Vec<TokenWithSpan>,
@@ -198,6 +259,8 @@ struct Rewrite<'a> {
     columns: &'a [ResultColumn<'a>],
     /// The columns the database names otherwise, which no reference in the statement can mean.
     unnamed: RefCell<AHashSet<usize>>,
+    /// The names PostgreSQL gave the expressions that are now aliased, and their columns.
+    server_names: RefCell<Vec<ServerName>>,
 }
 
 /// A replacement of a byte range of the statement.
@@ -372,6 +435,15 @@ impl Rewrite<'_> {
             {
                 let range = self.offset(ident.span.start)?..self.offset(ident.span.end)?;
                 edits.push((range, (index + 1).to_string()));
+            }
+            let reference = quoted_sql_name(ident);
+            let server_names = self.server_names.borrow();
+            if let Some(server) = server_names
+                .iter()
+                .find(|server| server.name == reference && !(input_wins && server.reads_input))
+            {
+                let range = self.offset(ident.span.start)?..self.offset(ident.span.end)?;
+                edits.push((range, (server.column + 1).to_string()));
             }
             return Ok(());
         }
@@ -593,12 +665,24 @@ impl Rewrite<'_> {
             let result = self.columns.get(column).ok_or(Stop::Unmatched)?;
             let mut alias = result.alias.as_ref();
             if let SelectItem::UnnamedExpr(expr) = item
-                && !database_names(self.dialect, expr)
+                && !database_names(self.dialect, self.names_by_text, expr)
             {
                 self.unnamed.borrow_mut().insert(column);
                 alias = alias.or(result.unnamed_alias.as_ref());
             }
             if let Some(alias) = alias {
+                let postgres = self.dialect == SqlDialect::PostgreSQL && !self.names_by_text;
+                if let SelectItem::UnnamedExpr(expr) = item
+                    && postgres
+                    && let Some(name) = postgres_name(expr)
+                {
+                    let reads_input = mentions(expr, &name);
+                    self.server_names.borrow_mut().push(ServerName {
+                        name,
+                        column,
+                        reads_input,
+                    });
+                }
                 let quoted = format!("\"{alias}\"");
                 match item {
                     SelectItem::ExprWithAlias { .. } => edits.push((last, quoted)),
@@ -725,7 +809,7 @@ mod tests {
                 wildcard: None,
             })
             .collect();
-        alias_result_columns(sql, dialect, false, &columns).unwrap()
+        alias_result_columns(sql, dialect, false, false, &columns).unwrap()
     }
 
     #[test]
@@ -776,7 +860,7 @@ mod tests {
         let columns = [column("unknown_1", "unknown", "a"), column("unknown_2", "unknown", "b")];
         let sql = "WITH c AS (SELECT 1) SELECT * FROM c a, c b";
         assert_eq!(
-            alias_result_columns(sql, SqlDialect::PostgreSQL, false, &columns),
+            alias_result_columns(sql, SqlDialect::PostgreSQL, false, false, &columns),
             Ok(Some(
                 "WITH c AS (SELECT 1 AS \"unknown\") SELECT a.\"unknown\" AS \"unknown_1\", \
                  b.\"unknown\" AS \"unknown_2\" FROM c a, c b"
@@ -811,7 +895,7 @@ mod tests {
         let columns = [column("id_1", "id", "mixedcase"), column("id_2", "id", "u")];
         let sql = "SELECT * FROM \"MixedCase\" JOIN t AS \"U\" ON true";
         assert_eq!(
-            alias_result_columns(sql, SqlDialect::PostgreSQL, false, &columns),
+            alias_result_columns(sql, SqlDialect::PostgreSQL, false, false, &columns),
             Ok(Some(
                 "SELECT \"MixedCase\".\"id\" AS \"id_1\", \"U\".\"id\" AS \"id_2\" FROM \"MixedCase\" JOIN t AS \"U\" ON true"
                     .to_string()
@@ -832,7 +916,7 @@ mod tests {
                 wildcard: None,
             })
             .collect();
-        alias_result_columns(sql, SqlDialect::PostgreSQL, false, &columns).unwrap()
+        alias_result_columns(sql, SqlDialect::PostgreSQL, false, false, &columns).unwrap()
     }
 
     #[test]
@@ -920,7 +1004,7 @@ mod tests {
                 "SELECT a.\"id\" AS \"id_1\", \"x\" AS \"x!\", b.\"id\" AS \"id_2\" FROM a, b",
             ),
         ] {
-            let rewritten = alias_result_columns(sql, SqlDialect::PostgreSQL, false, &columns);
+            let rewritten = alias_result_columns(sql, SqlDialect::PostgreSQL, false, false, &columns);
             assert_eq!(rewritten, Ok(Some(expected.to_string())), "{sql}");
         }
     }
@@ -937,7 +1021,7 @@ mod tests {
 
             wildcard: None,
         }];
-        let rewritten = alias_result_columns("SELECT * FROM s", SqlDialect::SQLite, false, &columns);
+        let rewritten = alias_result_columns("SELECT * FROM s", SqlDialect::SQLite, false, false, &columns);
         assert_eq!(
             rewritten,
             Ok(Some("SELECT `upper` AS \"upper!: String\" FROM s".to_string()))

@@ -271,6 +271,28 @@ impl Usage {
     }
 }
 
+/// The casts that make the server read a text argument as the `citext` type `sql_type`, or `None`
+/// for any other type. A `text` argument compares case-sensitively with `citext`, and not every
+/// driver can bind `citext`, so every placeholder goes through both casts.
+fn citext_cast(sql_type: &str) -> Option<String> {
+    let array = if sql_type.ends_with("[]") { "[]" } else { "" };
+    is_citext_name(sql_type).then(|| format!("text{array}::{sql_type}"))
+}
+
+/// Cast every placeholder of a `citext` parameter in PostgreSQL `sql` that the statement did not
+/// cast itself. The parameters in `optional_params` are left to [`rewrite_optional_params_pg`].
+pub fn cast_citext_params(sql: &str, optional_params: &[String], params: &[AnalyzedParam]) -> String {
+    let optional = resolve_targets(params, optional_params);
+    params
+        .iter()
+        .filter(|param| !optional.contains(&param.position))
+        .filter_map(|param| Some((param.position, citext_cast(param.sql_type.as_deref()?)?)))
+        .fold(sql.to_string(), |sql, (position, cast)| {
+            let scan = Scan::new(&sql, SqlDialect::PostgreSQL);
+            cast_bare_placeholders(&scan, 0..scan.len(), position, &cast)
+        })
+}
+
 /// Rewrite SQL for optional parameters.
 ///
 /// Every predicate that tests an optional parameter becomes
@@ -390,28 +412,16 @@ fn plan(
         .iter()
         .filter_map(|position| params.iter().find(|param| param.position == *position))
     {
-        // ~keep A `text` argument compares case-sensitively with `citext`, and not every
-        // driver can bind `citext`, so every placeholder goes through both casts.
-        let citext = param
-            .sql_type
-            .as_deref()
-            .filter(|name| typed && is_citext_name(name))
-            .map(|name| {
-                if name.ends_with("[]") {
-                    "text[]::citext[]"
-                } else {
-                    "text::citext"
-                }
-            });
-        let cast = match citext {
-            Some(cast) => Some(cast.to_string()),
+        let citext = param.sql_type.as_deref().filter(|_| typed).and_then(citext_cast);
+        let cast = match &citext {
+            Some(cast) => Some(cast.clone()),
             None if typed => pg_cast_suffix(&param.neutral_type),
             None => None,
         };
         let scan = Scan::new(&result, dialect);
         let tokens = placeholder_occurrences(&scan, param.position);
         let guards = guard_regions(&scan, &tokens);
-        let (rewritten, wrapped) = rewrite_param(&scan, param.position, &guards, cast.as_deref(), citext);
+        let (rewritten, wrapped) = rewrite_param(&scan, param.position, &guards, cast.as_deref(), citext.as_deref());
         usages.push(usage_of(&scan, param, &tokens, &guards, &wrapped));
         result = rewritten;
     }

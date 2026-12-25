@@ -261,7 +261,7 @@ fn clean_sql_lines(sql: &str, dialect: SqlDialect) -> Vec<String> {
 /// The `@optional` rewrite lives in `scythe-core` next to the analysis that
 /// rejects an annotation it cannot apply, so both agree on which predicates
 /// are rewritable (#319), and it re-checks the placement before rewriting.
-pub(crate) use scythe_core::analyzer::{rewrite_optional_params, rewrite_optional_params_pg};
+pub(crate) use scythe_core::analyzer::{cast_citext_params, rewrite_optional_params, rewrite_optional_params_pg};
 
 /// Clean SQL under `dialect` and apply optional parameter rewriting, failing
 /// where an optional parameter sits where it cannot be applied.
@@ -872,26 +872,40 @@ pub(crate) fn with_typed_composite_placeholders(
     Some(typed)
 }
 
-/// `analyzed` with the `@optional` rewrite applied and the placeholder of each
-/// `IS NULL` test typed, or `None` where there is nothing to type. PostgreSQL
-/// cannot infer the type from that test and rejects the statement (#298). The
-/// result has no optional parameters left, so no backend rewrites it again.
+/// `analyzed` with the placeholders PostgreSQL would read wrongly typed, or `None` where there is
+/// nothing to type: every `citext` parameter is cast, and the `@optional` rewrite is applied with
+/// the placeholder of each `IS NULL` test typed, since PostgreSQL cannot infer a type from that
+/// test (#298). The result has no optional parameters left, so no backend rewrites it again.
 pub(crate) fn with_typed_optional_placeholders(
     analyzed: &AnalyzedQuery,
     backend: &dyn CodegenBackend,
 ) -> Result<Option<AnalyzedQuery>, ScytheError> {
     // ~keep DuckDB reads the PostgreSQL dialect, but infers these types and has no `jsonb`.
-    if analyzed.optional_params.is_empty()
-        || backend.sql_dialect() != SqlDialect::PostgreSQL
-        || backend.manifest().backend.engine == "duckdb"
-    {
+    if backend.sql_dialect() != SqlDialect::PostgreSQL || backend.manifest().backend.engine == "duckdb" {
         return Ok(None);
+    }
+    let sql = cast_citext_params(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+    if analyzed.optional_params.is_empty() {
+        return Ok((sql != analyzed.sql).then(|| {
+            let mut typed = analyzed.clone();
+            typed.sql = sql;
+            typed
+        }));
     }
     let params: Vec<AnalyzedParam> = analyzed
         .params
         .iter()
         .cloned()
         .map(|mut param| {
+            // ~keep postgres.js casts a composite in its bind expression, so the guard adds only
+            // the `::text` that tests a scalar one.
+            if matches!(backend.name(), "typescript-postgres" | "javascript-postgres") {
+                if list_params::composite_element(&param.neutral_type).is_some() {
+                    param.neutral_type = "unknown".to_string();
+                } else if param.neutral_type.starts_with("composite::") {
+                    param.neutral_type = "string".to_string();
+                }
+            }
             // ~keep Redshift has no `jsonb` (or `json`) type to cast to.
             if backend.manifest().backend.engine == "redshift"
                 && (param.neutral_type == "json" || param.neutral_type.starts_with(JSON_TYPED_PREFIX))
@@ -920,7 +934,7 @@ pub(crate) fn with_typed_optional_placeholders(
         })
         .collect();
     let mut typed = analyzed.clone();
-    typed.sql = rewrite_optional_params_pg(&analyzed.sql, &analyzed.optional_params, &params)?;
+    typed.sql = rewrite_optional_params_pg(&sql, &analyzed.optional_params, &params)?;
     typed.optional_params.clear();
     Ok(Some(typed))
 }

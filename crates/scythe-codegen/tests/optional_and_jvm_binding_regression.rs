@@ -68,6 +68,11 @@ fn every_postgresql_backend_types_the_optional_placeholder() {
             "::int4range IS NULL",
             "::addr[] IS NULL",
         ] {
+            // postgres.js casts a composite to its type inside the bind expression.
+            let cast = match (backend, cast) {
+                ("typescript-postgres", "::addr::text IS NULL") => "}::text IS NULL",
+                _ => cast,
+            };
             assert!(code.contains(cast), "{backend} lacks `{cast}`:\n{code}");
         }
     }

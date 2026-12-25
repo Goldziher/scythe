@@ -36,7 +36,7 @@ mod unknown_column_tests;
 mod variant_analysis;
 
 pub use helpers::{neutral_to_sql_label, strip_nullable};
-pub use optional_rewrite::{rewrite_optional_params, rewrite_optional_params_pg};
+pub use optional_rewrite::{cast_citext_params, rewrite_optional_params, rewrite_optional_params_pg};
 pub use options::{AnalyzeOptions, ArrayElements};
 pub use placeholders::numbered_placeholders;
 pub use result_alias_rewrite::{ResultColumn, alias_result_columns, has_outer_join};
@@ -427,13 +427,6 @@ fn analyze_single(catalog: &Catalog, query: &Query, options: &AnalyzeOptions) ->
     for param in &mut params {
         if optional_positions.contains(&param.position) {
             param.nullable = true;
-        } else if param
-            .sql_type
-            .as_deref()
-            .is_some_and(|name| type_conversion::is_citext_type(name, catalog))
-        {
-            // ~keep Only the `@optional` rewrite casts a `citext` parameter.
-            param.sql_type = None;
         }
     }
 

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use ahash::AHashSet;
 
 use scythe_core::analyzer::AnalyzedColumn;
@@ -73,17 +75,74 @@ pub fn unmatched_column_overrides<'a>(
 
 /// Find the first override that matches a column and return its neutral type.
 ///
+/// An override that names the whole neutral type wins. Otherwise a `db_type` also matches a
+/// database type the analyzer spells with its schema (`citext` matches `public.citext`), and the
+/// elements of an array of one (`citext[]` becomes an array of the target type). Neither applies
+/// to scythe's own neutral types: an override of `int32` leaves `int32[]` as it is.
+///
 /// Returns `None` when no override matches — the caller should fall through to
 /// the default type-resolution path.
-pub fn find_override<'a>(overrides: &'a [TypeOverride], column_match: &str, col_neutral_type: &str) -> Option<&'a str> {
-    overrides.iter().find_map(|o| {
-        if o.matches(column_match, col_neutral_type) {
-            o.neutral_type.as_deref()
-        } else {
-            None
-        }
-    })
+pub fn find_override<'a>(
+    overrides: &'a [TypeOverride],
+    column_match: &str,
+    col_neutral_type: &str,
+) -> Option<Cow<'a, str>> {
+    let exact = overrides.iter().find_map(|o| {
+        o.matches(column_match, col_neutral_type)
+            .then_some(o.neutral_type.as_deref())
+            .flatten()
+    });
+    exact
+        .map(Cow::Borrowed)
+        .or_else(|| find_database_type_override(overrides, col_neutral_type))
 }
+
+/// The `db_type` override of the database type inside `neutral_type`.
+fn find_database_type_override<'a>(overrides: &'a [TypeOverride], neutral_type: &str) -> Option<Cow<'a, str>> {
+    let database_override = |name: &str| {
+        overrides.iter().find_map(|o| {
+            o.db_type
+                .as_deref()
+                .filter(|db_type| db_type.eq_ignore_ascii_case(name))
+                .and(o.neutral_type.as_deref())
+        })
+    };
+    if let Some(element) = neutral_type.strip_prefix("array<").and_then(|t| t.strip_suffix('>')) {
+        let target = database_override(element)
+            .map(Cow::Borrowed)
+            .filter(|_| !NEUTRAL_SCALARS.contains(&element))
+            .or_else(|| find_database_type_override(overrides, element))?;
+        return Some(Cow::Owned(format!("array<{target}>")));
+    }
+    // ~keep `enum::`, `composite::` and the other containers are not database type names.
+    if neutral_type.contains([':', '<']) {
+        return None;
+    }
+    let (_, name) = neutral_type.rsplit_once('.')?;
+    database_override(name).map(Cow::Borrowed)
+}
+
+/// The neutral scalar types, which are scythe's names rather than the database's.
+const NEUTRAL_SCALARS: [&str; 18] = [
+    "bool",
+    "int16",
+    "int32",
+    "int64",
+    "float32",
+    "float64",
+    "decimal",
+    "string",
+    "bytes",
+    "uuid",
+    "date",
+    "time",
+    "time_tz",
+    "datetime",
+    "datetime_tz",
+    "interval",
+    "json",
+    "inet",
+];
 
 #[cfg(test)]
 mod tests {
@@ -152,8 +211,14 @@ mod tests {
                 neutral_type: Some("string".to_string()),
             },
         ];
-        assert_eq!(find_override(&overrides, "users.metadata", "jsonb"), Some("json"));
-        assert_eq!(find_override(&overrides, "posts.data", "jsonb"), Some("string"));
+        assert_eq!(
+            find_override(&overrides, "users.metadata", "jsonb").as_deref(),
+            Some("json")
+        );
+        assert_eq!(
+            find_override(&overrides, "posts.data", "jsonb").as_deref(),
+            Some("string")
+        );
         assert_eq!(find_override(&overrides, "posts.data", "text"), None);
     }
 

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use scythe_backend::manifest::BackendManifest;
 use scythe_backend::naming::{NamingConfig, field_name, param_name};
 use scythe_backend::types::{resolve_param_type_pair, resolve_type_pair};
@@ -34,6 +36,26 @@ fn is_plain_identifier(name: &str) -> bool {
         && chars.all(|character| character.is_ascii_alphanumeric() || character == '_')
 }
 
+/// The manifest's unsigned scalar for an unsigned integer column, where it declares one, else
+/// `neutral_type`. `rust-sqlx` does on MySQL, since it reads an `UNSIGNED` value into no signed
+/// type.
+fn unsigned_scalar<'a>(column: &AnalyzedColumn, neutral_type: &'a str, manifest: &BackendManifest) -> &'a str {
+    let unsigned = match neutral_type {
+        "int16" => "uint16",
+        "int32" => "uint32",
+        "int64" => "uint64",
+        _ => return neutral_type,
+    };
+    if neutral_type == column.neutral_type
+        && column.sql_type.ends_with(" unsigned")
+        && manifest.types.scalars.contains_key(unsigned)
+    {
+        unsigned
+    } else {
+        neutral_type
+    }
+}
+
 pub fn resolve_columns(
     columns: &[AnalyzedColumn],
     manifest: &BackendManifest,
@@ -47,12 +69,13 @@ pub fn resolve_columns(
                 None => String::new(),
             };
             let effective_neutral_type =
-                find_override(overrides, &column_match, &col.neutral_type).unwrap_or(&col.neutral_type);
+                find_override(overrides, &column_match, &col.neutral_type).unwrap_or(Cow::Borrowed(&col.neutral_type));
             if *effective_neutral_type == col.neutral_type {
                 reject_undecodable(col, manifest)?;
             }
+            let declared_type = unsigned_scalar(col, &effective_neutral_type, manifest);
 
-            let (full_type, lang_type) = resolve_type_pair(effective_neutral_type, manifest, col.nullable)
+            let (full_type, lang_type) = resolve_type_pair(declared_type, manifest, col.nullable)
                 .map(|(f, l)| (f.into_owned(), l.into_owned()))
                 .map_err(|e| {
                     ScytheError::new(
@@ -123,13 +146,13 @@ pub fn resolve_params(
                 None if !source_table.is_empty() => format!("{}.{}", source_table, param.name),
                 None => String::new(),
             };
-            let effective_neutral_type =
-                find_override(overrides, &column_match, &param.neutral_type).unwrap_or(&param.neutral_type);
+            let effective_neutral_type = find_override(overrides, &column_match, &param.neutral_type)
+                .unwrap_or(Cow::Borrowed(&param.neutral_type));
             if *effective_neutral_type == param.neutral_type {
                 reject_unbindable(param, manifest)?;
             }
 
-            let (full_type, lang_type) = resolve_param_type_pair(effective_neutral_type, manifest, param.nullable)
+            let (full_type, lang_type) = resolve_param_type_pair(&effective_neutral_type, manifest, param.nullable)
                 .map(|(f, l)| (f.into_owned(), l.into_owned()))
                 .map_err(|e| {
                     ScytheError::new(

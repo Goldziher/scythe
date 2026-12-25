@@ -149,7 +149,13 @@ impl SqlxBackend {
     fn type_override<'a>(&self, col: &'a ResolvedColumn) -> Option<&'a str> {
         const UNMAPPED: [&str; 5] = ["enum::", "composite::", "json_nested<", "json_typed<", "nullable<"];
         let sqlite = matches!(self.engine.as_str(), "sqlite" | "sqlite3");
-        if !sqlite && !UNMAPPED.iter().any(|kind| col.neutral_type.contains(kind)) {
+        // ~keep A nullable `INT` does not convert to the `Option<i64>` of a MySQL integer whose
+        // width only the server knows (`sql_type` "int"), so the column names its type.
+        let any_width = self.sql_dialect() == SqlDialect::MySQL
+            && col.nullable
+            && col.neutral_type == "int64"
+            && col.sql_type == "int";
+        if !sqlite && !any_width && !UNMAPPED.iter().any(|kind| col.neutral_type.contains(kind)) {
             return None;
         }
         // sqlx adds the `Option` itself.
@@ -305,7 +311,7 @@ impl SqlxBackend {
             })
             .collect();
         let lateral_aliases = self.engine == "redshift";
-        match alias_result_columns(sql, self.sql_dialect(), lateral_aliases, &outputs) {
+        match alias_result_columns(sql, self.sql_dialect(), lateral_aliases, false, &outputs) {
             Ok(rewritten) => Ok((rewritten.unwrap_or_else(|| sql.to_string()), declarations)),
             Err(name) => Err(ScytheError::type_mismatch(format!(
                 "query \"{}\": rust-sqlx has to select column \"{name}\" under another name, and the statement \
@@ -421,10 +427,7 @@ impl CodegenBackend for SqlxBackend {
             .params
             .iter()
             .zip(params)
-            .map(|(p, resolved)| {
-                let param_name = to_snake_case(&p.name);
-                format!(", {}", self.macro_argument(&param_name, resolved))
-            })
+            .map(|(_, resolved)| format!(", {}", self.macro_argument(&resolved.field_name, resolved)))
             .collect();
 
         if matches!(analyzed.command, QueryCommand::Batch) {
@@ -567,7 +570,7 @@ impl CodegenBackend for SqlxBackend {
                 let _ = write!(out, "    let result = sqlx::query!(\"{}\"{})", sql, bind_params);
             }
         } else if unchecked {
-            write_positional_query(&mut out, struct_name, &sql, analyzed, columns);
+            write_positional_query(&mut out, struct_name, &sql, params, columns);
         } else if has_row_struct && !analyzed.columns.is_empty() {
             let _ = write!(out, "    sqlx::query_as!({}, \"{}\"{})", struct_name, sql, bind_params);
         } else {
@@ -723,10 +726,7 @@ impl CodegenBackend for SqlxBackend {
             .params
             .iter()
             .zip(params)
-            .map(|(p, resolved)| {
-                let pname = to_snake_case(&p.name);
-                format!(", {}", self.macro_argument(&pname, resolved))
-            })
+            .map(|(_, resolved)| format!(", {}", self.macro_argument(&resolved.field_name, resolved)))
             .collect();
 
         let _ = writeln!(
@@ -983,12 +983,12 @@ fn write_positional_query(
     out: &mut String,
     struct_name: &str,
     sql: &str,
-    analyzed: &AnalyzedQuery,
+    params: &[ResolvedParam],
     columns: &[ResolvedColumn],
 ) {
     let _ = write!(out, "    sqlx::query(\"{sql}\")");
-    for param in &analyzed.params {
-        let _ = write!(out, ".bind({})", to_snake_case(&param.name));
+    for param in params {
+        let _ = write!(out, ".bind({})", param.field_name);
     }
     let _ = writeln!(out);
     let _ = writeln!(out, "        .try_map(|row: sqlx::mysql::MySqlRow| {{");
