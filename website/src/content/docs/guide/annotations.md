@@ -489,6 +489,12 @@ file. It covers `scythe check`, `scythe lint` and `scythe generate --strict`.
 | The rule produces no finding on the query | `SC-ALLOW02` warning (an unused suppression) |
 
 Rule ids are case-insensitive. To silence a rule for every query, set it in `[lint.rules]` instead.
+In migration files, which have no query blocks, put `-- scythe-audit: ignore[RULE]` above the statement instead.
+
+`SC-ALLOW01` and `SC-ALLOW02` have fixed severities (error and warning) and are not listed by `scythe audit --list-rules`,
+so a `[lint.rules]` entry for either id does not change them. An `@allow` naming a real rule that does not run for the project's
+engine (a dialect-gated rule) or that is set to `off` suppresses nothing and is reported as `SC-ALLOW02`.
+On a query with `@variants`, the `@allow` applies to every expanded variant.
 
 ## @fragment and @include
 

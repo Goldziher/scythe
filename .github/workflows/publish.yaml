@@ -275,7 +275,16 @@ jobs:
             # ~keep checksums file. A failed platform build therefore leaves a hidden
             # ~keep draft instead of the v0.20.0 state: a released version with none of
             # ~keep its archives.
-            gh release create "$tag" --title "$tag" --notes "Release $tag" \
+            # ~keep Notes come from the tag's CHANGELOG section. A tag whose checkout predates the
+            # ~keep script or has no section for it gets GitHub's generated notes instead.
+            notes_file="$(mktemp)"
+            if [ -f scripts/release_notes.py ] && python3 scripts/release_notes.py "$tag" > "$notes_file"; then
+              notes=(--notes-file "$notes_file")
+            else
+              echo "no CHANGELOG section for $tag; using generated release notes"
+              notes=(--generate-notes)
+            fi
+            gh release create "$tag" --title "$tag" "${notes[@]}" \
               --verify-tag --draft $prerelease >/dev/null
             release_id=""
             for _ in $(seq 1 8); do
