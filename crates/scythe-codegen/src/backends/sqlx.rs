@@ -13,6 +13,7 @@ use scythe_core::parser::QueryCommand;
 
 use crate::backend_options::reject_unknown_options;
 use crate::backend_trait::{CodegenBackend, ResolvedColumn, ResolvedParam};
+use crate::backends::list_params;
 use crate::backends::typescript_common::parse_bool_option;
 
 /// Default embedded manifest TOML for rust-sqlx, used as fallback.
@@ -75,6 +76,44 @@ impl SqlxBackend {
 }
 
 impl SqlxBackend {
+    /// The bind argument for `value`. The `query!` macros have no type for an
+    /// enum or composite, and need the Rust type named for a list whose elements
+    /// are one, or an `Option`.
+    fn macro_argument(&self, value: &str, param: &ResolvedParam) -> String {
+        if Self::needs_list_cast(param) {
+            let slice = &param.borrowed_type;
+            if param.nullable {
+                format!("{value}.as_deref() as {slice}")
+            } else {
+                format!("&{value}[..] as {slice}")
+            }
+        } else if param.neutral_type.contains("enum::") || param.neutral_type.contains("composite::") {
+            // sqlx has no type for these, so `as _` leaves the check to the value's own `Encode`.
+            format!("{value} as _")
+        } else {
+            value.to_string()
+        }
+    }
+
+    fn needs_list_cast(param: &ResolvedParam) -> bool {
+        list_params::element_type(&param.neutral_type).is_some_and(|element| {
+            element.starts_with("enum::")
+                || element.starts_with("composite::")
+                || list_params::elements_nullable(&param.neutral_type)
+        })
+    }
+
+    /// [`Self::macro_argument`] for a `:batch` item, which owns its values: an
+    /// optional list is a `Vec` there, and the macros expect a slice.
+    fn batch_argument(&self, value: &str, param: &ResolvedParam) -> String {
+        let is_list = list_params::element_type(&param.neutral_type).is_some();
+        if is_list && param.nullable && !Self::needs_list_cast(param) {
+            format!("{value}.as_deref()")
+        } else {
+            self.macro_argument(value, param)
+        }
+    }
+
     /// Return true if this engine uses inline ENUMs (not named custom types).
     ///
     /// MySQL, MariaDB, and SQLite represent ENUMs as plain strings at the wire
@@ -378,7 +417,11 @@ impl CodegenBackend for SqlxBackend {
         let bind_params: String = analyzed
             .params
             .iter()
-            .map(|p| bind_argument(&to_snake_case(&p.name), &p.neutral_type))
+            .zip(params)
+            .map(|(p, resolved)| {
+                let param_name = to_snake_case(&p.name);
+                format!(", {}", self.macro_argument(&param_name, resolved))
+            })
             .collect();
 
         if matches!(analyzed.command, QueryCommand::Batch) {
@@ -404,7 +447,10 @@ impl CodegenBackend for SqlxBackend {
 
                 let struct_bind_params: String = params
                     .iter()
-                    .map(|p| bind_argument(&format!("item.{}", p.field_name), &p.neutral_type))
+                    .map(|p| {
+                        let value = format!("item.{}", p.field_name);
+                        format!(", {}", self.batch_argument(&value, p))
+                    })
                     .collect();
 
                 let _ = writeln!(out, "        sqlx::query!(\"{}\"{})", sql, struct_bind_params);
@@ -422,8 +468,8 @@ impl CodegenBackend for SqlxBackend {
                 );
                 let _ = writeln!(out, "    let mut tx = pool.begin().await?;");
                 let _ = writeln!(out, "    for item in items {{");
-                let item = bind_argument("item", &param.neutral_type);
-                let _ = writeln!(out, "        sqlx::query!(\"{sql}\"{item})");
+                let argument = self.batch_argument("item", param);
+                let _ = writeln!(out, "        sqlx::query!(\"{}\", {})", sql, argument);
                 let _ = writeln!(out, "            .execute(&mut *tx)");
                 let _ = writeln!(out, "            .await?;");
                 let _ = writeln!(out, "    }}");
@@ -657,7 +703,11 @@ impl CodegenBackend for SqlxBackend {
         let bind_params: String = analyzed
             .params
             .iter()
-            .map(|p| bind_argument(&to_snake_case(&p.name), &p.neutral_type))
+            .zip(params)
+            .map(|(p, resolved)| {
+                let pname = to_snake_case(&p.name);
+                format!(", {}", self.macro_argument(&pname, resolved))
+            })
             .collect();
 
         let _ = writeln!(
@@ -864,6 +914,7 @@ pub(crate) fn add_serde_to_enum(rendered: &str, enum_info: &EnumInfo, manifest: 
             Some(value) => {
                 let variant = enum_variant_name(value, &manifest.naming);
                 if variant != *value {
+                    let value = crate::sql_literal::escape_rust_string(value);
                     let _ = writeln!(out, "    #[serde(rename = \"{}\")]", value);
                 }
                 out.push_str(line);
@@ -933,16 +984,6 @@ fn write_positional_query(
     }
     let _ = writeln!(out, "            }})");
     let _ = write!(out, "        }})");
-}
-
-/// A bound argument. sqlx has no type for an enum or composite parameter, or
-/// an array of one, so `as _` leaves the check to the value's own `Encode`.
-fn bind_argument(value: &str, neutral_type: &str) -> String {
-    if neutral_type.contains("enum::") || neutral_type.contains("composite::") {
-        format!(", {value} as _")
-    } else {
-        format!(", {value}")
-    }
 }
 
 #[cfg(test)]

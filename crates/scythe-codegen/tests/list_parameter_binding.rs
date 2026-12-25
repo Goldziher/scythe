@@ -1,0 +1,217 @@
+//! A list parameter is encoded for the driver, never handed over as a language list (#438).
+//!
+//! No JDBC, R2DBC, `pg` or PDO call binds a `List` or `Array` as it is: each failed at runtime
+//! for every element type. The integration harnesses run the result against PostgreSQL; this
+//! covers the element types and bind sites their schema has no place for.
+
+use scythe_codegen::get_backend;
+use scythe_core::analyzer::analyze;
+use scythe_core::catalog::Catalog;
+use scythe_core::dialect::SqlDialect;
+use scythe_core::parser::parse_query_with_dialect;
+
+const SCHEMA: &str = "CREATE TYPE mood AS ENUM ('happy', 'sad'); \
+    CREATE TYPE addr AS (street TEXT, zip TEXT); \
+    CREATE TABLE things (id SERIAL PRIMARY KEY, moods mood[] NOT NULL, addrs addr[], blobs BYTEA[]);";
+
+fn generated(query: &str, backend_name: &str) -> String {
+    generated_from(SCHEMA, query, backend_name)
+}
+
+fn generated_from(schema: &str, query: &str, backend_name: &str) -> String {
+    let backend = get_backend(backend_name, "postgresql").expect("backend must support postgresql");
+    let catalog = Catalog::from_ddl_with_dialect(&[schema], &SqlDialect::PostgreSQL).expect("schema must parse");
+    let parsed = parse_query_with_dialect(query, &SqlDialect::PostgreSQL).expect("query must parse");
+    let analyzed = analyze(&catalog, &parsed).expect("query must analyze");
+    let code = scythe_codegen::generate_with_backend(&analyzed, &*backend).expect("codegen must succeed");
+
+    let mut out = backend.file_header_for_results(std::slice::from_ref(&code));
+    let support = code.support_defs.iter().map(|def| &def.code);
+    for text in [&code.enum_def, &code.model_struct, &code.row_struct, &code.query_fn]
+        .into_iter()
+        .flatten()
+        .chain(support)
+    {
+        out.push('\n');
+        out.push_str(text);
+    }
+    out.push_str(&backend.post_footer());
+    out
+}
+
+fn assert_contains(query: &str, cases: &[(&str, &str)]) {
+    for (backend, expected) in cases {
+        let code = generated(query, backend);
+        assert!(code.contains(expected), "{backend}: expected `{expected}` in:\n{code}");
+    }
+}
+
+#[test]
+fn enum_list_is_bound_as_labels() {
+    let query = "-- @name Touch\n-- @returns :exec\nDELETE FROM things WHERE moods && $1::mood[];";
+    assert_contains(
+        query,
+        &[
+            ("java-jdbc", "toPgArray(p1, v -> v.getValue()), java.sql.Types.OTHER"),
+            ("kotlin-jdbc", "toPgArray(p1) { it.value }, java.sql.Types.OTHER"),
+            ("kotlin-exposed", "PgArrayColumnType to toPgArray(p1) { it.value }"),
+            (
+                "java-r2dbc",
+                "map(v -> v == null ? null : v.getValue()).toArray(String[]::new)",
+            ),
+            ("java-r2dbc", "$1::text[]::mood[]"),
+            ("kotlin-r2dbc", "p1.map { it.value }.toTypedArray()"),
+            ("ruby-pg", "PG::TextEncoder::Array.new.encode(p1)"),
+            (
+                "php-pdo",
+                "PgArrayLiteral::encode(array_map(static fn ($v) => $v?->value, $p1))",
+            ),
+            ("go-pgx", "$1::text[]::mood[]"),
+            ("csharp-npgsql", "p1.Select(v => v.ToDbValue()).ToList()"),
+            ("rust-sqlx", "&p1[..] as &[Mood]"),
+        ],
+    );
+}
+
+#[test]
+fn composite_list_declares_the_composite_and_binds_its_text_form() {
+    let query = "-- @name Put\n-- @returns :exec\nUPDATE things SET addrs = $1;";
+    assert_contains(
+        query,
+        &[
+            ("java-jdbc", "record Addr("),
+            ("java-jdbc", "v -> v.toPgText()"),
+            ("kotlin-jdbc", "data class Addr("),
+            ("java-r2dbc", "$1::text[]::addr[]"),
+            ("ruby-pg", "v&.to_pg_text"),
+            ("php-pdo", "$v?->toPgText()"),
+        ],
+    );
+}
+
+#[test]
+fn bytea_list_is_bound_as_hex() {
+    let query = "-- @name Put\n-- @returns :exec\nUPDATE things SET blobs = $1;";
+    assert_contains(
+        query,
+        &[
+            ("java-jdbc", r#""\\x" + java.util.HexFormat.of().formatHex(v)"#),
+            ("kotlin-jdbc", r#"joinToString("", "\\x")"#),
+            ("java-r2dbc", "$1::text[]::bytea[]"),
+            ("kotlin-r2dbc", "$1::text[]::bytea[]"),
+            ("ruby-pg", r#""\\x#{v.unpack1('H*')}""#),
+            ("php-pdo", r"'\x' . bin2hex($v)"),
+        ],
+    );
+}
+
+#[test]
+fn optional_list_in_a_sqlx_batch_is_passed_as_a_slice() {
+    let query = "-- @name Add\n-- @returns :batch\nINSERT INTO things (moods, blobs) VALUES ($1, $2);";
+    assert_contains(query, &[("rust-sqlx", "item.blobs.as_deref()")]);
+}
+
+const NULLABLE: &str = "-- @name Put\n-- @returns :exec\n-- @nullable_elements $1, $2, $3\n\
+    UPDATE things SET moods = $1, addrs = $2, blobs = $3;";
+
+#[test]
+fn null_accepting_elements_are_converted_without_dereferencing_them() {
+    assert_contains(
+        NULLABLE,
+        &[
+            ("kotlin-r2dbc", "moods.map { it?.value }.toTypedArray()"),
+            ("kotlin-r2dbc", "it?.toPgText()"),
+            ("kotlin-r2dbc", r#"it?.let { bytes -> "\\x""#),
+            ("java-r2dbc", "v == null ? null : v.getValue()"),
+            ("csharp-npgsql", "v => v?.ToDbValue()"),
+            ("rust-sqlx", "as &[Option<Mood>]"),
+            ("rust-sqlx", "as Option<&[Option<Addr>]>"),
+            ("rust-sqlx", "as Option<&[Option<Vec<u8>>]>"),
+        ],
+    );
+}
+
+#[test]
+fn null_accepting_element_keeps_its_annotation_out_of_the_r2dbc_array_class() {
+    let query = "-- @name ByIds\n-- @returns :many\n-- @nullable_elements $1\n\
+        SELECT id FROM things WHERE id = ANY($1);";
+    assert_contains(query, &[("java-r2dbc", "toArray(Integer[]::new)")]);
+}
+
+#[test]
+fn r2dbc_casts_lists_it_can_only_send_as_text() {
+    for (column, cast) in [
+        ("JSONB", "jsonb"),
+        ("JSON", "jsonb"),
+        ("INET", "inet"),
+        ("INTERVAL", "interval"),
+    ] {
+        let schema = format!("CREATE TABLE t (id INT PRIMARY KEY, v {column} NOT NULL);");
+        let query = "-- @name ByValues\n-- @returns :many\nSELECT id FROM t WHERE v = ANY($1);";
+        for backend in ["java-r2dbc", "kotlin-r2dbc"] {
+            let code = generated_from(&schema, query, backend);
+            let expected = format!("$1::text[]::{cast}[]");
+            assert!(
+                code.replace('\\', "").contains(&expected),
+                "{backend} {column}:\n{code}"
+            );
+        }
+    }
+}
+
+#[test]
+fn quoted_type_name_is_quoted_in_every_cast() {
+    let schema = "CREATE TYPE \"Color\" AS ENUM ('red'); \
+        CREATE TABLE t (id INT PRIMARY KEY, one \"Color\" NOT NULL, many \"Color\"[]);";
+    let query = "-- @name Put\n-- @returns :exec\nUPDATE t SET many = $1 WHERE one = $2;";
+    for backend in ["java-r2dbc", "kotlin-r2dbc", "go-pgx", "csharp-npgsql"] {
+        let code = generated_from(schema, query, backend)
+            .replace('\\', "")
+            .replace("\"\"", "\"");
+        assert!(code.contains("::text[]::\"Color\"[]"), "{backend}:\n{code}");
+        assert!(!code.contains("::color"), "{backend}:\n{code}");
+    }
+}
+
+#[test]
+fn enum_labels_with_quotes_and_backslashes_are_escaped() {
+    let schema = r#"CREATE TYPE odd AS ENUM ('a"b', 'c\d'); CREATE TABLE t (id INT PRIMARY KEY, v odd NOT NULL);"#;
+    let query = "-- @name Get\n-- @returns :one\nSELECT v FROM t WHERE id = $1;";
+    for backend in [
+        "csharp-npgsql",
+        "elixir-postgrex",
+        "go-pgx",
+        "java-jdbc",
+        "java-r2dbc",
+        "kotlin-jdbc",
+        "php-pdo",
+        "python-psycopg3",
+        "ruby-pg",
+        "rust-tokio-postgres",
+        "typescript-pg",
+    ] {
+        let code = generated_from(schema, query, backend);
+        assert!(code.contains(r#""a\"b""#), "{backend}:\n{code}");
+        assert!(code.contains(r#""c\\d""#), "{backend}:\n{code}");
+    }
+}
+
+#[test]
+fn ruby_times_keep_their_fraction_of_a_second() {
+    let schema = "CREATE TABLE t (id INT PRIMARY KEY, at TIMESTAMPTZ NOT NULL);";
+    let query = "-- @name ByTimes\n-- @returns :many\nSELECT id FROM t WHERE at = ANY($1) OR at = $2;";
+    let code = generated_from(schema, query, "ruby-pg");
+    assert!(code.contains("v&.iso8601(6)"), "{code}");
+    assert!(code.contains("&.iso8601(6)]"), "{code}");
+}
+
+#[test]
+fn two_dimensional_java_array_boxes_the_inner_element() {
+    let schema = "CREATE TABLE t (id INT PRIMARY KEY, grid INT[][] NOT NULL);";
+    let query = "-- @name Get\n-- @returns :one\nSELECT grid FROM t WHERE id = $1;";
+    for backend in ["java-jdbc", "java-r2dbc"] {
+        let code = generated_from(schema, query, backend);
+        assert!(!code.contains("List<int>"), "{backend}:\n{code}");
+        assert!(!code.contains(">[].class"), "{backend}:\n{code}");
+    }
+}

@@ -8,6 +8,14 @@ import {
 	deleteOrdersByUser,
 	deleteUser,
 	getUserProfile,
+	encodeBigintList,
+	encodeNullableBigintList,
+	encodeNullableStatusList,
+	encodeStatusList,
+	encodeTextList,
+	encodeUuidList,
+	listUserIdsByIds,
+	listUserIdsByStatuses,
 	roundTripUserAddress,
 	getUserAsJson,
 	getUsersAsJson,
@@ -331,6 +339,33 @@ async function main(): Promise<void> {
 		const roundTrippedNull = await roundTripUserAddress(client, null);
 		assert(roundTrippedNull.address === null, "RoundTripUserAddress", "expected null composite");
 		pass("RoundTripUserAddress", "RoundTripUserAddress (escaped fields + null)");
+		const statuses = ["active", "banned"] as const;
+		const userIds = (await listUserIdsByStatuses(client, [...statuses])).map((row) => row.id);
+		const byIds = (await listUserIdsByIds(client, userIds)).map((row) => row.id);
+		assert(
+			userIds.length > 0 && JSON.stringify(userIds) === JSON.stringify(byIds),
+			"ListParams",
+			`filter mismatch: ${JSON.stringify(userIds)} vs ${JSON.stringify(byIds)}`,
+		);
+		assert((await listUserIdsByIds(client, [])).length === 0, "ListParams", "empty list matched rows");
+		const listCases: ReadonlyArray<readonly [{ encoded: string | null } | null, string]> = [
+			[await encodeBigintList(client, ["1", "-2", "9223372036854775807"]), "[1, -2, 9223372036854775807]"],
+			[
+				await encodeTextList(client, ['a"b', "c\\d", "e,f", "{g}", "NULL", "", " h "]),
+				'["a\\"b", "c\\\\d", "e,f", "{g}", "NULL", "", " h "]',
+			],
+			[
+				await encodeUuidList(client, ["11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"]),
+				'["11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"]',
+			],
+			[await encodeStatusList(client, [...statuses]), '["active", "banned"]'],
+			[await encodeNullableStatusList(client, [statuses[0] ?? null, null]), '["active", null]'],
+			[await encodeNullableBigintList(client, [null]), "[null]"],
+		];
+		for (const [row, expected] of listCases) {
+			assert(row?.encoded === expected, "ListParams", `expected ${expected}, got ${row?.encoded}`);
+		}
+		pass("ListParams", "ListParams (array parameters)");
 
 		const nestedSingle = await getUserAsJson(client, presentId);
 		const nestedMany = await getUsersAsJson(client);

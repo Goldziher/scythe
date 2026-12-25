@@ -9,8 +9,10 @@ use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
 
 use crate::GeneratedCode;
+use crate::NestedStructDef;
 use crate::backend_options::reject_unknown_options;
 use crate::backend_trait::{CodegenBackend, GroupedQueryFn, ResolvedColumn, ResolvedParam};
+use crate::backends::list_params;
 use crate::backends::php_common::{
     RECORD_NOT_FOUND_EXCEPTION_CLASS, nested_json_column_expr, param_docblock_type,
     record_not_found_exception_class_def, write_promoted_property,
@@ -23,8 +25,31 @@ const DEFAULT_MANIFEST_MSSQL: &str = include_str!("../../manifests/php-pdo.mssql
 const DEFAULT_MANIFEST_REDSHIFT: &str = include_str!("../../manifests/php-pdo.redshift.toml");
 const DEFAULT_MANIFEST_SNOWFLAKE: &str = include_str!("../../manifests/php-pdo.snowflake.toml");
 
+/// The function mapped over a list's elements before [`list_params::PHP_PG_ARRAY_HELPER`]
+/// encodes them, when their PHP value is not their SQL text.
+fn php_array_element_conversion(element: &str) -> Option<&'static str> {
+    if element.starts_with("composite::") {
+        Some("static fn ($v) => $v?->toPgText()")
+    } else if element.starts_with("enum::") {
+        Some("static fn ($v) => $v?->value")
+    } else if element == "json" {
+        Some("static fn ($v) => $v === null ? null : json_encode($v, JSON_THROW_ON_ERROR)")
+    } else if element == "bytes" {
+        Some(r"static fn ($v) => $v === null ? null : '\x' . bin2hex($v)")
+    } else {
+        None
+    }
+}
+
 fn php_param_value(param: &ResolvedParam, raw: &str) -> String {
-    if param.neutral_type.starts_with("composite::") {
+    if let Some(element) = list_params::element_type(&param.neutral_type) {
+        let values = match php_array_element_conversion(element) {
+            Some(convert) if param.nullable => format!("{raw} === null ? null : array_map({convert}, {raw})"),
+            Some(convert) => format!("array_map({convert}, {raw})"),
+            None => raw.to_string(),
+        };
+        format!("PgArrayLiteral::encode({values})")
+    } else if param.neutral_type.starts_with("composite::") {
         format!("{raw}?->toPgText()")
     } else if param.neutral_type.starts_with("enum::") {
         format!("{raw}->value")
@@ -232,6 +257,19 @@ impl CodegenBackend for PhpPdoBackend {
         &mut self.manifest
     }
 
+    fn generate_support_defs(
+        &self,
+        _analyzed: &AnalyzedQuery,
+        _columns: &[ResolvedColumn],
+        params: &[ResolvedParam],
+    ) -> Result<Vec<NestedStructDef>, ScytheError> {
+        Ok(list_params::support_def(
+            params,
+            "PgArrayLiteral",
+            list_params::PHP_PG_ARRAY_HELPER,
+        ))
+    }
+
     fn supported_engines(&self) -> &[&str] {
         &[
             "postgresql",
@@ -339,7 +377,8 @@ impl CodegenBackend for PhpPdoBackend {
                         .neutral_type
                         .strip_prefix("composite::")
                         .map_or(placeholder.clone(), |sql_type| {
-                            format!("{placeholder}::text::{sql_type}")
+                            let name = super::cast_type_name(&analyzed.params, position, sql_type);
+                            format!("{placeholder}::text::{name}")
                         })
                 } else {
                     placeholder
@@ -571,7 +610,8 @@ impl CodegenBackend for PhpPdoBackend {
                     .neutral_type
                     .strip_prefix("composite::")
                     .map_or(placeholder.clone(), |sql_type| {
-                        format!("{placeholder}::text::{sql_type}")
+                        let name = super::cast_type_name(&analyzed.params, position, sql_type);
+                        format!("{placeholder}::text::{name}")
                     })
             },
         ));
@@ -677,6 +717,7 @@ impl CodegenBackend for PhpPdoBackend {
         let _ = writeln!(out, "enum {}: string {{", type_name);
         for value in &enum_info.values {
             let variant = enum_variant_name(value, &self.manifest.naming);
+            let value = crate::sql_literal::escape_kotlin_string(value);
             let _ = writeln!(out, "    case {} = \"{}\";", variant, value);
         }
         let _ = write!(out, "}}");

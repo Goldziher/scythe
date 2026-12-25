@@ -176,6 +176,23 @@ var roundTrippedNull = await Queries.RoundTripUserAddress(conn, null);
 Assert(roundTrippedNull.Address == null, "RoundTripUserAddress", $"expected null, got {roundTrippedNull.Address}");
 Pass("RoundTripUserAddress");
 
+var userIds = (await Queries.ListUserIdsByStatuses(conn, [Queries.UserStatus.Active, Queries.UserStatus.Banned])).Select(r => r.Id).ToList();
+var userIdsById = (await Queries.ListUserIdsByIds(conn, userIds)).Select(r => r.Id).ToList();
+Assert(userIds.Count > 0 && userIds.SequenceEqual(userIdsById), "ListParams", "int[]/enum[] filter mismatch");
+Assert((await Queries.ListUserIdsByIds(conn, [])).Count == 0, "ListParams", "empty list matched rows");
+var bigints = (await Queries.EncodeBigintList(conn, [1L, -2L, long.MaxValue])).Encoded;
+Assert(bigints == "[1, -2, 9223372036854775807]", "ListParams", $"bigint[]: {bigints}");
+var texts = (await Queries.EncodeTextList(conn, ["a\"b", "c\\d", "e,f", "{g}", "NULL", "", " h "])).Encoded;
+Assert(texts == "[\"a\\\"b\", \"c\\\\d\", \"e,f\", \"{g}\", \"NULL\", \"\", \" h \"]", "ListParams", $"text[]: {texts}");
+var uuids = (await Queries.EncodeUuidList(conn, [Guid.Parse("11111111-1111-1111-1111-111111111111"), Guid.Parse("22222222-2222-2222-2222-222222222222")])).Encoded;
+Assert(uuids == "[\"11111111-1111-1111-1111-111111111111\", \"22222222-2222-2222-2222-222222222222\"]", "ListParams", $"uuid[]: {uuids}");
+var encodedStatuses = (await Queries.EncodeStatusList(conn, [Queries.UserStatus.Active, Queries.UserStatus.Banned])).Encoded;
+Assert(encodedStatuses == "[\"active\", \"banned\"]", "ListParams", $"enum[]: {encodedStatuses}");
+var nullables = (await Queries.EncodeNullableStatusList(conn, [Queries.UserStatus.Active, null])).Encoded
+    + (await Queries.EncodeNullableBigintList(conn, [1L, null])).Encoded;
+Assert(nullables == "[\"active\", null][1, null]", "ListParams", $"NULL elements: {nullables}");
+Pass("ListParams");
+
 await Queries.DeleteUser(conn, presentId);
 await Queries.DeleteUser(conn, absentId);
 await Queries.DeleteUser(conn, quotedId);
@@ -195,6 +212,93 @@ catch (InvalidOperationException)
 }
 Assert(!deletedUserWasFound, "DeleteUser", "user should not exist after deletion");
 Pass("DeleteUser");
+
+// Every query of sql/pg_runtime, on its own tables.
+await using (var cmd = new NpgsqlCommand("DROP TABLE IF EXISTS rt_docs; DROP TYPE IF EXISTS rt_mood; DROP TYPE IF EXISTS rt_point;", conn))
+{
+    await cmd.ExecuteNonQueryAsync();
+}
+await using (var cmd = new NpgsqlCommand(await File.ReadAllTextAsync(Path.Combine(Directory.GetCurrentDirectory(), "../sql/pg", "..", "pg_runtime", "schema.sql")), conn))
+{
+    await cmd.ExecuteNonQueryAsync();
+}
+conn.ReloadTypes();
+
+async Task Check(string name, Func<Task> run)
+{
+    try
+    {
+        await run();
+        Pass(name);
+    }
+    catch (Exception e)
+    {
+        Assert(false, name, e.Message);
+    }
+}
+
+await Check("BatchScalar", async () =>
+{
+    await Queries.BatchInsertDocNamesBatch(conn, ["a", "b"]);
+    await Queries.BatchInsertDocNamesBatch(conn, []);
+    await Queries.BatchInsertDocsBatch(conn, [new("c", "{\"c\": 1}", "{\"n\": 1}"), new("d", "[]", null)]);
+    await Queries.BatchTouchDocsBatch(conn, 2);
+    var total = (await Queries.CountDocsNamed(conn, null, null, null)).Total;
+    var touched = (await Queries.CountDocsNamed(conn, null, 2, null)).Total;
+    Assert(total == 4 && touched == 4, "BatchScalar", $"expected 4 and 4 rows, got {total} and {touched}");
+});
+
+await Check("JsonBind", async () =>
+{
+    await Queries.InsertDoc(conn, "nulls", "{}", null, null, null, null, null, null, null);
+    var row = await Queries.InsertDoc(conn, "full", "{\"d\": 1}", "{\"e\": 1}", "{\"b\":1,  \"a\":2}", ["{\"t\": 1}", "2"], null, Queries.RtMood.Happy, 7, null);
+    Assert(row.Doc == "{\"d\": 1}" && row.Raw == "{\"b\":1,  \"a\":2}", "JsonBind", $"got {row.Doc} {row.Raw}");
+});
+
+await Check("NullOptional", async () =>
+{
+    var all = (await Queries.CountDocsNamed(conn, null, null, null)).Total;
+    var one = (await Queries.CountDocsNamed(conn, "full", 7, Queries.RtMood.Happy)).Total;
+    Assert(all == 6 && one == 1, "NullOptional", $"expected 6 and 1, got {all} and {one}");
+});
+
+await Check("JsonbList", async () =>
+{
+    var encoded = (await Queries.EncodeJsonbList(conn, ["{\"a\": 1}", "[2]"])).Encoded;
+    Assert(encoded == "[{\"a\": 1}, [2]]", "JsonbList", $"got {encoded}");
+});
+
+await Check("CompositeList", async () =>
+{
+    var point = new Queries.RtPoint(1, "a \"b\", \\c");
+    var pointJson = "{\"x\": 1, \"label\": \"a \\\"b\\\", \\\\c\"}";
+    var encoded = (await Queries.EncodePointList(conn, [point, new(null, null)])).Encoded;
+    Assert(encoded == "[" + pointJson + ", {\"x\": null, \"label\": null}]", "CompositeList", $"got {encoded}");
+    var nullable = (await Queries.EncodeNullablePointList(conn, [null, point])).Encoded;
+    Assert(nullable == $"[null, {pointJson}]", "CompositeList", $"got {nullable}");
+    await Queries.SetDocSpot(conn, point, "full");
+    await Queries.SetDocSpot(conn, null, "nulls");
+    var ids = await Queries.ListDocIdsBySpots(conn, [point]);
+    Assert(ids.Count == 1, "CompositeList", $"expected 1 row, got {ids.Count}");
+});
+
+await Check("PrecastList", async () =>
+{
+    var encoded = (await Queries.EncodePrecastMoodList(conn, ["happy", "sad"])).Encoded;
+    Assert(encoded == "[\"happy\", \"sad\"]", "PrecastList", $"got {encoded}");
+});
+
+await Check("GroupedSelfJoin", async () =>
+{
+    var parent = await Queries.InsertDoc(conn, "parent", "{}", null, null, null, null, null, null, null);
+    foreach (var name in new[] { "kid1", "kid2" })
+    {
+        await Queries.InsertDoc(conn, name, "{}", null, null, null, null, null, null, parent.Id);
+    }
+    var rows = await Queries.ListParentDocs(conn);
+    Assert(rows.Count == 1 && rows[0].Children.Count == 2, "GroupedSelfJoin", $"got {rows.Count} parents");
+});
+
 
 if (exitCode == 0)
 {

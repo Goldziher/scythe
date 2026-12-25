@@ -1,4 +1,4 @@
-# scythe:provenance v=0.22.2 backend=elixir-postgrex engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:861cdfc5df3ece62 options=opt1:cbf29ce484222325
+# scythe:provenance v=0.22.2 backend=elixir-postgrex engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:9ff53cc56b9a2723 options=opt1:cbf29ce484222325
 defmodule UserStatus do
   @moduledoc "Enum type for user_status."
 
@@ -12,6 +12,87 @@ defmodule UserStatus do
   def banned(), do: "banned"
   @spec values() :: [String.t()]
   def values, do: ["active", "inactive", "banned"]
+end
+
+defmodule ListUserIdsByIdsRow do
+  @moduledoc "Row type for ListUserIdsByIds queries."
+
+  @type t :: %__MODULE__{
+    id: integer()
+  }
+  defstruct [:id]
+end
+
+defmodule ListUserIdsByStatusesRow do
+  @moduledoc "Row type for ListUserIdsByStatuses queries."
+
+  @type t :: %__MODULE__{
+    id: integer()
+  }
+  defstruct [:id]
+end
+
+defmodule EncodeBigintListRow do
+  @moduledoc "Row type for EncodeBigintList queries."
+
+  @type t :: %__MODULE__{
+    encoded: String.t() | nil
+  }
+  defstruct [:encoded]
+end
+
+defmodule EncodeTextListRow do
+  @moduledoc "Row type for EncodeTextList queries."
+
+  @type t :: %__MODULE__{
+    encoded: String.t() | nil
+  }
+  defstruct [:encoded]
+end
+
+defmodule EncodeUuidListRow do
+  @moduledoc "Row type for EncodeUuidList queries."
+
+  @type t :: %__MODULE__{
+    encoded: String.t() | nil
+  }
+  defstruct [:encoded]
+end
+
+defmodule EncodeStatusListRow do
+  @moduledoc "Row type for EncodeStatusList queries."
+
+  @type t :: %__MODULE__{
+    encoded: String.t() | nil
+  }
+  defstruct [:encoded]
+end
+
+defmodule EncodeNullableBigintListRow do
+  @moduledoc "Row type for EncodeNullableBigintList queries."
+
+  @type t :: %__MODULE__{
+    encoded: String.t() | nil
+  }
+  defstruct [:encoded]
+end
+
+defmodule EncodeNullableTextListRow do
+  @moduledoc "Row type for EncodeNullableTextList queries."
+
+  @type t :: %__MODULE__{
+    encoded: String.t() | nil
+  }
+  defstruct [:encoded]
+end
+
+defmodule EncodeNullableStatusListRow do
+  @moduledoc "Row type for EncodeNullableStatusList queries."
+
+  @type t :: %__MODULE__{
+    encoded: String.t() | nil
+  }
+  defstruct [:encoded]
 end
 
 defmodule CreateOrderRow do
@@ -212,6 +293,109 @@ defmodule GetUserOrdersAsJsonRow do
 end
 
 defmodule Scythe.Queries do
+
+@spec list_user_ids_by_ids(Postgrex.conn(), list(integer())) :: {:ok, [%ListUserIdsByIdsRow{}]} | {:error, term()}
+def list_user_ids_by_ids(conn, ids) do
+  case Postgrex.query(conn, "SELECT id FROM users WHERE id = ANY($1) ORDER BY id", [ids]) do
+    {:ok, %{rows: rows}} ->
+      results = Enum.map(rows, fn row ->
+        [id] = row
+        %ListUserIdsByIdsRow{id: id}
+      end)
+      {:ok, results}
+    {:error, err} -> {:error, err}
+  end
+end
+
+@spec list_user_ids_by_statuses(Postgrex.conn(), list(UserStatus)) :: {:ok, [%ListUserIdsByStatusesRow{}]} | {:error, term()}
+def list_user_ids_by_statuses(conn, statuses) do
+  case Postgrex.query(conn, "SELECT id FROM users WHERE status = ANY($1) ORDER BY id", [statuses]) do
+    {:ok, %{rows: rows}} ->
+      results = Enum.map(rows, fn row ->
+        [id] = row
+        %ListUserIdsByStatusesRow{id: id}
+      end)
+      {:ok, results}
+    {:error, err} -> {:error, err}
+  end
+end
+
+@spec encode_bigint_list(Postgrex.conn(), list(integer())) :: {:ok, %EncodeBigintListRow{}} | {:error, :not_found} | {:error, term()}
+def encode_bigint_list(conn, p1) do
+  case Postgrex.query(conn, "SELECT to_jsonb($1::bigint[])::text AS encoded", [p1]) do
+    {:ok, %{rows: [row | _]}} ->
+      [encoded] = row
+      {:ok, %EncodeBigintListRow{encoded: encoded}}
+    {:ok, %{rows: []}} -> {:error, :not_found}
+    {:error, err} -> {:error, err}
+  end
+end
+
+@spec encode_text_list(Postgrex.conn(), list(String.t())) :: {:ok, %EncodeTextListRow{}} | {:error, :not_found} | {:error, term()}
+def encode_text_list(conn, p1) do
+  case Postgrex.query(conn, "SELECT to_jsonb($1::text[])::text AS encoded", [p1]) do
+    {:ok, %{rows: [row | _]}} ->
+      [encoded] = row
+      {:ok, %EncodeTextListRow{encoded: encoded}}
+    {:ok, %{rows: []}} -> {:error, :not_found}
+    {:error, err} -> {:error, err}
+  end
+end
+
+@spec encode_uuid_list(Postgrex.conn(), list(String.t())) :: {:ok, %EncodeUuidListRow{}} | {:error, :not_found} | {:error, term()}
+def encode_uuid_list(conn, p1) do
+  case Postgrex.query(conn, "SELECT to_jsonb($1::uuid[])::text AS encoded", [p1]) do
+    {:ok, %{rows: [row | _]}} ->
+      [encoded] = row
+      {:ok, %EncodeUuidListRow{encoded: encoded}}
+    {:ok, %{rows: []}} -> {:error, :not_found}
+    {:error, err} -> {:error, err}
+  end
+end
+
+@spec encode_status_list(Postgrex.conn(), list(UserStatus)) :: {:ok, %EncodeStatusListRow{}} | {:error, :not_found} | {:error, term()}
+def encode_status_list(conn, p1) do
+  case Postgrex.query(conn, "SELECT to_jsonb($1::user_status[])::text AS encoded", [p1]) do
+    {:ok, %{rows: [row | _]}} ->
+      [encoded] = row
+      {:ok, %EncodeStatusListRow{encoded: encoded}}
+    {:ok, %{rows: []}} -> {:error, :not_found}
+    {:error, err} -> {:error, err}
+  end
+end
+
+@spec encode_nullable_bigint_list(Postgrex.conn(), list(integer() | nil)) :: {:ok, %EncodeNullableBigintListRow{}} | {:error, :not_found} | {:error, term()}
+def encode_nullable_bigint_list(conn, p1) do
+  case Postgrex.query(conn, "SELECT to_jsonb($1::bigint[])::text AS encoded", [p1]) do
+    {:ok, %{rows: [row | _]}} ->
+      [encoded] = row
+      {:ok, %EncodeNullableBigintListRow{encoded: encoded}}
+    {:ok, %{rows: []}} -> {:error, :not_found}
+    {:error, err} -> {:error, err}
+  end
+end
+
+@spec encode_nullable_text_list(Postgrex.conn(), list(String.t() | nil)) :: {:ok, %EncodeNullableTextListRow{}} | {:error, :not_found} | {:error, term()}
+def encode_nullable_text_list(conn, p1) do
+  case Postgrex.query(conn, "SELECT to_jsonb($1::text[])::text AS encoded", [p1]) do
+    {:ok, %{rows: [row | _]}} ->
+      [encoded] = row
+      {:ok, %EncodeNullableTextListRow{encoded: encoded}}
+    {:ok, %{rows: []}} -> {:error, :not_found}
+    {:error, err} -> {:error, err}
+  end
+end
+
+@spec encode_nullable_status_list(Postgrex.conn(), list(UserStatus | nil)) :: {:ok, %EncodeNullableStatusListRow{}} | {:error, :not_found} | {:error, term()}
+def encode_nullable_status_list(conn, p1) do
+  case Postgrex.query(conn, "SELECT to_jsonb($1::user_status[])::text AS encoded", [p1]) do
+    {:ok, %{rows: [row | _]}} ->
+      [encoded] = row
+      {:ok, %EncodeNullableStatusListRow{encoded: encoded}}
+    {:ok, %{rows: []}} -> {:error, :not_found}
+    {:error, err} -> {:error, err}
+  end
+end
 
 @spec create_order(Postgrex.conn(), integer(), Decimal.t(), String.t() | nil) :: {:ok, %CreateOrderRow{}} | {:error, :not_found} | {:error, term()}
 def create_order(conn, user_id, total, notes) do

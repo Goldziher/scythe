@@ -80,6 +80,7 @@ fun main() {
         testCountUsersByStatus(cf)
         testSearchUsers(cf)
         testRoundTripUserAddress(cf)
+        testListParams(cf)
         // ~keep Runs after every order-counting assertion and immediately before the delete that
         // cleans both orders up: it adds a second order, and `orders.user_id` has no ON DELETE
         // CASCADE, so it cannot run any later than this without stranding a row that DeleteUser
@@ -87,6 +88,9 @@ fun main() {
         testCreateOrderWithNullNotes(cf)
         testDeleteOrdersByUser(cf)
         testDeleteUser(cf)
+        DriverManager.getConnection(jdbcUrl, user, password).use { conn ->
+            testRuntimeChecks(cf, conn)
+        }
     }
 
     println()
@@ -95,6 +99,96 @@ fun main() {
         exitProcess(1)
     }
     println("ALL TESTS PASSED")
+}
+
+/** A statement left waiting on the server fails the check instead of hanging the run. */
+suspend fun check(name: String, run: suspend () -> Unit) {
+    try {
+        kotlinx.coroutines.withTimeout(20_000) { run() }
+        pass(name)
+    } catch (e: Throwable) {
+        fail(name, e.toString())
+    }
+}
+
+fun expect(got: Any?, want: Any?) {
+    check(got == want) { "expected $want, got $got" }
+}
+
+suspend fun total(cf: ConnectionFactory, name: String?, score: Int?, mood: RtMood?): Long =
+    countDocsNamed(cf, name, score, mood).total
+
+suspend fun insertPlain(cf: ConnectionFactory, name: String, parent: Int?): Int =
+    insertDoc(cf, name, "{}", null, null, null, null, null, null, parent).id
+
+/** Every query of sql/pg_runtime, on its own tables. */
+suspend fun testRuntimeChecks(cf: ConnectionFactory, conn: java.sql.Connection) {
+    conn.createStatement().use { stmt ->
+        stmt.execute("DROP TABLE IF EXISTS rt_docs; DROP TYPE IF EXISTS rt_mood; DROP TYPE IF EXISTS rt_point;")
+        stmt.execute(
+            Path.of(System.getProperty("user.dir"))
+                .resolve("../sql/pg/../pg_runtime/schema.sql")
+                .normalize()
+                .readText(),
+        )
+    }
+
+    check("BatchScalar") {
+        batchInsertDocNamesBatch(cf, listOf("a", "b"))
+        batchInsertDocNamesBatch(cf, emptyList())
+        batchInsertDocsBatch(
+            cf,
+            listOf(
+                BatchInsertDocsBatchParams("c", "{\"c\": 1}", "{\"n\": 1}"),
+                BatchInsertDocsBatchParams("d", "[]", null),
+            ),
+        )
+        batchTouchDocsBatch(cf, 2)
+        batchTouchDocsBatch(cf, 0)
+        expect(total(cf, null, null, null), 4L)
+        expect(total(cf, null, 2, null), 4L)
+    }
+
+    check("JsonBind") {
+        insertPlain(cf, "nulls", null)
+        val row = insertDoc(
+            cf, "full", "{\"d\": 1}", "{\"e\": 1}", "{\"b\":1,  \"a\":2}",
+            listOf("{\"t\": 1}", "2"), "10.0.0.1", RtMood.HAPPY, 7, null,
+        )
+        expect(row.doc + row.raw + row.addr, "{\"d\": 1}{\"b\":1,  \"a\":2}10.0.0.1")
+    }
+
+    check("NullOptional") {
+        expect(total(cf, null, null, null), 6L)
+        expect(total(cf, "full", 7, RtMood.HAPPY), 1L)
+    }
+
+    check("JsonbList") {
+        expect(encodeJsonbList(cf, listOf("{\"a\": 1}", "[2]")).encoded, "[{\"a\": 1}, [2]]")
+    }
+
+    check("CompositeList") {
+        val point = RtPoint(1, "a \"b\", \\c")
+        val pointJson = "{\"x\": 1, \"label\": \"a \\\"b\\\", \\\\c\"}"
+        expect(encodePointList(cf, listOf(point)).encoded, "[$pointJson]")
+        expect(encodeNullablePointList(cf, listOf(null, point)).encoded, "[null, $pointJson]")
+        setDocSpot(cf, point, "full")
+        setDocSpot(cf, null, "nulls")
+        expect(listDocIdsBySpots(cf, listOf(point)).toList().size, 1)
+    }
+
+    check("PrecastList") {
+        expect(encodePrecastMoodList(cf, listOf("happy", "sad")).encoded, "[\"happy\", \"sad\"]")
+    }
+
+    check("GroupedSelfJoin") {
+        val parent = insertPlain(cf, "parent", null)
+        insertPlain(cf, "kid1", parent)
+        insertPlain(cf, "kid2", parent)
+        val rows = listParentDocs(cf)
+        expect(rows.size, 1)
+        expect(rows[0].children.size, 2)
+    }
 }
 
 fun runMigration(conn: java.sql.Connection) {
@@ -334,6 +428,45 @@ suspend fun testDeleteUser(cf: ConnectionFactory) {
             return
         } catch (expected: NoSuchElementException) {
             // expected: the user was deleted
+        }
+        pass(name)
+    } catch (e: Exception) {
+        fail(name, e)
+    }
+}
+
+suspend fun testListParams(cf: ConnectionFactory) {
+    val name = "ListParams"
+    try {
+        val userIds = listUserIdsByStatuses(cf, listOf(UserStatus.ACTIVE, UserStatus.BANNED)).toList().map { it.id }
+        val byIds = listUserIdsByIds(cf, userIds).toList().map { it.id }
+        if (userIds.isEmpty() || userIds != byIds) {
+            fail(name, "int[]/enum[] filter mismatch: $userIds vs $byIds")
+            return
+        }
+        if (listUserIdsByIds(cf, emptyList()).toList().isNotEmpty()) {
+            fail(name, "empty list matched rows")
+            return
+        }
+        val bigints = encodeBigintList(cf, listOf(1L, -2L, Long.MAX_VALUE)).encoded
+        val texts = encodeTextList(cf, listOf("a\"b", "c\\d", "e,f", "{g}", "NULL", "", " h ")).encoded
+        val uuids = encodeUuidList(
+            cf, listOf(java.util.UUID.fromString("11111111-1111-1111-1111-111111111111"), java.util.UUID.fromString("22222222-2222-2222-2222-222222222222")),
+        ).encoded
+        val statuses = encodeStatusList(cf, listOf(UserStatus.ACTIVE, UserStatus.BANNED)).encoded
+        if (bigints != "[1, -2, 9223372036854775807]" ||
+            texts != "[\"a\\\"b\", \"c\\\\d\", \"e,f\", \"{g}\", \"NULL\", \"\", \" h \"]" ||
+            uuids != "[\"11111111-1111-1111-1111-111111111111\", \"22222222-2222-2222-2222-222222222222\"]" ||
+            statuses != "[\"active\", \"banned\"]"
+        ) {
+            fail(name, "list did not round-trip: $bigints $texts $uuids $statuses")
+            return
+        }
+        val nullables = encodeNullableStatusList(cf, listOf(UserStatus.ACTIVE, null)).encoded +
+            encodeNullableBigintList(cf, listOf(1L, null)).encoded
+        if (nullables != "[\"active\", null][1, null]") {
+            fail(name, "NULL elements: $nullables")
+            return
         }
         pass(name)
     } catch (e: Exception) {

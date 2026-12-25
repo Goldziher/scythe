@@ -327,7 +327,12 @@ impl CodegenBackend for PhpAmphpBackend {
                 param
                     .neutral_type
                     .strip_prefix("composite::")
-                    .map_or(placeholder.clone(), |sql_type| format!("?::text::{sql_type}"))
+                    .map_or(placeholder.clone(), |sql_type| {
+                        format!(
+                            "?::text::{}",
+                            super::cast_type_name(&analyzed.params, position, sql_type)
+                        )
+                    })
             } else {
                 placeholder
             }
@@ -544,10 +549,15 @@ impl CodegenBackend for PhpAmphpBackend {
         let (rewritten_sql, occurrences) = super::rewrite_placeholders_indexed(&cleaned_sql, dialect, |position| {
             let param = super::resolved_param_for_position(&analyzed.params, params, position);
             if self.engine == "postgresql" {
-                param
-                    .neutral_type
-                    .strip_prefix("composite::")
-                    .map_or_else(|| "?".to_string(), |sql_type| format!("?::text::{sql_type}"))
+                param.neutral_type.strip_prefix("composite::").map_or_else(
+                    || "?".to_string(),
+                    |sql_type| {
+                        format!(
+                            "?::text::{}",
+                            super::cast_type_name(&analyzed.params, position, sql_type)
+                        )
+                    },
+                )
             } else {
                 "?".to_string()
             }
@@ -651,6 +661,7 @@ impl CodegenBackend for PhpAmphpBackend {
         let _ = writeln!(out, "enum {}: string {{", type_name);
         for value in &enum_info.values {
             let variant = enum_variant_name(value, &self.manifest.naming);
+            let value = crate::sql_literal::escape_kotlin_string(value);
             let _ = writeln!(out, "    case {} = \"{}\";", variant, value);
         }
         let _ = write!(out, "}}");

@@ -72,6 +72,7 @@ public class IntegrationTest {
         testCountUsersByStatus(cf);
         testSearchUsers(cf);
         testRoundTripUserAddress(cf);
+        testListParams(cf);
         // ~keep Runs after every order-counting assertion and immediately before the delete that
         // cleans both orders up: it adds a second order, and `orders.user_id` has no ON DELETE
         // CASCADE, so it cannot run any later than this without stranding a row that DeleteUser
@@ -79,6 +80,11 @@ public class IntegrationTest {
         testCreateOrderWithNullNotes(cf);
         testDeleteOrdersByUser(cf);
         testDeleteUser(cf);
+{%- if runtime_checks %}
+        try (Connection conn = DriverManager.getConnection(jdbcUrl, user, password)) {
+            testRuntimeChecks(cf, conn);
+        }
+{%- endif %}
 
 {%- endcall %}
 
@@ -104,6 +110,10 @@ public class IntegrationTest {
     }
 
     private static int createdUserId;
+
+{% if runtime_checks -%}
+{% include "runtime_checks.java.jinja" %}
+{% endif -%}
 
 {{- java.test_program("r2dbc-postgresql") }}
 }
@@ -330,6 +340,7 @@ public class IntegrationTest {
             testSearchUsers(conn);
             testGetUserProfileNullable(conn);
             testRoundTripUserAddress(conn);
+            testListParams(conn);
             testDeleteOrdersByUser(conn);
             testDeleteUser(conn);
         }

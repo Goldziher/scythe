@@ -8,6 +8,7 @@ use scythe_core::parser::QueryCommand;
 
 use crate::GeneratedCode;
 use crate::backend_trait::{CodegenBackend, GroupedQueryFn, RbsGenerationContext, ResolvedColumn, ResolvedParam};
+use crate::backends::list_params;
 
 const DEFAULT_MANIFEST_TOML: &str = include_str!("../../manifests/ruby-pg.toml");
 const DEFAULT_MANIFEST_REDSHIFT: &str = include_str!("../../manifests/ruby-pg.redshift.toml");
@@ -91,6 +92,45 @@ fn ruby_coercion(neutral_type: &str, manifest: &BackendManifest) -> RubyCoercion
         Some("Hash") | Some("Array") => RubyCoercion::Wrap("JSON.parse"),
         _ => RubyCoercion::None,
     }
+}
+
+/// Whether a neutral type is a Ruby `Time`, which `pg` sends through `to_s`,
+/// losing the fraction of a second.
+fn is_ruby_time(neutral_type: &str) -> bool {
+    matches!(neutral_type, "datetime" | "datetime_tz" | "time" | "time_tz")
+}
+
+/// The `exec_params` value for `param` read from `receiver`.
+///
+/// `pg` sends a Ruby `Array` as its `inspect` text, so a list is encoded as a
+/// PostgreSQL array literal by the gem's own encoder, which quotes and escapes
+/// every element that needs it.
+fn ruby_bind_value(param: &ResolvedParam, receiver: &str) -> String {
+    let Some(element) = list_params::element_type(&param.neutral_type) else {
+        return if param.neutral_type.starts_with("composite::") {
+            format!("{receiver}&.to_pg_text")
+        } else if is_ruby_time(&param.neutral_type) {
+            format!("{receiver}&.iso8601(6)")
+        } else {
+            receiver.to_string()
+        };
+    };
+    let convert = if element.starts_with("composite::") {
+        Some("v&.to_pg_text")
+    } else if is_ruby_time(element) {
+        Some("v&.iso8601(6)")
+    } else if element == "json" {
+        Some("v && JSON.generate(v)")
+    } else if element == "bytes" {
+        Some("v && \"\\\\x#{v.unpack1('H*')}\"")
+    } else {
+        None
+    };
+    let values = convert.map_or_else(
+        || receiver.to_string(),
+        |convert| format!("{receiver}&.map {{ |v| {convert} }}"),
+    );
+    format!("{receiver} && PG::TextEncoder::Array.new.encode({values})")
 }
 
 /// Board #219: the `pg` gem does no client-side decoding of a user-defined composite -- a
@@ -273,7 +313,8 @@ impl CodegenBackend for RubyPgBackend {
                     .neutral_type
                     .strip_prefix("composite::")
                     .map_or(placeholder.clone(), |sql_type| {
-                        format!("{placeholder}::text::{sql_type}")
+                        let name = super::cast_type_name(&analyzed.params, position, sql_type);
+                        format!("{placeholder}::text::{name}")
                     })
             });
         let sql = crate::sql_literal::escape_ruby_double_quoted(&rewritten_sql);
@@ -297,13 +338,7 @@ impl CodegenBackend for RubyPgBackend {
                 "[{}]",
                 params
                     .iter()
-                    .map(|p| {
-                        if p.neutral_type.starts_with("composite::") {
-                            format!("{}&.to_pg_text", p.field_name)
-                        } else {
-                            p.field_name.clone()
-                        }
-                    })
+                    .map(|p| ruby_bind_value(p, &p.field_name))
                     .collect::<Vec<_>>()
                     .join(", ")
             )
@@ -369,22 +404,12 @@ impl CodegenBackend for RubyPgBackend {
                     let item_params = params
                         .iter()
                         .enumerate()
-                        .map(|(index, param)| {
-                            if param.neutral_type.starts_with("composite::") {
-                                format!("item[{index}]&.to_pg_text")
-                            } else {
-                                format!("item[{index}]")
-                            }
-                        })
+                        .map(|(index, param)| ruby_bind_value(param, &format!("item[{index}]")))
                         .collect::<Vec<_>>()
                         .join(", ");
                     let _ = writeln!(out, "        conn.exec_params(\"{}\", [{}])", sql, item_params);
                 } else if params.len() == 1 {
-                    let item = if params[0].neutral_type.starts_with("composite::") {
-                        "item&.to_pg_text"
-                    } else {
-                        "item"
-                    };
+                    let item = ruby_bind_value(&params[0], "item");
                     let _ = writeln!(out, "        conn.exec_params(\"{}\", [{}])", sql, item);
                 } else {
                     let _ = writeln!(out, "        conn.exec_params(\"{}\", [])", sql);
@@ -472,7 +497,8 @@ impl CodegenBackend for RubyPgBackend {
                     .neutral_type
                     .strip_prefix("composite::")
                     .map_or(placeholder.clone(), |sql_type| {
-                        format!("{placeholder}::text::{sql_type}")
+                        let name = super::cast_type_name(&analyzed.params, position, sql_type);
+                        format!("{placeholder}::text::{name}")
                     })
             });
         let sql = crate::sql_literal::escape_ruby_double_quoted(&rewritten_sql);
@@ -490,13 +516,7 @@ impl CodegenBackend for RubyPgBackend {
                 "[{}]",
                 params
                     .iter()
-                    .map(|p| {
-                        if p.neutral_type.starts_with("composite::") {
-                            format!("{}&.to_pg_text", p.field_name)
-                        } else {
-                            p.field_name.clone()
-                        }
-                    })
+                    .map(|p| ruby_bind_value(p, &p.field_name))
                     .collect::<Vec<_>>()
                     .join(", ")
             )
@@ -580,6 +600,7 @@ impl CodegenBackend for RubyPgBackend {
         let _ = writeln!(out, "  module {}", type_name);
         for value in &enum_info.values {
             let variant = enum_variant_name(value, &self.manifest.naming);
+            let value = crate::sql_literal::escape_ruby_double_quoted(value);
             let _ = writeln!(out, "    {} = \"{}\"", variant, value);
         }
         let all_values = enum_info

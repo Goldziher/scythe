@@ -58,6 +58,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - SC-SEC08 no longer reports a join whose side is a `SELECT` keyed by the whole primary key of one table, or a `SELECT` with no `FROM` that calls functions the schema declares to return a single value (#433). It still reports the join when the key comparison is not an `AND`ed equality with a parameter or literal, the query has an `@optional` parameter, the key is deferrable, a constraint of the table was dropped, another table inherits from it, or the engine is Redshift or Snowflake, which do not enforce keys.
 - A rejected `@optional` in a `SET` assignment now names `@nullable` as the annotation to use.
 - A set-returning function called with a column definition list (`jsonb_to_recordset($1::jsonb) AS r(id BIGINT, name TEXT)`, and `json_to_recordset`, `jsonb_to_record`, `json_to_record`) is analyzed with the list as its output columns, in `FROM`, `LATERAL` joins, CTEs and `INSERT ... SELECT`, instead of failing with `UNKNOWN_TABLE` or `UNKNOWN_FUNCTION` (#413). Columns are nullable, as a missing JSON key yields NULL. Only these built-ins (bare or `pg_catalog.`-qualified) qualify; functions declared in the schema keep their declared columns and types, and a misspelled or otherwise qualified name still fails. A declared function that returns `record` or `SETOF record` has no columns of its own, so it takes them from the list too instead of failing with `UNRESOLVED_TYPE`.
+- List parameters work on PostgreSQL for `java-jdbc`, `java-r2dbc`, `kotlin-jdbc`, `kotlin-r2dbc`, `kotlin-exposed`,
+  `ruby-pg` and `php-pdo`, which failed at runtime for every element type (#438). Generated files gain a small array
+  encoder where the driver has none; every element is quoted and escaped. The R2DBC backends cast a list of JSON,
+  network or interval values from `text[]`; `macaddr` lists and other element types they send as strings still need a
+  cast in the query.
+- Lists with NULL-accepting elements now compile on `java-r2dbc`, `kotlin-r2dbc`, `csharp-npgsql` and `rust-sqlx`.
+- `ruby-pg` sends time parameters with their fraction of a second.
+- An enum or composite declared with a quoted name (`"Color"`) is quoted in the casts the generated SQL adds.
+- Enum labels containing quotes or backslashes are escaped in the generated code.
+- `INT[][]` columns compile on `java-jdbc`, `java-r2dbc` and `kotlin-r2dbc`.
+- Lists of enum values also work on `go-pgx`, `csharp-npgsql` and `rust-sqlx`. Their statements cast the placeholder
+  (`$1::text[]::mood[]`), except on `rust-sqlx`, which names the Rust type.
+- An enum or composite used only inside an array is declared in the generated file; before, the code referred to a type
+  it did not define.
+- `java-r2dbc` and `kotlin-r2dbc` `:batch` functions no longer hang with the transaction left open, and do nothing for
+  an empty list or a `count` of zero.
+- `java-r2dbc` and `kotlin-r2dbc` bind `json`, `jsonb`, `inet` and `interval` parameters, and read a NULL enum column as
+  null instead of failing.
+- `csharp-npgsql` binds `null` parameters, nullable enums, `json` and `jsonb` values and lists of them, which failed to
+  compile or at runtime.
+- Lists of composite values work on `go-pgx` and `csharp-npgsql`.
+- `@optional` parameters are typed on `go-pgx` and `csharp-npgsql`, where PostgreSQL rejected the statement.
+- A cast the query already writes after a placeholder is no longer repeated (`::text[]::mood[]::mood[]`).
+- `:grouped` queries compile on `kotlin-r2dbc` and on `kotlin-jdbc` with `extension_functions`, and on the three Kotlin
+  backends also when the child row has no columns.
+- A NULL enum parameter no longer fails on `java-jdbc`, and compiles on `kotlin-jdbc`.
+- `scythe migrate` on SQLite frees its lock file at once, even while another thread of the process is starting a child
+  process.
+
 
 ## [0.22.2] - 2026-12-18
 

@@ -84,6 +84,9 @@ struct BackendConfig {
 /// backends overridden before this fix.
 const SCHEMA_FILE_OVERRIDES: &[(&str, &str)] = &[("oracle", "schema_full.sql"), ("redshift", "schema_pg_compat.sql")];
 
+/// The backends whose PostgreSQL project also runs `sql/pg_runtime`.
+const RUNTIME_CHECK_BACKENDS: &[&str] = &["csharp-npgsql", "go-pgx", "java-r2dbc", "kotlin-r2dbc"];
+
 /// Context passed to every template render.
 #[derive(Debug, Serialize)]
 struct TemplateContext {
@@ -100,6 +103,8 @@ struct TemplateContext {
     schema_file: String,
     /// Relative path from the backend dir to the queries SQL directory.
     queries_dir: String,
+    /// Whether the project also generates and runs `sql/pg_runtime`.
+    runtime_checks: bool,
 }
 
 impl From<&BackendConfig> for TemplateContext {
@@ -128,6 +133,7 @@ impl From<&BackendConfig> for TemplateContext {
                 .map(|(_, file)| file.to_string())
                 .unwrap_or_else(|| "schema.sql".to_string()),
             queries_dir: format!("../sql/{engine_dir}/queries"),
+            runtime_checks: cfg.engine == "postgresql" && RUNTIME_CHECK_BACKENDS.contains(&cfg.backend.as_str()),
         }
     }
 }

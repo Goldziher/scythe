@@ -2,11 +2,18 @@ package main
 
 import (
 	"context"
+{%- if runtime_checks %}
+	"encoding/json"
+	"time"
+{%- endif %}
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 {% if driver == "pgx" %}
+{%- if engine != "redshift" %}
+	"github.com/google/uuid"
+{%- endif %}
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shopspring/decimal"
 {%- elif driver == "database-sql" and (engine == "mysql" or engine == "mariadb") %}
@@ -114,6 +121,10 @@ func main() {
 {%- if engine != "redshift" %}
 	testGetUserProfile(ctx, pool)
 	testRoundTripUserAddress(ctx, pool)
+	testListParams(ctx, pool)
+{%- if runtime_checks %}
+	testRuntimeChecks(ctx, pool)
+{%- endif %}
 {%- endif %}
 	testDeleteUser(ctx, pool)
 {%- elif driver == "database-sql" %}
@@ -515,6 +526,88 @@ func testGetUserProfile(ctx context.Context, pool *pgxpool.Pool) {
 		return
 	}
 
+	pass(name)
+}
+
+func testListParams(ctx context.Context, pool *pgxpool.Pool) {
+	name := "ListParams"
+	statuses := []queries.UserStatus{queries.UserStatusActive, queries.UserStatusBanned}
+	byStatus, err := queries.ListUserIdsByStatuses(ctx, pool, statuses)
+	if err != nil {
+		fail(name, err)
+		return
+	}
+	userIds := make([]int32, 0, len(byStatus))
+	for _, row := range byStatus {
+		userIds = append(userIds, row.Id)
+	}
+	byId, err := queries.ListUserIdsByIds(ctx, pool, userIds)
+	if err != nil {
+		fail(name, err)
+		return
+	}
+	if !assertf(name, len(userIds) > 0 && len(byId) == len(userIds), "filter mismatch: %v vs %v", userIds, byId) {
+		return
+	}
+	none, err := queries.ListUserIdsByIds(ctx, pool, []int32{})
+	if err != nil {
+		fail(name, err)
+		return
+	}
+	if !assertf(name, len(none) == 0, "empty list matched %v", none) {
+		return
+	}
+	bigints, err := queries.EncodeBigintList(ctx, pool, []int64{1, -2, 9223372036854775807})
+	if err != nil {
+		fail(name, err)
+		return
+	}
+	texts, err := queries.EncodeTextList(ctx, pool, []string{`a"b`, `c\d`, "e,f", "{g}", "NULL", "", " h "})
+	if err != nil {
+		fail(name, err)
+		return
+	}
+	uuids, err := queries.EncodeUuidList(ctx, pool, []uuid.UUID{
+		uuid.MustParse("11111111-1111-1111-1111-111111111111"),
+		uuid.MustParse("22222222-2222-2222-2222-222222222222"),
+	})
+	if err != nil {
+		fail(name, err)
+		return
+	}
+	encodedStatuses, err := queries.EncodeStatusList(ctx, pool, statuses)
+	if err != nil {
+		fail(name, err)
+		return
+	}
+	for _, check := range []struct {
+		got  *string
+		want string
+	}{
+		{bigints.Encoded, "[1, -2, 9223372036854775807]"},
+		{texts.Encoded, `["a\"b", "c\\d", "e,f", "{g}", "NULL", "", " h "]`},
+		{uuids.Encoded, `["11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"]`},
+		{encodedStatuses.Encoded, `["active", "banned"]`},
+	} {
+		if !assertf(name, check.got != nil && *check.got == check.want, "want %s, got %v", check.want, check.got) {
+			return
+		}
+	}
+	active, one := queries.UserStatusActive, int64(1)
+	nullableStatuses, err := queries.EncodeNullableStatusList(ctx, pool, []*queries.UserStatus{&active, nil})
+	if err != nil {
+		fail(name, err)
+		return
+	}
+	nullableBigints, err := queries.EncodeNullableBigintList(ctx, pool, []*int64{&one, nil})
+	if err != nil {
+		fail(name, err)
+		return
+	}
+	if !assertf(name, nullableStatuses.Encoded != nil && *nullableStatuses.Encoded == `["active", null]` &&
+		nullableBigints.Encoded != nil && *nullableBigints.Encoded == "[1, null]", "NULL elements were lost") {
+		return
+	}
 	pass(name)
 }
 
@@ -1100,4 +1193,8 @@ func testDeleteUser(ctx context.Context, db *sql.DB) {
 	}
 	pass(name)
 }
+{%- endif %}
+{%- if runtime_checks %}
+
+{% include "runtime_checks.go.jinja" %}
 {%- endif %}

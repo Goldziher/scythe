@@ -1,4 +1,4 @@
-// scythe:provenance v=0.22.2 backend=java-jdbc engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:861cdfc5df3ece62 options=opt1:cbf29ce484222325
+// scythe:provenance v=0.22.2 backend=java-jdbc engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:9ff53cc56b9a2723 options=opt1:cbf29ce484222325
 package generated;
 
 import java.math.BigDecimal;
@@ -27,6 +27,226 @@ public enum UserStatus {
             }
         }
         throw new IllegalArgumentException("Unknown UserStatus value: " + value);
+    }
+}
+
+private static <T> String toPgArray(
+        java.util.List<T> values, java.util.function.Function<? super T, ?> text) {
+    if (values == null) {
+        return null;
+    }
+    var literal = new StringBuilder("{");
+    for (T value : values) {
+        if (literal.length() > 1) {
+            literal.append(',');
+        }
+        if (value == null) {
+            literal.append("NULL");
+        } else {
+            var element = String.valueOf(text.apply(value));
+            literal.append('"').append(element.replace("\\", "\\\\").replace("\"", "\\\"")).append('"');
+        }
+    }
+    return literal.append('}').toString();
+}
+
+public record ListUserIdsByIdsRow(
+    int id
+) {
+    public static ListUserIdsByIdsRow fromResultSet(ResultSet rs) throws SQLException {
+        return new ListUserIdsByIdsRow(
+            rs.getInt("id")
+        );
+    }
+}
+
+public static List<ListUserIdsByIdsRow> listUserIdsByIds(Connection conn, @Nonnull List<Integer> ids) throws SQLException {
+    try (var ps = conn.prepareStatement("SELECT id FROM users WHERE id = ANY(?) ORDER BY id")) {
+        ps.setObject(1, toPgArray(ids, v -> v), java.sql.Types.OTHER);
+        try (ResultSet rs = ps.executeQuery()) {
+            List<ListUserIdsByIdsRow> result = new ArrayList<>();
+            while (rs.next()) {
+                result.add(ListUserIdsByIdsRow.fromResultSet(rs));
+            }
+            return result;
+        }
+    }
+}
+
+public record ListUserIdsByStatusesRow(
+    int id
+) {
+    public static ListUserIdsByStatusesRow fromResultSet(ResultSet rs) throws SQLException {
+        return new ListUserIdsByStatusesRow(
+            rs.getInt("id")
+        );
+    }
+}
+
+public static List<ListUserIdsByStatusesRow> listUserIdsByStatuses(Connection conn, @Nonnull List<UserStatus> statuses) throws SQLException {
+    try (var ps = conn.prepareStatement("SELECT id FROM users WHERE status = ANY(?) ORDER BY id")) {
+        ps.setObject(1, toPgArray(statuses, v -> v.getValue()), java.sql.Types.OTHER);
+        try (ResultSet rs = ps.executeQuery()) {
+            List<ListUserIdsByStatusesRow> result = new ArrayList<>();
+            while (rs.next()) {
+                result.add(ListUserIdsByStatusesRow.fromResultSet(rs));
+            }
+            return result;
+        }
+    }
+}
+
+public record EncodeBigintListRow(
+    @Nullable String encoded
+) {
+    public static EncodeBigintListRow fromResultSet(ResultSet rs) throws SQLException {
+        return new EncodeBigintListRow(
+            rs.getString("encoded")
+        );
+    }
+}
+
+public static EncodeBigintListRow encodeBigintList(Connection conn, @Nonnull List<Long> p1) throws SQLException {
+    try (var ps = conn.prepareStatement("SELECT to_jsonb(?::bigint[])::text AS encoded")) {
+        ps.setObject(1, toPgArray(p1, v -> v), java.sql.Types.OTHER);
+        try (ResultSet rs = ps.executeQuery()) {
+            if (rs.next()) {
+                return EncodeBigintListRow.fromResultSet(rs);
+            }
+            throw new java.util.NoSuchElementException("encodeBigintList: no rows returned");
+        }
+    }
+}
+
+public record EncodeTextListRow(
+    @Nullable String encoded
+) {
+    public static EncodeTextListRow fromResultSet(ResultSet rs) throws SQLException {
+        return new EncodeTextListRow(
+            rs.getString("encoded")
+        );
+    }
+}
+
+public static EncodeTextListRow encodeTextList(Connection conn, @Nonnull List<String> p1) throws SQLException {
+    try (var ps = conn.prepareStatement("SELECT to_jsonb(?::text[])::text AS encoded")) {
+        ps.setObject(1, toPgArray(p1, v -> v), java.sql.Types.OTHER);
+        try (ResultSet rs = ps.executeQuery()) {
+            if (rs.next()) {
+                return EncodeTextListRow.fromResultSet(rs);
+            }
+            throw new java.util.NoSuchElementException("encodeTextList: no rows returned");
+        }
+    }
+}
+
+public record EncodeUuidListRow(
+    @Nullable String encoded
+) {
+    public static EncodeUuidListRow fromResultSet(ResultSet rs) throws SQLException {
+        return new EncodeUuidListRow(
+            rs.getString("encoded")
+        );
+    }
+}
+
+public static EncodeUuidListRow encodeUuidList(Connection conn, @Nonnull List<java.util.UUID> p1) throws SQLException {
+    try (var ps = conn.prepareStatement("SELECT to_jsonb(?::uuid[])::text AS encoded")) {
+        ps.setObject(1, toPgArray(p1, v -> v), java.sql.Types.OTHER);
+        try (ResultSet rs = ps.executeQuery()) {
+            if (rs.next()) {
+                return EncodeUuidListRow.fromResultSet(rs);
+            }
+            throw new java.util.NoSuchElementException("encodeUuidList: no rows returned");
+        }
+    }
+}
+
+public record EncodeStatusListRow(
+    @Nullable String encoded
+) {
+    public static EncodeStatusListRow fromResultSet(ResultSet rs) throws SQLException {
+        return new EncodeStatusListRow(
+            rs.getString("encoded")
+        );
+    }
+}
+
+public static EncodeStatusListRow encodeStatusList(Connection conn, @Nonnull List<UserStatus> p1) throws SQLException {
+    try (var ps = conn.prepareStatement("SELECT to_jsonb(?::user_status[])::text AS encoded")) {
+        ps.setObject(1, toPgArray(p1, v -> v.getValue()), java.sql.Types.OTHER);
+        try (ResultSet rs = ps.executeQuery()) {
+            if (rs.next()) {
+                return EncodeStatusListRow.fromResultSet(rs);
+            }
+            throw new java.util.NoSuchElementException("encodeStatusList: no rows returned");
+        }
+    }
+}
+
+public record EncodeNullableBigintListRow(
+    @Nullable String encoded
+) {
+    public static EncodeNullableBigintListRow fromResultSet(ResultSet rs) throws SQLException {
+        return new EncodeNullableBigintListRow(
+            rs.getString("encoded")
+        );
+    }
+}
+
+public static EncodeNullableBigintListRow encodeNullableBigintList(Connection conn, @Nonnull List<Long> p1) throws SQLException {
+    try (var ps = conn.prepareStatement("SELECT to_jsonb(?::bigint[])::text AS encoded")) {
+        ps.setObject(1, toPgArray(p1, v -> v), java.sql.Types.OTHER);
+        try (ResultSet rs = ps.executeQuery()) {
+            if (rs.next()) {
+                return EncodeNullableBigintListRow.fromResultSet(rs);
+            }
+            throw new java.util.NoSuchElementException("encodeNullableBigintList: no rows returned");
+        }
+    }
+}
+
+public record EncodeNullableTextListRow(
+    @Nullable String encoded
+) {
+    public static EncodeNullableTextListRow fromResultSet(ResultSet rs) throws SQLException {
+        return new EncodeNullableTextListRow(
+            rs.getString("encoded")
+        );
+    }
+}
+
+public static EncodeNullableTextListRow encodeNullableTextList(Connection conn, @Nonnull List<String> p1) throws SQLException {
+    try (var ps = conn.prepareStatement("SELECT to_jsonb(?::text[])::text AS encoded")) {
+        ps.setObject(1, toPgArray(p1, v -> v), java.sql.Types.OTHER);
+        try (ResultSet rs = ps.executeQuery()) {
+            if (rs.next()) {
+                return EncodeNullableTextListRow.fromResultSet(rs);
+            }
+            throw new java.util.NoSuchElementException("encodeNullableTextList: no rows returned");
+        }
+    }
+}
+
+public record EncodeNullableStatusListRow(
+    @Nullable String encoded
+) {
+    public static EncodeNullableStatusListRow fromResultSet(ResultSet rs) throws SQLException {
+        return new EncodeNullableStatusListRow(
+            rs.getString("encoded")
+        );
+    }
+}
+
+public static EncodeNullableStatusListRow encodeNullableStatusList(Connection conn, @Nonnull List<UserStatus> p1) throws SQLException {
+    try (var ps = conn.prepareStatement("SELECT to_jsonb(?::user_status[])::text AS encoded")) {
+        ps.setObject(1, toPgArray(p1, v -> v.getValue()), java.sql.Types.OTHER);
+        try (ResultSet rs = ps.executeQuery()) {
+            if (rs.next()) {
+                return EncodeNullableStatusListRow.fromResultSet(rs);
+            }
+            throw new java.util.NoSuchElementException("encodeNullableStatusList: no rows returned");
+        }
     }
 }
 

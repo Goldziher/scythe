@@ -740,7 +740,7 @@ pub(crate) fn unwrap_containers(neutral: &str) -> &str {
 /// Matches the `prefix + sql_name` neutral type after [`unwrap_containers`],
 /// the same rule `generate_enum_defs_via_backend` uses, so "reachable from
 /// columns" means the same thing in both places.
-fn type_referenced_by_columns(analyzed: &AnalyzedQuery, prefix: &str, sql_name: &str) -> bool {
+pub fn type_referenced_by_columns(analyzed: &AnalyzedQuery, prefix: &str, sql_name: &str) -> bool {
     let neutral = format!("{prefix}{sql_name}");
     analyzed
         .columns

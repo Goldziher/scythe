@@ -376,13 +376,20 @@ fn analyze_single(catalog: &Catalog, query: &Query, options: &AnalyzeOptions) ->
                 .or(p.neutral_type.as_ref())
                 .cloned()
                 .unwrap_or_else(|| "unknown".to_string());
+            let sql_type = analyzer.param_sql_types.get(&p.position).cloned().or_else(|| {
+                let inner = unwrap_neutral_containers(&neutral_type);
+                let name = inner
+                    .strip_prefix("enum::")
+                    .or_else(|| inner.strip_prefix("composite::"))?;
+                catalog.quoted_type_name(name)
+            });
             AnalyzedParam {
                 name,
                 neutral_type,
                 nullable: p.nullable,
                 position: p.position,
                 source_relation: p.source_relation.clone(),
-                sql_type: analyzer.param_sql_types.get(&p.position).cloned(),
+                sql_type,
             }
         })
         .collect();
@@ -478,7 +485,7 @@ fn analyze_single(catalog: &Catalog, query: &Query, options: &AnalyzeOptions) ->
         .map(|c| c.neutral_type.as_str())
         .chain(params.iter().map(|p| p.neutral_type.as_str()))
         .chain(nested_field_types.iter().copied())
-        .filter_map(|nt| nt.strip_prefix("composite::"))
+        .filter_map(|nt| unwrap_neutral_containers(nt).strip_prefix("composite::"))
         .filter(|name| seen_composites.insert((*name).to_string()))
         .map(str::to_string)
         .collect();
@@ -510,7 +517,7 @@ fn analyze_single(catalog: &Catalog, query: &Query, options: &AnalyzeOptions) ->
             .collect();
         for field in &fields {
             composite_field_types.push(field.neutral_type.clone());
-            if let Some(nested_name) = field.neutral_type.strip_prefix("composite::")
+            if let Some(nested_name) = unwrap_neutral_containers(&field.neutral_type).strip_prefix("composite::")
                 && seen_composites.insert(nested_name.to_string())
             {
                 composite_worklist.push_back(nested_name.to_string());

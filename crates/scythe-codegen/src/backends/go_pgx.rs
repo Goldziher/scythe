@@ -6,13 +6,14 @@ use scythe_backend::naming::{
 };
 use scythe_backend::types::resolve_type;
 
-use scythe_core::analyzer::{AnalyzedQuery, CompositeFieldInfo, CompositeInfo, EnumInfo};
+use scythe_core::analyzer::{AnalyzedParam, AnalyzedQuery, CompositeFieldInfo, CompositeInfo, EnumInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
 
 use crate::GeneratedCode;
 use crate::backend_trait::{CodegenBackend, ResolvedColumn, ResolvedParam};
 use crate::backends::go_common::go_file_header;
+use crate::backends::list_params;
 
 const DEFAULT_MANIFEST_TOML: &str = include_str!("../../manifests/go-pgx.toml");
 const DEFAULT_MANIFEST_REDSHIFT: &str = include_str!("../../manifests/go-pgx.redshift.toml");
@@ -121,7 +122,30 @@ func encodeCompositeFieldPtr[T any](value *T) string {
 	return encodeCompositeField(*value)
 }"#;
 
+/// The statement, with the casts pgx needs: it sends an enum or composite, and
+/// a list of them, as text.
+fn go_pgx_sql(sql: &str, analyzed_params: &[AnalyzedParam], params: &[ResolvedParam]) -> String {
+    super::rewrite_pg_casted_placeholders(sql, |position| {
+        let placeholder = format!("${position}");
+        let param = super::resolved_param_for_position(analyzed_params, params, position);
+        let name = |key| super::cast_type_name(analyzed_params, position, key);
+        let list_element = list_params::enum_element(&param.neutral_type)
+            .or_else(|| list_params::composite_element(&param.neutral_type));
+        if let Some(element) = list_element {
+            format!("{placeholder}{}", list_params::text_array_cast(name(element)))
+        } else if let Some(composite) = param.neutral_type.strip_prefix("composite::") {
+            format!("{placeholder}::text::{}", name(composite))
+        } else {
+            placeholder
+        }
+    })
+    .0
+}
+
 fn go_pgx_param_expr(param: &ResolvedParam, raw: &str) -> String {
+    if list_params::composite_element(&param.neutral_type).is_some() {
+        return go_pgx_composite_list_expr(param, raw);
+    }
     if !param.neutral_type.starts_with("composite::") {
         return raw.to_string();
     }
@@ -130,6 +154,24 @@ fn go_pgx_param_expr(param: &ResolvedParam, raw: &str) -> String {
     } else {
         format!("{raw}.ToPgText()")
     }
+}
+
+/// The text of each element of a composite list: pgx has no codec for the
+/// generated struct. A nullable list is a pointer to a slice.
+fn go_pgx_composite_list_expr(param: &ResolvedParam, raw: &str) -> String {
+    let (element_type, set) = if list_params::elements_nullable(&param.neutral_type) {
+        ("*string", "if v != nil { text := v.ToPgText(); texts[i] = &text }")
+    } else {
+        ("string", "texts[i] = v.ToPgText()")
+    };
+    let (guard, list) = if param.full_type.starts_with('*') {
+        (format!("if {raw} == nil {{ return nil }}; "), format!("*{raw}"))
+    } else {
+        (String::new(), raw.to_string())
+    };
+    format!(
+        "func() []{element_type} {{ {guard}texts := make([]{element_type}, len({list})); for i, v := range {list} {{ {set} }}; return texts }}()"
+    )
 }
 
 /// Whether one composite field's neutral type is one this backend knows how to parse back out of
@@ -667,23 +709,9 @@ impl CodegenBackend for GoPgxBackend {
         params: &[ResolvedParam],
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let cleaned_sql = super::clean_sql_oneline_with_optional_dialect(
-            &analyzed.sql,
-            self.sql_dialect(),
-            &analyzed.optional_params,
-            &analyzed.params,
-        )?;
-        let (rewritten_sql, _) =
-            super::rewrite_placeholders_indexed(&cleaned_sql, scythe_core::SqlDialect::PostgreSQL, |position| {
-                let placeholder = format!("${position}");
-                let param = super::resolved_param_for_position(&analyzed.params, params, position);
-                param
-                    .neutral_type
-                    .strip_prefix("composite::")
-                    .map_or(placeholder.clone(), |sql_type| {
-                        format!("{placeholder}::text::{sql_type}")
-                    })
-            });
+        let cleaned_sql =
+            super::clean_sql_oneline_with_optional_pg(&analyzed.sql, &analyzed.optional_params, &analyzed.params)?;
+        let rewritten_sql = go_pgx_sql(&cleaned_sql, &analyzed.params, params);
         let sql = crate::sql_literal::escape_go_interpreted_string(&rewritten_sql);
 
         let param_list = params
@@ -972,23 +1000,9 @@ impl CodegenBackend for GoPgxBackend {
         let key_column = request.key_column;
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let cleaned_sql = super::clean_sql_oneline_with_optional_dialect(
-            &analyzed.sql,
-            self.sql_dialect(),
-            &analyzed.optional_params,
-            &analyzed.params,
-        )?;
-        let (rewritten_sql, _) =
-            super::rewrite_placeholders_indexed(&cleaned_sql, scythe_core::SqlDialect::PostgreSQL, |position| {
-                let placeholder = format!("${position}");
-                let param = super::resolved_param_for_position(&analyzed.params, params, position);
-                param
-                    .neutral_type
-                    .strip_prefix("composite::")
-                    .map_or(placeholder.clone(), |sql_type| {
-                        format!("{placeholder}::text::{sql_type}")
-                    })
-            });
+        let cleaned_sql =
+            super::clean_sql_oneline_with_optional_pg(&analyzed.sql, &analyzed.optional_params, &analyzed.params)?;
+        let rewritten_sql = go_pgx_sql(&cleaned_sql, &analyzed.params, params);
         let sql = crate::sql_literal::escape_go_interpreted_string(&rewritten_sql);
 
         let param_list = params
@@ -1087,6 +1101,7 @@ impl CodegenBackend for GoPgxBackend {
         let _ = writeln!(out, "const (");
         for value in &enum_info.values {
             let variant = enum_variant_name(value, &self.manifest.naming);
+            let value = crate::sql_literal::escape_go_interpreted_string(value);
             let _ = writeln!(out, "\t{}{} {} = \"{}\"", type_name, variant, type_name, value);
         }
         let _ = write!(out, ")");

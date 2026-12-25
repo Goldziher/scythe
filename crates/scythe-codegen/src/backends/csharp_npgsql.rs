@@ -10,9 +10,83 @@ use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
 
 use crate::backend_trait::{CodegenBackend, GroupedQueryFn, ResolvedColumn, ResolvedParam};
+use crate::backends::list_params;
 
 const DEFAULT_MANIFEST_TOML: &str = include_str!("../../manifests/csharp-npgsql.toml");
 const DEFAULT_MANIFEST_REDSHIFT: &str = include_str!("../../manifests/csharp-npgsql.redshift.toml");
+
+/// The `text[]` value bound for a list of enums or composites, read from
+/// `receiver`; the statement casts it to the array type. `None` for any other
+/// parameter.
+fn list_texts(param: &ResolvedParam, receiver: &str) -> Option<String> {
+    let text = if list_params::enum_element(&param.neutral_type).is_some() {
+        "ToDbValue"
+    } else {
+        list_params::composite_element(&param.neutral_type)?;
+        "ToPgText"
+    };
+    let call = if param.nullable { "?." } else { "." };
+    let element = if list_params::elements_nullable(&param.neutral_type) {
+        "v?"
+    } else {
+        "v"
+    };
+    Some(format!("{receiver}{call}Select(v => {element}.{text}()){call}ToList()"))
+}
+
+/// The statement that binds `param`, read from `receiver`, to `@p{index}`.
+///
+/// Npgsql takes the type from the value, so a `null` is bound as
+/// `NpgsqlDbType.Unknown`, and the server infers it. A JSON string would be
+/// typed `text`, which has no assignment to `json` or `jsonb`.
+fn bind_parameter(index: usize, param: &ResolvedParam, receiver: &str) -> String {
+    let value = if let Some(texts) = list_texts(param, receiver) {
+        texts
+    } else if param.neutral_type.starts_with("enum::") || param.neutral_type.starts_with("composite::") {
+        let text = if param.neutral_type.starts_with("enum::") {
+            "ToDbValue"
+        } else {
+            "ToPgText"
+        };
+        let call = if param.nullable { "?." } else { "." };
+        format!("{receiver}{call}{text}()")
+    } else {
+        receiver.to_string()
+    };
+    let nullable_value = format!("(object?){value} ?? DBNull.Value");
+    let db_type = if param.neutral_type == "json" {
+        Some("NpgsqlTypes.NpgsqlDbType.Unknown")
+    } else if list_params::element_type(&param.neutral_type) == Some("json") {
+        Some("NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Jsonb")
+    } else {
+        None
+    };
+    if let Some(db_type) = db_type {
+        let value = if param.nullable { nullable_value } else { value };
+        format!("cmd.Parameters.Add(new NpgsqlParameter(\"p{index}\", {db_type}) {{ Value = {value} }});")
+    } else if param.nullable {
+        format!(
+            "cmd.Parameters.Add((object?){value} is {{ }} bound{index} ? new NpgsqlParameter(\"p{index}\", bound{index}) : new NpgsqlParameter(\"p{index}\", NpgsqlTypes.NpgsqlDbType.Unknown) {{ Value = DBNull.Value }});"
+        )
+    } else {
+        format!("cmd.Parameters.AddWithValue(\"p{index}\", {value});")
+    }
+}
+
+/// The statement, with `@pN` placeholders and the casts for the values Npgsql
+/// sends as text.
+fn npgsql_sql(analyzed: &AnalyzedQuery, params: &[ResolvedParam]) -> Result<String, ScytheError> {
+    let cleaned =
+        super::clean_sql_oneline_with_optional_pg(&analyzed.sql, &analyzed.optional_params, &analyzed.params)?;
+    let (sql, _) = super::rewrite_pg_typed_placeholders(&cleaned, &analyzed.params, params, true, |position| {
+        let param = super::resolved_param_for_position(&analyzed.params, params, position);
+        let cast = list_params::composite_element(&param.neutral_type).map(|composite| {
+            list_params::text_array_cast(super::cast_type_name(&analyzed.params, position, composite))
+        });
+        format!("@p{position}{}", cast.unwrap_or_default())
+    });
+    Ok(crate::sql_literal::escape_csharp_verbatim_string(&sql))
+}
 
 pub struct CsharpNpgsqlBackend {
     manifest: BackendManifest,
@@ -341,6 +415,7 @@ impl CodegenBackend for CsharpNpgsqlBackend {
                 );
                 for value in &enum_info.values {
                     let variant = enum_variant_name(value, &self.manifest.naming);
+                    let value = crate::sql_literal::escape_java_string(value);
                     let _ = writeln!(out, "        {}.{} => \"{}\",", qualified_type, variant, value);
                 }
                 let _ = writeln!(
@@ -381,19 +456,7 @@ impl CodegenBackend for CsharpNpgsqlBackend {
         params: &[ResolvedParam],
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let (sql, _) = super::rewrite_pg_typed_placeholders(
-            &super::clean_sql_oneline_with_optional_dialect(
-                &analyzed.sql,
-                self.sql_dialect(),
-                &analyzed.optional_params,
-                &analyzed.params,
-            )?,
-            &analyzed.params,
-            params,
-            true,
-            |n| format!("@p{n}"),
-        );
-        let sql = crate::sql_literal::escape_csharp_verbatim_string(&sql);
+        let sql = npgsql_sql(analyzed, params)?;
         let mut out = String::new();
 
         let param_list = params
@@ -446,28 +509,12 @@ impl CodegenBackend for CsharpNpgsqlBackend {
                 sql
             );
             for (i, p) in params.iter().enumerate() {
-                let value_expr = if params.len() > 1 {
-                    let field = to_pascal_case(&p.field_name);
-                    if p.neutral_type.starts_with("enum::") {
-                        format!("item.{}.ToDbValue()", field)
-                    } else if p.neutral_type.starts_with("composite::") {
-                        format!("(object?)item.{}?.ToPgText() ?? DBNull.Value", field)
-                    } else {
-                        format!("item.{}", field)
-                    }
-                } else if p.neutral_type.starts_with("enum::") {
-                    "item.ToDbValue()".to_string()
-                } else if p.neutral_type.starts_with("composite::") {
-                    "(object?)item?.ToPgText() ?? DBNull.Value".to_string()
+                let receiver = if params.len() > 1 {
+                    format!("item.{}", to_pascal_case(&p.field_name))
                 } else {
                     "item".to_string()
                 };
-                let _ = writeln!(
-                    out,
-                    "            cmd.Parameters.AddWithValue(\"p{}\", {});",
-                    i + 1,
-                    value_expr
-                );
+                let _ = writeln!(out, "            {}", bind_parameter(i + 1, p, &receiver));
             }
             let _ = writeln!(out, "            await cmd.ExecuteNonQueryAsync();");
             let _ = writeln!(out, "        }}");
@@ -507,14 +554,7 @@ impl CodegenBackend for CsharpNpgsqlBackend {
 
         let _ = writeln!(out, "    await using var cmd = new NpgsqlCommand(@\"{}\", conn);", sql);
         for (i, p) in params.iter().enumerate() {
-            let value_expr = if p.neutral_type.starts_with("enum::") {
-                format!("{}.ToDbValue()", p.field_name)
-            } else if p.neutral_type.starts_with("composite::") {
-                format!("(object?){}?.ToPgText() ?? DBNull.Value", p.field_name)
-            } else {
-                p.field_name.clone()
-            };
-            let _ = writeln!(out, "    cmd.Parameters.AddWithValue(\"p{}\", {});", i + 1, value_expr);
+            let _ = writeln!(out, "    {}", bind_parameter(i + 1, p, &p.field_name));
         }
 
         if let Some(list) = unknown_result_type_list(columns) {
@@ -619,19 +659,7 @@ impl CodegenBackend for CsharpNpgsqlBackend {
         let key_column = request.key_column;
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let (sql, _) = super::rewrite_pg_typed_placeholders(
-            &super::clean_sql_oneline_with_optional_dialect(
-                &analyzed.sql,
-                self.sql_dialect(),
-                &analyzed.optional_params,
-                &analyzed.params,
-            )?,
-            &analyzed.params,
-            params,
-            true,
-            |n| format!("@p{n}"),
-        );
-        let sql = crate::sql_literal::escape_csharp_verbatim_string(&sql);
+        let sql = npgsql_sql(analyzed, params)?;
 
         let mut out = String::new();
 
@@ -655,14 +683,7 @@ impl CodegenBackend for CsharpNpgsqlBackend {
         );
         let _ = writeln!(out, "    await using var cmd = new NpgsqlCommand(@\"{sql}\", conn);");
         for (i, p) in params.iter().enumerate() {
-            let value_expr = if p.neutral_type.starts_with("enum::") {
-                format!("{}.ToDbValue()", p.field_name)
-            } else if p.neutral_type.starts_with("composite::") {
-                format!("(object?){}?.ToPgText() ?? DBNull.Value", p.field_name)
-            } else {
-                p.field_name.clone()
-            };
-            let _ = writeln!(out, "    cmd.Parameters.AddWithValue(\"p{}\", {});", i + 1, value_expr);
+            let _ = writeln!(out, "    {}", bind_parameter(i + 1, p, &p.field_name));
         }
         if let Some(list) = unknown_result_type_list(all_columns) {
             let _ = writeln!(out, "    cmd.UnknownResultTypeList = {list};");

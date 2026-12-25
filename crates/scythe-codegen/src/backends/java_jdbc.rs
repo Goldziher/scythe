@@ -12,9 +12,11 @@ use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, EnumInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
 
+use crate::NestedStructDef;
 use crate::backend_options::reject_unknown_options;
 use crate::backend_trait::{CodegenBackend, GroupedQueryFn, ResolvedColumn, ResolvedParam};
 use crate::backends::jvm_common::{self, box_primitive, is_java_primitive, java_array_element_type};
+use crate::backends::list_params;
 
 /// The Java collection type array parameters are declared with.
 const PARAM_LIST_TYPE: &str = "List";
@@ -174,16 +176,44 @@ fn ps_bind_param(param: &ResolvedParam, index: usize, engine: &str) -> String {
     ps_bind_param_for(param, index, engine, &param.field_name)
 }
 
+/// Whether `engine` binds a list as the text of a PostgreSQL array.
+fn binds_pg_arrays(engine: &str) -> bool {
+    matches!(engine, "postgresql" | "postgres" | "pg")
+}
+
+/// The function `toPgArray` applies to each element of a list to get its text.
+fn pg_array_element_text(element: &str) -> &'static str {
+    if element.starts_with("enum::") {
+        "v -> v.getValue()"
+    } else if element.starts_with("composite::") {
+        "v -> v.toPgText()"
+    } else if element == "bytes" {
+        r#"v -> "\\x" + java.util.HexFormat.of().formatHex(v)"#
+    } else {
+        "v -> v"
+    }
+}
+
 fn ps_bind_param_for(param: &ResolvedParam, index: usize, engine: &str, receiver: &str) -> String {
-    if param.neutral_type.starts_with("enum::") {
-        if engine == "postgresql" {
-            format!(
-                "ps.setObject({}, {}.getValue(), java.sql.Types.OTHER);",
-                index + 1,
-                receiver
-            )
+    if binds_pg_arrays(engine)
+        && let Some(element) = list_params::element_type(&param.neutral_type)
+    {
+        format!(
+            "ps.setObject({}, toPgArray({}, {}), java.sql.Types.OTHER);",
+            index + 1,
+            receiver,
+            pg_array_element_text(element)
+        )
+    } else if param.neutral_type.starts_with("enum::") {
+        let value = if param.nullable {
+            format!("{receiver} == null ? null : {receiver}.getValue()")
         } else {
-            format!("ps.setString({}, {}.getValue());", index + 1, receiver)
+            format!("{receiver}.getValue()")
+        };
+        if engine == "postgresql" {
+            format!("ps.setObject({}, {value}, java.sql.Types.OTHER);", index + 1)
+        } else {
+            format!("ps.setString({}, {value});", index + 1)
         }
     } else if param.neutral_type.starts_with("composite::") && engine == "postgresql" {
         format!(
@@ -574,6 +604,22 @@ impl CodegenBackend for JavaJdbcBackend {
         Ok(())
     }
 
+    fn generate_support_defs(
+        &self,
+        _analyzed: &AnalyzedQuery,
+        _columns: &[ResolvedColumn],
+        params: &[ResolvedParam],
+    ) -> Result<Vec<NestedStructDef>, ScytheError> {
+        if !binds_pg_arrays(&self.engine) {
+            return Ok(Vec::new());
+        }
+        Ok(list_params::support_def(
+            params,
+            "toPgArray",
+            list_params::JAVA_PG_ARRAY_HELPER,
+        ))
+    }
+
     fn supported_engines(&self) -> &[&str] {
         &[
             "postgresql",
@@ -929,6 +975,7 @@ impl CodegenBackend for JavaJdbcBackend {
         let _ = writeln!(out, "public enum {} {{", type_name);
         for (i, value) in enum_info.values.iter().enumerate() {
             let variant = enum_variant_name(value, &self.manifest.naming);
+            let value = crate::sql_literal::escape_java_string(value);
             let sep = if i + 1 < enum_info.values.len() { "," } else { ";" };
             let _ = writeln!(out, "    {}(\"{}\"){}", variant, value, sep);
         }

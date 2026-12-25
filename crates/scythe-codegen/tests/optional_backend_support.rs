@@ -73,7 +73,7 @@ const NUMBERED: &[NumberedBackend] = &[
     NumberedBackend {
         backend: "go-pgx",
         engine: "postgresql",
-        sql: "WHERE ($1 IS NULL OR status = $1)",
+        sql: "WHERE ($1::text IS NULL OR status = $1)",
         bind: "status = $1)\", Status)",
     },
     NumberedBackend {

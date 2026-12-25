@@ -50,6 +50,9 @@ pub struct Catalog {
     tables: AHashMap<String, Table>,
     enums: AHashMap<String, EnumType>,
     composites: AHashMap<String, CompositeType>,
+    /// The quoted name of each enum or composite whose DDL spelling an unquoted
+    /// identifier cannot reach, keyed like `enums` and `composites`.
+    type_spellings: AHashMap<String, String>,
     functions: AHashMap<String, Vec<Function>>,
     /// Domain name -> resolved base type (lowercase)
     domains: AHashMap<String, DomainDef>,
@@ -415,6 +418,7 @@ impl Catalog {
             tables: AHashMap::new(),
             enums: AHashMap::new(),
             composites: AHashMap::new(),
+            type_spellings: AHashMap::new(),
             functions: AHashMap::new(),
             domains: AHashMap::new(),
             dialect: *dialect,
@@ -570,6 +574,16 @@ impl Catalog {
         if let Some(table) = get_ddl_mut(&mut self.tables, table_key, scope) {
             table.primary_key_unproven = true;
         }
+    }
+
+    /// `name` as SQL has to spell it, when the enum or composite behind it was
+    /// declared with a quoted name that case folding would lose.
+    pub(crate) fn quoted_type_name(&self, name: &str) -> Option<String> {
+        let quoted = lookup_qualified(&self.type_spellings, name, self.scope())?;
+        Some(match name.rsplit_once('.') {
+            Some((schema, _)) => format!("{schema}.{quoted}"),
+            None => quoted.clone(),
+        })
     }
 
     pub fn get_enum(&self, name: &str) -> Option<&EnumType> {
@@ -1906,6 +1920,20 @@ impl Catalog {
         dialect: &SqlDialect,
     ) -> Result<(), ScytheError> {
         let type_key = self.creation_key(&name)?;
+
+        let spelled = name.0.last().and_then(|part| part.as_ident()).filter(|ident| {
+            let folds = |ch: char| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_';
+            ident.quote_style.is_some() && !ident.value.chars().all(folds)
+        });
+        match spelled {
+            Some(ident) => {
+                let quoted = format!("\"{}\"", ident.value.replace('"', "\"\""));
+                self.type_spellings.insert(type_key.clone(), quoted);
+            }
+            None => {
+                self.type_spellings.remove(&type_key);
+            }
+        }
 
         match repr {
             UserDefinedTypeRepresentation::Enum { labels } => {

@@ -12,9 +12,12 @@ use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, EnumInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
 
+use crate::GeneratedCode;
+use crate::NestedStructDef;
 use crate::backend_options::reject_unknown_options;
 use crate::backend_trait::{CodegenBackend, GroupedQueryFn, ResolvedColumn, ResolvedParam};
 use crate::backends::jvm_common;
+use crate::backends::list_params;
 
 const DEFAULT_MANIFEST_PG: &str = include_str!("../../manifests/kotlin-exposed.toml");
 
@@ -348,6 +351,14 @@ fn write_exposed_nullable_preamble(
 }
 
 /// Get the Exposed column type class for use in `exec()` parameter binding.
+fn exposed_param_column_type(param: &ResolvedParam) -> &str {
+    if list_params::element_type(&param.neutral_type).is_some() {
+        "PgArrayColumnType"
+    } else {
+        exposed_column_type_class(&param.lang_type)
+    }
+}
+
 fn exposed_column_type_class(kotlin_type: &str) -> &str {
     match kotlin_type {
         "Boolean" => "BooleanColumnType()",
@@ -384,7 +395,12 @@ fn exposed_bind_value(param: &ResolvedParam) -> String {
 }
 
 fn exposed_bind_value_for(param: &ResolvedParam, receiver: &str) -> String {
-    if param.neutral_type.starts_with("enum::") {
+    if let Some(element) = list_params::element_type(&param.neutral_type) {
+        format!(
+            "toPgArray({receiver}) {}",
+            jvm_common::kotlin_pg_array_element_text(element)
+        )
+    } else if param.neutral_type.starts_with("enum::") {
         format!("{receiver}?.value")
     } else if param.neutral_type.starts_with("composite::") {
         format!("{receiver}?.toPgText()")
@@ -413,6 +429,21 @@ impl CodegenBackend for KotlinExposedBackend {
             super::apply_field_case_option(&mut self.manifest.naming, "kotlin-exposed", value)?;
         }
         Ok(())
+    }
+
+    fn generate_support_defs(
+        &self,
+        _analyzed: &AnalyzedQuery,
+        _columns: &[ResolvedColumn],
+        params: &[ResolvedParam],
+    ) -> Result<Vec<NestedStructDef>, ScytheError> {
+        let mut defs = list_params::support_def(params, "toPgArray", list_params::KOTLIN_PG_ARRAY_HELPER);
+        defs.extend(list_params::support_def(
+            params,
+            "PgArrayColumnType",
+            list_params::EXPOSED_PG_ARRAY_COLUMN_TYPE,
+        ));
+        Ok(defs)
     }
 
     fn supported_engines(&self) -> &[&str] {
@@ -448,6 +479,23 @@ impl CodegenBackend for KotlinExposedBackend {
          import org.jetbrains.exposed.v1.core.statements.StatementType\n\
          import org.jetbrains.exposed.v1.jdbc.transactions.transaction\n"
             .to_string()
+    }
+
+    fn file_header_for_results(&self, generated: &[GeneratedCode]) -> String {
+        let binds_arrays = generated
+            .iter()
+            .flat_map(|code| &code.support_defs)
+            .any(|def| def.name == "PgArrayColumnType");
+        if !binds_arrays {
+            return self.file_header();
+        }
+        format!(
+            "{}{}",
+            self.file_header(),
+            "import org.jetbrains.exposed.v1.core.ColumnType\n\
+             import org.jetbrains.exposed.v1.core.statements.api.PreparedStatementApi\n\
+             import org.jetbrains.exposed.v1.jdbc.statements.jdbc.JdbcPreparedStatementImpl\n"
+        )
     }
 
     fn generate_struct_decl(
@@ -549,11 +597,7 @@ impl CodegenBackend for KotlinExposedBackend {
                 .iter()
                 .map(|&position| {
                     let p = super::resolved_param_for_position(&analyzed.params, params, position);
-                    format!(
-                        "{} to {}",
-                        exposed_column_type_class(&p.lang_type),
-                        exposed_bind_value(p)
-                    )
+                    format!("{} to {}", exposed_param_column_type(p), exposed_bind_value(p))
                 })
                 .collect();
             // ~keep The explicit element type is load-bearing, not decoration. A bare `listOf(...)`
@@ -677,7 +721,7 @@ impl CodegenBackend for KotlinExposedBackend {
                             let receiver = format!("item.{}", p.field_name);
                             format!(
                                 "{} to {}",
-                                exposed_column_type_class(&p.lang_type),
+                                exposed_param_column_type(p),
                                 exposed_bind_value_for(p, &receiver)
                             )
                         })
@@ -694,7 +738,7 @@ impl CodegenBackend for KotlinExposedBackend {
                         .map(|_| {
                             format!(
                                 "{} to {}",
-                                exposed_column_type_class(&params[0].lang_type),
+                                exposed_param_column_type(&params[0]),
                                 exposed_bind_value_for(&params[0], "item")
                             )
                         })
@@ -754,6 +798,7 @@ impl CodegenBackend for KotlinExposedBackend {
         let _ = writeln!(out, "enum class {}(val value: String) {{", type_name);
         for (i, value) in enum_info.values.iter().enumerate() {
             let variant = enum_variant_name(value, &self.manifest.naming);
+            let value = crate::sql_literal::escape_kotlin_string(value);
             let sep = if i + 1 < enum_info.values.len() { "," } else { ";" };
             let _ = writeln!(out, "    {}(\"{}\"){}", variant, value, sep);
         }
@@ -910,11 +955,7 @@ impl CodegenBackend for KotlinExposedBackend {
     ) -> Result<String, ScytheError> {
         let mut out = String::new();
 
-        let _ = writeln!(out, "data class {}(", child_struct_name);
-        for col in child_columns {
-            let _ = writeln!(out, "    val {}: {},", col.field_name, col.full_type);
-        }
-        let _ = writeln!(out, ")");
+        out.push_str(&jvm_common::kotlin_child_class(child_struct_name, child_columns));
         let _ = writeln!(out);
 
         let _ = writeln!(out, "data class {}(", parent_struct_name);
@@ -961,11 +1002,7 @@ impl CodegenBackend for KotlinExposedBackend {
                 .iter()
                 .map(|&position| {
                     let p = super::resolved_param_for_position(&analyzed.params, params, position);
-                    format!(
-                        "{} to {}",
-                        exposed_column_type_class(&p.lang_type),
-                        exposed_bind_value(p)
-                    )
+                    format!("{} to {}", exposed_param_column_type(p), exposed_bind_value(p))
                 })
                 .collect();
             // ~keep The explicit element type is load-bearing, not decoration. A bare `listOf(...)`
@@ -1073,7 +1110,15 @@ mod tests {
     #[test]
     fn generated_fixture_uses_exposed_v1_imports() {
         let backend = KotlinExposedBackend::new("postgresql").unwrap();
-        let header = backend.file_header();
+        // The fixture binds lists, so its header carries the array column type's imports.
+        let lists = crate::GeneratedCode {
+            support_defs: vec![crate::NestedStructDef {
+                name: "PgArrayColumnType".to_string(),
+                code: String::new(),
+            }],
+            ..Default::default()
+        };
+        let header = backend.file_header_for_results(&[lists]);
         let fixture = include_str!("../../../../integration_tests/kotlin-exposed/src/main/kotlin/generated/queries.kt");
         let imports = |source: &str| {
             source
