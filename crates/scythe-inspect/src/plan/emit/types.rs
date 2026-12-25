@@ -185,7 +185,8 @@ impl Emitter<'_> {
         self.push(Role::Define, Phase::Types, object, operation, sql);
     }
 
-    // What a domain calls a function for, ahead of dropping the domain.
+    // What a domain may call a function for and does not keep, ahead of the
+    // function's drop.
     pub(super) fn strip_domains(&mut self) {
         for object in self.rebuild.stripped.clone() {
             let Some(TypeDefinition::Domain {
@@ -194,11 +195,21 @@ impl Emitter<'_> {
             else {
                 continue;
             };
+            let (new_default, new) = match find_type(self.desired, &object).map(|t| &t.definition) {
+                Some(TypeDefinition::Domain {
+                    default, constraints, ..
+                }) => (default.as_ref(), constraints.as_slice()),
+                _ => (None, [].as_slice()),
+            };
             let head = format!("ALTER DOMAIN {}", qualified(&object.schema, &object.name));
             let checks = constraints
                 .iter()
+                .filter(|old| !new.iter().any(|c| c.name == old.name && c.definition == old.definition))
                 .map(|check| format!("{head} DROP CONSTRAINT {}", ident(&check.name)));
-            let default = default.iter().map(|_| format!("{head} DROP DEFAULT"));
+            let default = default
+                .iter()
+                .filter(|old| new_default != Some(*old))
+                .map(|_| format!("{head} DROP DEFAULT"));
             for sql in checks.chain(default).collect::<Vec<_>>() {
                 self.push(Role::Drop, Phase::Clear, &object, Operation::Alter, sql)
                     .releases = true;
@@ -288,7 +299,9 @@ impl Emitter<'_> {
                 .find(|other| other.name == check.name && other.definition == check.definition)
                 .map(|other| other.validated)
         };
-        for check in old.iter().filter(|check| same(new, check).is_none()) {
+        // A released domain has dropped these already.
+        let stripped = self.rebuild.stripped.contains(object);
+        for check in old.iter().filter(|check| !stripped && same(new, check).is_none()) {
             let sql = format!("ALTER DOMAIN {name} DROP CONSTRAINT {}", ident(&check.name));
             self.push(Role::Define, Phase::Types, object, Operation::Alter, sql);
         }

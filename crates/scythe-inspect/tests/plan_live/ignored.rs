@@ -337,3 +337,38 @@ async fn should_rebind_the_callers_of_a_function_a_dropped_domain_checks_with() 
     assert_eq!(plan.unsupported.len(), 1, "{plan}");
     assert_eq!(plan.unsupported[0].name, "d", "{plan}");
 }
+
+#[tokio::test]
+async fn should_alter_a_kept_domain_that_stops_calling_a_dropped_function() {
+    const TEXT: &str = "CREATE FUNCTION valid(a text) RETURNS boolean IMMUTABLE LANGUAGE sql AS 'SELECT true';";
+    const INT: &str = "CREATE FUNCTION valid(a int) RETURNS boolean IMMUTABLE LANGUAGE sql AS 'SELECT a > 0';";
+    let cases = [
+        ("CHECK (valid(VALUE))", "CHECK (VALUE > 0)"),
+        (
+            "DEFAULT CASE WHEN valid(1) THEN 1 END CHECK (VALUE > 0)",
+            "DEFAULT 2 CHECK (VALUE > 0)",
+        ),
+        ("CONSTRAINT c CHECK (valid(VALUE))", "CONSTRAINT c CHECK (VALUE > 0)"),
+    ];
+    let suite = suite().await;
+    for (old, new) in cases {
+        let live = format!("{TEXT} {INT} CREATE DOMAIN d AS int {old}; CREATE TABLE t (a d);");
+        let (target, client) = suite.target("plan_apply_domain_altered", &live).await;
+        let desired = format!("{TEXT} CREATE DOMAIN d AS int {new}; CREATE TABLE t (a d);");
+        converge(&target, &client, &desired, &defaults()).await;
+        suite.drop("plan_apply_domain_altered", client).await;
+    }
+}
+
+#[tokio::test]
+async fn should_drop_a_generated_column_and_its_base_over_an_ignored_partition() {
+    let live = "CREATE TABLE p (k int, a int, g int GENERATED ALWAYS AS (a * 2) STORED) PARTITION BY LIST (k);
+                CREATE TABLE p_rt PARTITION OF p FOR VALUES IN (1);";
+    let suite = suite().await;
+    let (target, client) = suite.target("plan_apply_generated_partition", live).await;
+
+    let desired = "CREATE TABLE p (k int) PARTITION BY LIST (k);";
+    converge(&target, &client, desired, &ignoring(&["p_rt"])).await;
+
+    suite.drop("plan_apply_generated_partition", client).await;
+}

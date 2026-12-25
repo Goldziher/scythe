@@ -158,12 +158,21 @@ impl Emitter<'_> {
             .iter()
             .map(|table| column_ref(&table.schema, &table.name, &column.member))
             .collect();
+        // A generated column that is dropped along with its source is no
+        // longer in the way, nor are the partitions' copies of it.
+        let dropped: BTreeSet<ObjectRef> = self.dropped_columns().into_iter().collect();
+        let goes = |dependent: &ObjectRef| {
+            dependent.kind == ObjectKind::Column
+                && tables.contains(&object_ref(ObjectKind::Table, &dependent.schema, &dependent.name, ""))
+                && dropped.contains(&column_ref(&column.schema, &column.name, &dependent.member))
+        };
         out.extend(
             self.live
                 .column_dependencies
                 .iter()
                 // A column's own default goes with it.
                 .filter(|edge| columns.contains(&edge.referenced) && edge.dependent != edge.referenced)
+                .filter(|edge| !goes(&edge.dependent))
                 .map(|edge| edge.dependent.clone()),
         );
         out

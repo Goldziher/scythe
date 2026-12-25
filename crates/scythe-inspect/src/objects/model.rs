@@ -529,6 +529,39 @@ impl ObjectCatalog {
         self.comments.sort();
         self.dependencies.sort();
         self.dependencies.dedup();
+        self.column_dependencies.sort();
+        self.column_dependencies.dedup();
         self.unsupported.sort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_put_column_dependencies_in_one_order_without_repeats() {
+        let edge = |column: &str| DependencyEdge {
+            dependent: ObjectRef {
+                kind: ObjectKind::View,
+                schema: "public".to_string(),
+                name: "v".to_string(),
+                member: String::new(),
+            },
+            referenced: ObjectRef {
+                kind: ObjectKind::Column,
+                schema: "public".to_string(),
+                name: "t".to_string(),
+                member: column.to_string(),
+            },
+        };
+        let mut catalog = ObjectCatalog {
+            column_dependencies: vec![edge("b"), edge("a"), edge("b")],
+            ..ObjectCatalog::default()
+        };
+
+        catalog.sort();
+
+        assert_eq!(catalog.column_dependencies, [edge("a"), edge("b")]);
     }
 }

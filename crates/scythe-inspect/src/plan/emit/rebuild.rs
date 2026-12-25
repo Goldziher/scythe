@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::objects::{CompositeAttribute, ObjectKind, ObjectRef, TypeDefinition, ViewObject};
+use crate::objects::{CompositeAttribute, ObjectCatalog, ObjectKind, ObjectRef, TypeDefinition, ViewObject};
 
 use super::super::change::{ChangeDetail, Operation, Sides};
 use super::super::diff::annotations::exists;
@@ -22,7 +22,7 @@ pub(in crate::plan) struct Rebuild {
     pub(super) reused: BTreeSet<ObjectRef>,
     /// Columns whose default is removed first and set again.
     pub(super) defaults: BTreeSet<ObjectRef>,
-    /// Dropped domains whose checks and default are removed first.
+    /// Domains whose checks and default that go are removed first.
     pub(super) stripped: BTreeSet<ObjectRef>,
 }
 
@@ -327,15 +327,38 @@ impl Emitter<'_> {
         }
     }
 
-    // A domain on its way out stays until no column has it, so it lets go of the
-    // function it calls ahead of that.
-    fn going_domain(&self, object: &ObjectRef) -> bool {
-        !exists(self.desired, object)
-            && self.live.types.iter().any(|t| {
-                t.schema == object.schema
-                    && t.name == object.name
-                    && matches!(t.definition, TypeDefinition::Domain { .. })
-            })
+    // Whether `domain` can let go of `function` ahead of its drop: it is on its
+    // way out, or none of the checks and the default it keeps names the
+    // function. A domain a column has cannot be rebuilt.
+    fn releases(&self, domain: &ObjectRef, function: &ObjectRef) -> bool {
+        let definition = |catalog: &'_ ObjectCatalog| {
+            catalog
+                .types
+                .iter()
+                .find(|t| t.schema == domain.schema && t.name == domain.name)
+                .map(|t| t.definition.clone())
+        };
+        let Some(TypeDefinition::Domain {
+            default, constraints, ..
+        }) = definition(self.live)
+        else {
+            return false;
+        };
+        match definition(self.desired) {
+            None => true,
+            Some(TypeDefinition::Domain {
+                default: new_default,
+                constraints: new,
+                ..
+            }) => {
+                let calls = |text: &str| names(text, &function.name);
+                let kept_check = constraints.iter().any(|old| {
+                    calls(&old.definition) && new.iter().any(|c| c.name == old.name && c.definition == old.definition)
+                });
+                !kept_check && !(default == new_default && default.as_deref().is_some_and(calls))
+            }
+            Some(_) => false,
+        }
     }
 
     // Everything that depends on what goes away has to go first.
@@ -352,7 +375,7 @@ impl Emitter<'_> {
                     | ObjectKind::Constraint
                     | ObjectKind::Policy
                     | ObjectKind::Trigger => self.stand_aside(dependent, &mut walk),
-                    ObjectKind::Type if object.kind == ObjectKind::Function && self.going_domain(dependent) => {
+                    ObjectKind::Type if object.kind == ObjectKind::Function && self.releases(dependent, &object) => {
                         self.rebuild.stripped.insert(dependent.clone());
                     }
                     ObjectKind::Type => self.stand_aside(dependent, &mut walk),
