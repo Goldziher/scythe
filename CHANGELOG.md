@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-25
+
+### Breaking changes
+
+- Rust API: `AnalyzedParam` has a new `sql_type` field (set `None` in struct literals), and `AnalyzedColumn` has new
+  `inferred_not_null`, `shadows_input` and `origin` fields (`false`, `false`, `Default::default()`).
+  `scythe_codegen::overrides::find_override` returns `Option<Cow<str>>` instead of `Option<&str>`.
+- Input that generated before can now fail: selecting an internal catalog type (`oid`, `reg*`, `xid`, `"char"`,
+  `pg_node_tree`, ...) that the backend cannot decode, or binding one it cannot bind; a missing or ambiguous column
+  anywhere in an expression; an unknown column, a subquery, `ISNULL` or `@optional` in an `ON CONFLICT ... WHERE`
+  predicate; and, on `rust-sqlx`, a non-null override whose alias a reference cannot repeat.
+- `scythe generate --strict` exits 1 on an unknown `[lint.rules]` id, SC-SEC11 reports more statements, and
+  `scythe migrate` on MySQL and MariaDB refuses a file that leaves an empty transaction open.
+- Generated types change, mostly on MySQL and MariaDB (integer arithmetic, `SUM`, unsigned values, divisions), and
+  for window aggregates, SQLite divisions and PostgreSQL `oid` and `reg*`. Parameter names, optionality, signatures,
+  declaration order and embedded SQL can change too.
+- `rust-sqlx` no longer checks SQLite column types, or MariaDB `RETURNING` rows, at compile time.
+
+Regenerate after upgrading; `scythe generate --check` lists the stale files.
+
 ### Added
 
 - `scythe_inspect::introspect_objects` reads a live PostgreSQL (12 and later) into a sorted `ObjectCatalog`: tables,
@@ -53,19 +73,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   columns, but only where the generated code cannot bind it: every such type for `rust-sqlx` and
   `rust-tokio-postgres`, `reg*` and `"char"` for `python-asyncpg`, and `regnamespace`, `regrole` and `regcollation`
   for the Elixir backends.
-- `AnalyzedParam` has a new `sql_type` field carrying that type. Code that builds the struct field by field has to set
-  it (`sql_type: None`).
 
-### Fixed
+### Changed
 
-- `INSERT ... SELECT <expr> ON CONFLICT` without a `FROM` clause is accepted, as PostgreSQL accepts it.
-- MySQL and MariaDB: `CAST(x AS SIGNED)` and `CAST(x AS UNSIGNED)` generate instead of failing (#461).
+- `scythe generate --strict` (and `strict = true` under `[scythe]`) exits 1 without writing anything when
+  `[lint.rules]` names an unknown rule id.
 - MySQL and MariaDB: a `COALESCE`, `IFNULL`, `IF`, `CASE`, `GREATEST`, `LEAST` or `UNION` that mixes signed and
   unsigned integers is `decimal` on MariaDB, and on MySQL `int64`, or `decimal` where one side is
   `BIGINT UNSIGNED`. `MIN`, `MAX` and choices among unsigned values only stay unsigned, and `DIV` is an integer
   whatever its operands are (#461).
-- `rust-sqlx` on MySQL and MariaDB: `MIN`, `MAX` and `COALESCE` of unsigned columns, and nullable `TINYINT` columns,
-  compile (#461).
 - `go-database-sql`, `java-jdbc`, `java-r2dbc`, `kotlin-jdbc`, `kotlin-r2dbc`, `csharp-mysqlconnector`, `php-pdo`
   and `php-amphp` on MySQL and MariaDB: `UNSIGNED` result columns have types that hold every value (Go `uint16` to
   `uint64`; Java and Kotlin `int`, `long` and `BigInteger`; C# `ushort`, `uint` and `ulong`; PHP `string` for
@@ -78,13 +94,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scan error. Fields computed from unsigned columns this way are not `uint64` (#461).
 - A parameter compared with such a value is an integer, where it was `decimal`: in Go a `float64` parameter could
   match, and delete, other rows (#461).
-- An override naming a column's own neutral type is honoured for `UNSIGNED` columns (#461).
-- MySQL, MariaDB and SQLite: a column the database names in another case (`SELECT Name`, `AS Total`, or `*` over a
-  column declared with capitals) is aliased to the name the generated code reads (#461).
 - `SUM` of a `FLOAT` or `REAL` is `float64` on MySQL, MariaDB, SQLite, DuckDB and SQL Server (#461).
 - A window `SUM`, `AVG`, `MIN` or `MAX` is nullable when its argument is, when it has a `FILTER`, or when its frame
   can leave out the current row. Over a named window (`OVER w`) it is always nullable (#461).
 - SQLite: `/` and `%` by anything but a non-zero literal are nullable, and `ifnull` and `iif` are known (#461).
+- MySQL and MariaDB: `SUM` of an integer is `decimal`; unsigned arithmetic and bit operators stay unsigned; a `/`,
+  `%`, `DIV` or `MOD` whose divisor is not a non-zero literal is nullable; `IF()` and `IFNULL()` are known; arithmetic
+  on a `BOOLEAN` is an integer.
+- MySQL and MariaDB integer arithmetic and literals are typed `int64` and integer `/` as `decimal`, as the server
+  returns them, so `rust-sqlx` output compiles. Generated field types change for such columns.
+- `rust-sqlx` query functions compile and run for column shapes that failed before (#443): SQLite expression
+  columns, nullable and MySQL enum columns and parameters, PostgreSQL enum arrays, composites and nested-JSON
+  columns, composite parameters, preserved-side columns of an outer join, select lists with several wildcards or
+  two columns of one name, and `INSERT`/`DELETE ... RETURNING` on MariaDB. Every SQLite column is now selected
+  with a type override, so sqlx no longer checks SQLite column types at compile time. MariaDB `RETURNING` rows are
+  read with `sqlx::query`, by position, which is not checked at compile time.
+- A column that does not exist is reported wherever it is written, not only as a bare column: `SELECT nope::bigint`,
+  `upper(nope)`, `count(nope)` or `WHERE nope = 1` generated code before (#441). An ambiguous column inside such an
+  expression is reported too. Names that are not columns are still accepted: date-part keywords, niladic keywords and
+  pseudo-columns, variables, lambda parameters, columns of a `FROM` function, and output aliases where the dialect
+  allows them.
+- `rust-sqlx` output compiles for a non-null column the database describes as nullable: a cast or other expression,
+  `count(*)`, a view column, a `UNION` column or a `@nonnull` column (#437). The column is selected `AS "name!"`, which
+  expands a `*` that covers one, and an `ORDER BY`, `DISTINCT ON` or `GROUP BY` that named it now gives its position.
+  A MySQL or SQLite reference inside an expression, `HAVING` or SQLite `WHERE`, and a Redshift lateral reference,
+  repeats the aliased expression; where that is not possible generation fails and names the column. Regenerated SQL
+  changes for these queries.
+- A parameter that `INSERT ... VALUES` or an `UPDATE`/`DO UPDATE` assignment writes unchanged is named after that column, not after the column of an earlier expression that reads it (#436). Generated parameter names change for such queries.
+- A parameter that a `DO UPDATE` assignment writes unchanged is also named after its column when an earlier `INSERT` expression reads it.
+- A parameter passed to a schema function is no longer `Option` when an `AND`ed condition of the statement's own `WHERE` compares it, since a NULL would match no row (#435). Otherwise a function argument still accepts NULL, also in a query that returns a row without a match: an ungrouped aggregate, `HAVING` or grouping sets. Affects PostgreSQL `$n` placeholders.
+- A composite type is declared once per file, ahead of the models and rows that use it, also when a `SELECT *` model
+  and another query reach it (#455). Generated files that declare composites change order.
+- A parameter in the index predicate of `INSERT ... ON CONFLICT (columns) WHERE ...` is now part of the
+  generated signature; it was silently omitted while the SQL still referred to it. The predicate is now
+  analyzed, so an unknown column or a subquery in it is an error, as is `@optional` on a parameter used there.
+- SC-SEC11 now reports `RESET SESSION AUTHORIZATION`. A custom rule using the `session_mutation` matcher
+  opts in with the `reset_session_authorization` kind.
+- SC-SEC11 now reports the assignment spellings `SET role = ...` and `SET session_authorization = ...`.
+- An `ON CONFLICT ... WHERE` predicate must now be parseable: `ISNULL` there is a syntax error, so write
+  `IS NULL`.
+- The CLI now tells the analyzer which `engine` a schema is for, views in the schema included; before, every engine of
+  the PostgreSQL dialect was analyzed as PostgreSQL itself. Redshift and DuckDB queries no longer resolve
+  PostgreSQL's system catalog, functions, system columns or nested `json_agg` structs, CockroachDB no longer gets the
+  system columns, and `@optional` on a Redshift `LIMIT` or `OFFSET` is rejected.
+- `scythe migrate` on MySQL and MariaDB refuses a file that leaves an empty transaction open and no longer refuses
+  one that committed just before the check. The `PROCESS` privilege is no longer used.
+- Splitting PostgreSQL SQL ends a `--` comment at a carriage return, as the server does. A file with CR line endings
+  was read as one comment. A migration marker after a lone carriage return is found the same way, so a down
+  section in such a file is left out rather than run.
+
+### Fixed
+
+- `INSERT ... SELECT <expr> ON CONFLICT` without a `FROM` clause is accepted, as PostgreSQL accepts it.
+- MySQL and MariaDB: `CAST(x AS SIGNED)` and `CAST(x AS UNSIGNED)` generate instead of failing (#461).
+- `rust-sqlx` on MySQL and MariaDB: `MIN`, `MAX` and `COALESCE` of unsigned columns, and nullable `TINYINT` columns,
+  compile (#461).
+- An override naming a column's own neutral type is honoured for `UNSIGNED` columns (#461).
+- MySQL, MariaDB and SQLite: a column the database names in another case (`SELECT Name`, `AS Total`, or `*` over a
+  column declared with capitals) is aliased to the name the generated code reads (#461).
 - A bare `citext` column is cast with the schema of `CREATE EXTENSION citext SCHEMA ...`. PostgreSQL still compares
   case-sensitively while that schema is off the `search_path`, since it does not find the `citext` operators (#461).
 - TypeScript composite encoders write array fields as array literals and `timestamp` and `date` values in local time,
@@ -95,79 +162,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A PostgreSQL `citext` parameter, `@optional` or not, is cast to `citext`, spelled with the schema the column names,
   so drivers that declare it as `text` no longer compare case-sensitively or insert it as `text`.
 - A `db_type` override matches a schema-qualified database type (`citext` matches `public.citext`) and the elements of
-  an array of one (`citext[]`). `overrides::find_override` returns `Option<Cow<str>>`.
+  an array of one (`citext[]`).
 - Backends that read a row by column name alias the columns the database names differently: unnamed expressions such
   as `a || b` or MySQL's `COUNT(*)`, and columns that share a name. Reading them failed at runtime before.
 - `ORDER BY` on the server's name of an aliased expression (`"exists"`, `"substring"`) no longer fails.
-- MySQL and MariaDB: `SUM` of an integer is `decimal`; unsigned arithmetic and bit operators stay unsigned; a `/`,
-  `%`, `DIV` or `MOD` whose divisor is not a non-zero literal is nullable; `IF()` and `IFNULL()` are known; arithmetic
-  on a `BOOLEAN` is an integer.
 - `rust-sqlx` on MySQL and MariaDB: `UNSIGNED` columns and results are `u16`, `u32` and `u64`, and nullable integer
   literals and arithmetic compile whether the server sends `INT` or `BIGINT`.
 - `rust-sqlx` binds a parameter under the name in its signature (`as_`).
 - `typescript-postgres` casts a composite `@optional` guard once.
 - The migrate runner no longer says a whole file was rolled back when only its open transaction was (MySQL
   `completion_type=CHAIN`).
-- MySQL and MariaDB integer arithmetic and literals are typed `int64` and integer `/` as `decimal`, as the server
-  returns them, so `rust-sqlx` output compiles. Generated field types change for such columns.
 - `rust-sqlx`: unnamed nullable expressions get a column alias, `SELECT *` is followed through nested derived tables
   and schema-qualified tables, and `ORDER BY` on a column behind an unnamed expression is no longer rewritten.
 - `python-asyncpg` and `python-psycopg3` import the range type they annotate.
 - PHP backends bind a null enum for `@optional`, and JVM backends bind range parameters.
 - `redshift`: `@optional` JSON parameters are no longer cast to `jsonb`.
 - Queries of one table that reach different composite types no longer fail with a duplicate declaration.
-- `scythe migrate` on MySQL and MariaDB refuses a file that leaves an empty transaction open and no longer refuses
-  one that committed just before the check. The `PROCESS` privilege is no longer used.
-- `rust-sqlx` query functions compile and run for column shapes that failed before (#443): SQLite expression
-  columns, nullable and MySQL enum columns and parameters, PostgreSQL enum arrays, composites and nested-JSON
-  columns, composite parameters, preserved-side columns of an outer join, select lists with several wildcards or
-  two columns of one name, and `INSERT`/`DELETE ... RETURNING` on MariaDB. Every SQLite column is now selected
-  with a type override, so sqlx no longer checks SQLite column types at compile time. MariaDB `RETURNING` rows are
-  read with `sqlx::query`, by position, which is not checked at compile time.
-- `AnalyzedColumn` has a new `origin` field and `ResultColumn` has new `source_name` and `wildcard` fields. Code
-  that builds either struct field by field has to set them.
-- A column that does not exist is reported wherever it is written, not only as a bare column: `SELECT nope::bigint`,
-  `upper(nope)`, `count(nope)` or `WHERE nope = 1` generated code before (#441). An ambiguous column inside such an
-  expression is reported too. Names that are not columns are still accepted: date-part keywords, niladic keywords and
-  pseudo-columns, variables, lambda parameters, columns of a `FROM` function, and output aliases where the dialect
-  allows them.
 - A column merged by `JOIN ... USING` or `NATURAL` is no longer ambiguous.
-- `rust-sqlx` output compiles for a non-null column the database describes as nullable: a cast or other expression,
-  `count(*)`, a view column, a `UNION` column or a `@nonnull` column (#437). The column is selected `AS "name!"`, which
-  expands a `*` that covers one, and an `ORDER BY`, `DISTINCT ON` or `GROUP BY` that named it now gives its position.
-  A MySQL or SQLite reference inside an expression, `HAVING` or SQLite `WHERE`, and a Redshift lateral reference,
-  repeats the aliased expression; where that is not possible generation fails and names the column. Regenerated SQL
-  changes for these queries.
-- `AnalyzedColumn` has new `inferred_not_null` and `shadows_input` fields. Code that builds the struct field by field
-  has to set them (`false`).
-- A parameter that `INSERT ... VALUES` or an `UPDATE`/`DO UPDATE` assignment writes unchanged is named after that column, not after the column of an earlier expression that reads it (#436). Generated parameter names change for such queries.
-- A parameter that a `DO UPDATE` assignment writes unchanged is also named after its column when an earlier `INSERT` expression reads it.
-- A parameter passed to a schema function is no longer `Option` when an `AND`ed condition of the statement's own `WHERE` compares it, since a NULL would match no row (#435). Otherwise a function argument still accepts NULL, also in a query that returns a row without a match: an ungrouped aggregate, `HAVING` or grouping sets. Affects PostgreSQL `$n` placeholders.
 - `scythe audit` no longer reports `SC-PARSE01` for a PostgreSQL trigger whose function takes arguments (`EXECUTE FUNCTION f('a', 1)`) (#434), and a schema with such a `CREATE CONSTRAINT TRIGGER` now loads. sqlparser reads the arguments as data types (apache/datafusion-sqlparser-rs#2446).
 - SC-SEC08 no longer reports a join whose side is a `SELECT` keyed by the whole primary key of one table, or a `SELECT` with no `FROM` that calls functions the schema declares to return a single value (#433). It still reports the join when the key comparison is not an `AND`ed equality with a parameter or literal, the query has an `@optional` parameter, the key is deferrable, a constraint, key column or MySQL `PRIMARY` index of the table or of a partitioned parent was dropped, another table inherits from it, the audited file is a schema or migration file or creates a table, temporary table or view of that name, MySQL compares a numeric key with a string literal, a called function has a set-returning overload, the side is a `FULL JOIN`, an `ORDER BY` may return a set, or the engine is Redshift or Snowflake, which do not enforce keys.
-- A schema snapshot that is dropped before it finishes no longer leaves its transaction open on the connection.
-- `scythe plan` no longer replaces the same constraint, index, policy, trigger or view on every run when its condition
-  nests a conjunction or disjunction inside the same one, as `BETWEEN` does.
-- `scythe plan` reads and creates the comment of a partitioned table.
-- `scythe plan` rebuilds the policies, views, constraints and defaults that call a function which another of the same
-  name replaces, such as one with a further defaulted argument, and drops the checks of a dropped domain that call it
-  first; `scythe apply` failed on such a plan.
-- `scythe plan` no longer alters the columns of a partition it is about to drop.
-- `scythe plan` sets a partition's own default after its parent's, which overwrote it when the parent's default waited
-  for a new function.
-- Splitting PostgreSQL SQL ends a `--` comment at a carriage return, as the server does. A file with CR line endings
-  was read as one comment. A migration marker after a lone carriage return is found the same way, so a down
-  section in such a file is left out rather than run.
 - `scythe inspect` no longer fails the unused-index (SC-INS15) or table-bloat (SC-INS25) check as a whole when an index
   or table is dropped while it runs.
-- A parameter in the index predicate of `INSERT ... ON CONFLICT (columns) WHERE ...` is now part of the
-  generated signature; it was silently omitted while the SQL still referred to it. The predicate is now
-  analyzed, so an unknown column or a subquery in it is an error, as is `@optional` on a parameter used there.
-- SC-SEC11 now reports `RESET SESSION AUTHORIZATION`. A custom rule using the `session_mutation` matcher
-  opts in with the `reset_session_authorization` kind.
-- SC-SEC11 now reports the assignment spellings `SET role = ...` and `SET session_authorization = ...`.
-- An `ON CONFLICT ... WHERE` predicate must now be parseable: `ISNULL` there is a syntax error, so write
-  `IS NULL`.
 - A placeholder on the left of `LIKE` or `ILIKE` in a predicate (`$1 ILIKE email`) is bound instead of
   reported as unbound. It is typed as text only when nothing else in the statement types it.
 - A `[lint.rules]` entry that names no rule was silently ignored: a mistyped id left its rule on, and
@@ -176,10 +191,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The exit code of a config with such an entry is unchanged. An
   `[audit] extra_rules` file that does not load is named beside the unknown ids.
 - A placeholder under nested casts inside `= ANY(...)` (`$1::bigint[]::oid[]`) is bound instead of reported as unbound.
-- The CLI now tells the analyzer which `engine` a schema is for, views in the schema included; before, every engine of
-  the PostgreSQL dialect was analyzed as PostgreSQL itself. Redshift and DuckDB queries no longer resolve
-  PostgreSQL's system catalog, functions, system columns or nested `json_agg` structs, CockroachDB no longer gets the
-  system columns, and `@optional` on a Redshift `LIMIT` or `OFFSET` is rejected.
 - A rejected `@optional` in a `SET` assignment now names `@nullable` as the annotation to use.
 - A set-returning function called with a column definition list (`jsonb_to_recordset($1::jsonb) AS r(id BIGINT, name TEXT)`, and `json_to_recordset`, `jsonb_to_record`, `json_to_record`) is analyzed with the list as its output columns, in `FROM`, `LATERAL` joins, CTEs and `INSERT ... SELECT`, instead of failing with `UNKNOWN_TABLE` or `UNKNOWN_FUNCTION` (#413). Columns are nullable, as a missing JSON key yields NULL. Only these built-ins (bare or `pg_catalog.`-qualified) qualify; functions declared in the schema keep their declared columns and types, and a misspelled or otherwise qualified name still fails. A declared function that returns `record` or `SETOF record` has no columns of its own, so it takes them from the list too instead of failing with `UNRESOLVED_TYPE`.
 - List parameters work on PostgreSQL for `java-jdbc`, `java-r2dbc`, `kotlin-jdbc`, `kotlin-r2dbc`, `kotlin-exposed`,
@@ -210,8 +221,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A NULL enum parameter no longer fails on `java-jdbc`, and compiles on `kotlin-jdbc`.
 - `scythe migrate` on SQLite frees its lock file at once, even while another thread of the process is starting a child
   process.
-- A composite type is declared once per file, ahead of the models and rows that use it, also when a `SELECT *` model
-  and another query reach it (#455). Generated files that declare composites change order.
 - `rust-sqlx`: `:batch` queries with `RETURNING` compile; the rows are fetched and dropped (#455).
 - `rust-sqlx`: a wildcard over a CTE or subquery column that the database has no name for (`a + 1`) compiles, as does a
   bare `*` whose source is a quoted mixed-case table or alias (#455). The embedded SQL names such columns in the CTE or
@@ -224,11 +233,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `java-jdbc`, `kotlin-jdbc` and `kotlin-exposed` bind `json`, `jsonb`, `inet` and `interval` parameters on PostgreSQL,
   which rejected them as `character varying` (#454). `kotlin-exposed` files declare `PgOtherColumnType` for these and
   for lists.
-
-### Changed
-
-- `scythe generate --strict` (and `strict = true` under `[scythe]`) exits 1 without writing anything when
-  `[lint.rules]` names an unknown rule id.
 
 ## [0.22.2] - 2026-12-18
 

@@ -9,11 +9,20 @@ For the latest changes, see the [CHANGELOG.md](https://github.com/Goldziher/scyt
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-25
+
+### Breaking changes
+
+- `AnalyzedParam` has a new `sql_type` field, `AnalyzedColumn` new `origin`, `inferred_not_null` and `shadows_input` fields, and `overrides::find_override` returns `Option<Cow<str>>`.
+- Some input that generated before now fails, such as a missing column inside an expression or a selected internal catalog type the backend cannot decode.
+- `generate --strict` fails on an unknown `[lint.rules]` id, SC-SEC11 reports more statements and `scythe migrate` on MySQL and MariaDB refuses an open empty transaction.
+- Generated types, parameter names, signatures and SQL change. Regenerate after upgrading.
+- `rust-sqlx` no longer checks SQLite column types, or MariaDB `RETURNING` rows, at compile time.
+
 ### Added
 
 - `scythe plan` compares a live PostgreSQL database with its schema files and saves a versioned JSON plan; `scythe apply` runs it behind gates for destructive, locking and security-relevant steps. `[plan]` in `scythe.toml` and `--ignore-object` scope the comparison.
 - PostgreSQL system relations and functions resolve without schema stubs, and `oid` and `reg*` types map to `int64`.
-- `AnalyzedParam` has a new `sql_type` field, `AnalyzedColumn` new `origin`, `inferred_not_null` and `shadows_input` fields, and `ResultColumn` new `source_name` and `wildcard` fields.
 
 ### Fixed
 
