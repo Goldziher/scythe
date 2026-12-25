@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths:
       - "crates/scythe-inspect/**"
+      # Splits and cuts the schema files `scythe plan` runs.
+      - "crates/scythe-core/**"
       - "Cargo.toml"
       - "Cargo.lock"
       # Drift-rule default severities live here, and the live drift suite
@@ -32,13 +34,13 @@ on:
       - "crates/scythe-cli/tests/system_catalog_sqlx_live.rs"
       # The built-in system catalog, which the live suites compare with a server, and the codegen
       # rules for its internal types, which `system_catalog_sqlx_live` compiles against one.
-      - "crates/scythe-core/src/catalog/pg_catalog.rs"
-      - "crates/scythe-core/src/analyzer/system_functions.rs"
       - "crates/scythe-codegen/src/system_types.rs"
       - ".github/workflows/inspect-live.yml"
   pull_request:
     paths:
       - "crates/scythe-inspect/**"
+      # Splits and cuts the schema files `scythe plan` runs.
+      - "crates/scythe-core/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "crates/scythe-lint/src/rules/drift.rs"
@@ -59,8 +61,6 @@ on:
       - "crates/scythe-cli/tests/system_catalog_sqlx_live.rs"
       # The built-in system catalog, which the live suites compare with a server, and the codegen
       # rules for its internal types, which `system_catalog_sqlx_live` compiles against one.
-      - "crates/scythe-core/src/catalog/pg_catalog.rs"
-      - "crates/scythe-core/src/analyzer/system_functions.rs"
       - "crates/scythe-codegen/src/system_types.rs"
       - ".github/workflows/inspect-live.yml"
   workflow_dispatch:
