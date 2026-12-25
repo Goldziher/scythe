@@ -3,6 +3,7 @@ use sqlparser::ast::{self, Expr, ObjectName, SelectItem, SetExpr, Statement};
 use crate::dialect::SqlDialect;
 use crate::errors::{ErrorCode, ScytheError};
 
+use super::expressions::shared_internal_type;
 use super::helpers::*;
 use super::placeholders::{expr_has_placeholder, expr_numbered_placeholders};
 use super::type_conversion::datatype_to_neutral;
@@ -15,6 +16,14 @@ const EXCLUDED_ALIAS: &str = "excluded";
 /// whole-row reference PostgreSQL allows as a value (`SET payload = s FROM users s`).
 /// A source's alias (the table's own name when it has none) is the only name
 /// it answers to: `UPDATE users u SET bio = users` names no relation.
+/// The internal type a set operation's column takes from its two arms.
+fn union_internal_type(left: &AnalyzedColumn, right: &AnalyzedColumn) -> Option<String> {
+    let arms = [left, right].map(|column| {
+        TypeInfo::new(column.neutral_type.clone(), column.nullable).with_sql_type(Some(column.sql_type.clone()))
+    });
+    shared_internal_type(&arms)
+}
+
 fn names_whole_row_source(expr: &Expr, scope: &Scope) -> bool {
     let Expr::Identifier(ident) = expr else {
         return false;
@@ -309,7 +318,9 @@ impl<'a> Analyzer<'a> {
                             // kinds (CLOB/NCLOB/BLOB/BFILE) that need non-default handling.
                             // Only fall back to the widened neutral type when the sides
                             // genuinely disagree on the source type.
-                            let sql_type = if lc.sql_type == right_cols[i].sql_type {
+                            let sql_type = if let Some(internal) = union_internal_type(lc, &right_cols[i]) {
+                                internal
+                            } else if lc.sql_type == right_cols[i].sql_type {
                                 lc.sql_type.clone()
                             } else {
                                 widened_type.clone()
@@ -671,6 +682,8 @@ impl<'a> Analyzer<'a> {
                         self.report_invalid_column_literal(target_table, &column, value);
                         let nullable = self.is_column_nullable(target_table, &column);
                         self.collect_written_param(value, &col_type, &column, nullable);
+                        let sql_type = self.column_sql_type(target_table, &column);
+                        self.note_param_sql_type(value, sql_type.as_deref());
                     }
                 }
             }
@@ -706,6 +719,8 @@ impl<'a> Analyzer<'a> {
                         if let Some((col_name, col_type, nullable)) = effective_cols.get(i).and_then(|c| c.as_ref()) {
                             self.report_invalid_column_literal(table_name, col_name, expr);
                             self.collect_written_param(expr, col_type, col_name, *nullable);
+                            let sql_type = self.column_sql_type(table_name, col_name);
+                            self.note_param_sql_type(expr, sql_type.as_deref());
                         } else {
                             let ti = self.infer_expr_type(expr, &Scope { sources: Vec::new() });
                             let name = target_cols.get(i).cloned().or_else(|| expr_name(expr));
@@ -748,6 +763,8 @@ impl<'a> Analyzer<'a> {
                 }
                 for (expr, (col_name, col_type, nullable)) in targets {
                     self.collect_written_param(expr, col_type, col_name, *nullable);
+                    let sql_type = self.column_sql_type(table_name, col_name);
+                    self.note_param_sql_type(expr, sql_type.as_deref());
                 }
                 let _ = self.analyze_select(select)?;
             }
@@ -833,6 +850,8 @@ impl<'a> Analyzer<'a> {
                     self.report_invalid_column_literal(target_table, &column, value);
                     let nullable = self.is_column_nullable(target_table, &column);
                     self.collect_written_param(value, &col_type, &column, nullable);
+                    let sql_type = self.column_sql_type(target_table, &column);
+                    self.note_param_sql_type(value, sql_type.as_deref());
                 }
             }
         }
