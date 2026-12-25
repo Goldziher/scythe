@@ -75,6 +75,7 @@ such a change is a drop and a create. `SET` clauses in the definition are put in
 `unsupported` holds aggregates, window functions, operators and operator classes, casts, collations, conversions,
 text search objects, extended statistics, base types, rules, foreign tables, wrappers and servers, table
 inheritance, typed tables, view column defaults, non-default replica identity, tablespace or access method,
+a range whose multirange type is in another schema,
 a sequence whose persistence differs from its table's, clustered indexes, storage parameters of constraint indexes
 and of a partition's index, statistics targets of index expressions, column settings of materialized views, security
 labels, a pending partition detach, `DEPENDS ON EXTENSION`, event triggers, publications,
@@ -87,7 +88,9 @@ table an extension owns.
 
 A user can also add columns, constraints and indexes to an extension's table, or change the owner, `SECURITY
 DEFINER` or settings of its functions. One database does not say which of these the extension made itself, so they
-are listed in `extension_state` and compared: both sides have the extension's own.
+are listed in `extension_state` and compared: both sides have the extension's own. A column there carries its type,
+collation, storage, compression, nullability, default, identity or generation expression, statistics target and
+attribute options.
 
 Not read, and therefore never part of a plan: column order, names of `NOT NULL` constraints, comments on the
 database, roles, languages and other objects outside the lists, sequence and identity current values, rows, roles,

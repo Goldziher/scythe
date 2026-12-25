@@ -19,20 +19,29 @@ fn grantee(role: Option<String>) -> Grantee {
     role.map_or(Grantee::Public, Grantee::Role)
 }
 
+// The quote `line` leaves open, given the one it starts inside. A doubled quote
+// closes and reopens.
+fn open_quote(line: &str, open: Option<char>) -> Option<char> {
+    line.chars().fold(open, |open, c| match open {
+        None if c == '\'' || c == '"' => Some(c),
+        Some(quote) if c == quote => None,
+        _ => open,
+    })
+}
+
 // `pg_get_functiondef` prints the `SET` clauses in the order they were set, so
-// two equal functions could differ. A value may span lines: a clause ends where
-// its quotes are balanced. A body may hold such lines too, so only the
-// `settings` clauses of the header are sorted.
+// two equal functions could differ. The header's clauses are the first lines
+// starting with ` SET ` outside a quoted name or literal, and a value may span
+// lines. A body may hold such lines too, so only `settings` clauses are sorted.
 fn sort_settings(definition: &str, settings: usize) -> String {
     if settings == 0 {
         return definition.to_string();
     }
-    let unbalanced = |text: &str| text.matches('\'').count() % 2 == 1;
     let lines: Vec<&str> = definition.split('\n').collect();
-    let mut quoted = false;
+    let mut open = None;
     let start = lines.iter().position(|line| {
-        let found = !quoted && line.starts_with(" SET ");
-        quoted ^= unbalanced(line);
+        let found = open.is_none() && line.starts_with(" SET ");
+        open = open_quote(line, open);
         found
     });
     let Some(start) = start else {
@@ -42,10 +51,12 @@ fn sort_settings(definition: &str, settings: usize) -> String {
     let mut end = start;
     while clauses.len() < settings && end < lines.len() && lines[end].starts_with(" SET ") {
         let mut clause = lines[end].to_string();
+        let mut open = open_quote(lines[end], None);
         end += 1;
-        while unbalanced(&clause) && end < lines.len() {
+        while open.is_some() && end < lines.len() {
             clause.push('\n');
             clause.push_str(lines[end]);
+            open = open_quote(lines[end], open);
             end += 1;
         }
         clauses.push(clause);
@@ -279,6 +290,17 @@ mod tests {
             sort_settings(definition, 2),
             "CREATE FUNCTION f()\n SET app.note TO 'two\n SET lines'\n SET work_mem TO '4MB'\n\
              AS $$\n SET b TO 1\n SET a TO 2\n$$"
+        );
+    }
+
+    #[test]
+    fn should_find_the_header_past_quotes_in_names_and_literals() {
+        let definition = "CREATE FUNCTION s.\"f'\"(a text DEFAULT 'x\n SET y')\n SET work_mem TO '4MB'\n \
+                          SET lock_timeout TO '1s'\nAS $$\n -- it's\n SET b = 2\n SET a = 1\n$$";
+        assert_eq!(
+            sort_settings(definition, 2),
+            "CREATE FUNCTION s.\"f'\"(a text DEFAULT 'x\n SET y')\n SET lock_timeout TO '1s'\n \
+             SET work_mem TO '4MB'\nAS $$\n -- it's\n SET b = 2\n SET a = 1\n$$"
         );
     }
 

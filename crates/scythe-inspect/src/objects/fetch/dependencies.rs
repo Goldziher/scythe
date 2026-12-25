@@ -120,7 +120,8 @@ object AS ( \
           AND m.refclassid = 'pg_extension'::regclass AND m.deptype = 'e' \
         LIMIT 1) owner ON true \
     WHERE owner.name <> 'plpgsql' \
-       OR (owner.name IS NULL AND left(raw.schema, 3) <> 'pg_' AND raw.schema <> 'information_schema' AND raw.name <> 'plpgsql') \
+       OR (owner.name IS NULL AND left(raw.schema, 3) <> 'pg_' AND raw.schema <> 'information_schema' \
+           AND (raw.kind <> 'extension' OR raw.name <> 'plpgsql')) \
 )";
 
 // The kind a query names.
@@ -222,6 +223,16 @@ fn schema_objects() -> Vec<String> {
             "stxnamespace",
             "stxname",
             "true",
+        ),
+        // A range is modelled with the name of its multirange type, not a
+        // schema. Multirange types exist from PostgreSQL 14.
+        namespaced(
+            "multirange type in another schema",
+            "pg_type",
+            "typnamespace",
+            "typname",
+            "EXISTS (SELECT 1 FROM pg_range r JOIN pg_type m ON m.oid::text = to_jsonb(r) ->> 'rngmultitypid' \
+             WHERE r.rngtypid = o.oid AND m.typnamespace <> o.typnamespace)",
         ),
         // An array type belongs to its element type.
         namespaced(
