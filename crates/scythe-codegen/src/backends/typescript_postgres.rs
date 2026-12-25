@@ -308,11 +308,14 @@ fn pg_bind_expr(access_expr: &str, neutral_type: &str, composites: &[CompositeIn
 /// literal SQL text spliced around those per-field bindings; they do not
 /// themselves flow through `${}`.
 ///
-/// A field that is itself a composite recurses through the same
-/// construction. A composite this query's `composites` catalog does not
-/// carry (should not happen -- the analyzer collects every composite a
-/// query's params and columns reference) falls back to binding the whole
-/// object directly: that fails exactly the way every composite param failed
+/// A composite with a composite or array of composite field is bound as its
+/// text form instead, cast to the type name: the inner types of a row
+/// constructor would have to be cast by names codegen does not have.
+///
+/// A composite this query's `composites` catalog does not carry (should not
+/// happen -- the analyzer collects every composite a query's params and columns
+/// reference) falls back to binding the whole object directly: that fails
+/// exactly the way every composite param failed
 /// before this fix, not worse.
 fn pg_composite_bind_expr(
     access_expr: &str,
@@ -323,6 +326,11 @@ fn pg_composite_bind_expr(
     let Some(info) = composites.iter().find(|c| c.sql_name == sql_name) else {
         return format!("${{{access_expr}}}");
     };
+    let type_name = sql_type.unwrap_or(sql_name);
+    if info.fields.iter().any(|field| names_composite(&field.neutral_type)) {
+        let encode = scythe_backend::naming::to_pascal_case(&scythe_backend::naming::sanitize_for_identifier(sql_name));
+        return format!("${{encode{encode}({access_expr})}}::{type_name}");
+    }
     let fields: Vec<String> = info
         .fields
         .iter()
@@ -331,9 +339,13 @@ fn pg_composite_bind_expr(
             pg_bind_expr(&field_access, &field.neutral_type, composites, None)
         })
         .collect();
-    let type_name = sql_type.unwrap_or(sql_name);
     let row = format!("ROW({})::{type_name}", fields.join(", "));
     format!("${{{access_expr} === null ? sql`NULL::{type_name}` : sql`{row}`}}")
+}
+
+/// Whether a field of `neutral_type` holds composite values, directly or in an array.
+fn names_composite(neutral_type: &str) -> bool {
+    crate::unwrap_containers(neutral_type).starts_with("composite::")
 }
 
 pub struct TypescriptPostgresBackend {
@@ -435,11 +447,22 @@ impl CodegenBackend for TypescriptPostgresBackend {
         _columns: &[ResolvedColumn],
         _params: &[ResolvedParam],
     ) -> Result<Vec<crate::NestedStructDef>, ScytheError> {
-        // ~keep An encoder calls the encoder of each composite its fields name.
+        // ~keep An encoder calls the encoder of each composite its fields name. A list parameter
+        // needs one, as does a composite that is bound as text.
         let mut names: Vec<&str> = analyzed
             .params
             .iter()
-            .filter_map(|param| list_params::composite_element(&param.neutral_type))
+            .filter_map(|param| {
+                list_params::composite_element(&param.neutral_type).or_else(|| {
+                    let sql_name = param.neutral_type.strip_prefix("composite::")?;
+                    let composite = analyzed.composites.iter().find(|c| c.sql_name == sql_name)?;
+                    composite
+                        .fields
+                        .iter()
+                        .any(|field| names_composite(&field.neutral_type))
+                        .then_some(sql_name)
+                })
+            })
             .collect();
         let mut defs = Vec::new();
         let mut index = 0;
@@ -455,7 +478,7 @@ impl CodegenBackend for TypescriptPostgresBackend {
                 composite
                     .fields
                     .iter()
-                    .filter_map(|field| field.neutral_type.strip_prefix("composite::")),
+                    .filter_map(|field| crate::unwrap_containers(&field.neutral_type).strip_prefix("composite::")),
             );
             defs.push(crate::NestedStructDef {
                 name: format!(

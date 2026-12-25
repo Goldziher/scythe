@@ -233,6 +233,40 @@ fn postgres_js_composite_list_casts_to_the_quoted_type_and_encodes_nested_values
 }
 
 #[test]
+fn postgres_js_binds_nested_composites_as_text_under_the_outer_type_only() {
+    let schema = "CREATE TYPE \"Point\" AS (x INT); CREATE TYPE item AS (a INT); \
+        CREATE TYPE holder AS (spot \"Point\", items item[]); CREATE TABLE t (id INT PRIMARY KEY, b holder);";
+    let query = "-- @name Put\n-- @returns :exec\nUPDATE t SET b = $1;";
+    for backend in ["typescript-postgres", "javascript-postgres"] {
+        let code = generated_from(schema, query, backend);
+        assert!(code.contains("${encodeHolder(b)}::holder"), "{backend}:\n{code}");
+        assert!(!code.contains("::point"), "{backend}:\n{code}");
+        for encoder in ["encodeHolder", "encodeItem", "encodePoint"] {
+            let declared = format!("export function {encoder}(");
+            assert!(code.contains(&declared), "{backend} lacks {encoder}:\n{code}");
+        }
+    }
+}
+
+#[test]
+fn composite_encoders_write_array_and_timestamp_fields_as_postgres_reads_them() {
+    let schema = "CREATE TYPE item AS (a INT); \
+        CREATE TYPE holder AS (tags TEXT[], items item[], at TIMESTAMP, day DATE, seen TIMESTAMPTZ); \
+        CREATE TABLE t (id INT PRIMARY KEY, many holder[]);";
+    let query = "-- @name Put\n-- @returns :exec\nUPDATE t SET many = $1;";
+    let code = generated_from(schema, query, "typescript-postgres");
+    for expected in [
+        "${encode(list(value.tags, (e0) => quote(text(e0))))}",
+        "${encode(list(value.items, (e0) => quote(String(encodeItem(e0)))))}",
+        "${encode(value.at, 23)}",
+        "${encode(value.day, 10)}",
+        "${encode(value.seen)}",
+    ] {
+        assert!(code.contains(expected), "lacks `{expected}`:\n{code}");
+    }
+}
+
+#[test]
 fn two_dimensional_java_array_boxes_the_inner_element() {
     let schema = "CREATE TABLE t (id INT PRIMARY KEY, grid INT[][] NOT NULL);";
     let query = "-- @name Get\n-- @returns :one\nSELECT grid FROM t WHERE id = $1;";
