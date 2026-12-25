@@ -5,10 +5,10 @@
       "triple": "x86_64-unknown-linux-gnu",
       "binary": "scythe",
       "baseline_bytes": 32268576,
-      "observed_bundled_bytes": 102085456,
-      "max_bytes": 111276032,
+      "observed_bundled_bytes": 113058416,
+      "max_bytes": 123233672,
       "measured": true,
-      "provenance": "recorded by the release canary on the manylinux_2_28_x86_64 runner (commit 9abd8987); the increase is the lint, audit, inspect, snapshot and migrate code added since v0.21.1, with no new dependency"
+      "provenance": "recorded by the release canary on commit 3245a798, with fat LTO; the increase is the plan/apply and code generation code added for 0.23.0"
     },
     {
       "triple": "aarch64-unknown-linux-gnu",
@@ -23,10 +23,10 @@
       "triple": "x86_64-apple-darwin",
       "binary": "scythe",
       "baseline_bytes": 36680176,
-      "observed_bundled_bytes": 94294688,
-      "max_bytes": 102785024,
+      "observed_bundled_bytes": 104827096,
+      "max_bytes": 114261536,
       "measured": true,
-      "provenance": "recorded by the release canary on the macOS runner (commit 9abd8987); the increase is the lint, audit, inspect, snapshot and migrate code added since v0.21.1, with no new dependency"
+      "provenance": "recorded by the release canary on commit 3245a798, with fat LTO; the increase is the plan/apply and code generation code added for 0.23.0"
     },
     {
       "triple": "aarch64-apple-darwin",
