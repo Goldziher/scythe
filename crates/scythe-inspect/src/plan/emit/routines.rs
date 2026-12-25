@@ -2,7 +2,7 @@
 //! row-level security.
 
 use crate::objects::{
-    ConstraintObject, FunctionObject, ObjectCatalog, ObjectKind, ObjectRef, PolicyCommand, PolicyObject, RoutineKind,
+    ConstraintObject, FunctionObject, ObjectCatalog, ObjectRef, PolicyCommand, PolicyObject, RoutineKind,
     TableSecurity, TriggerObject, TriggerState, ViewObject,
 };
 
@@ -303,32 +303,9 @@ impl Emitter<'_> {
         let Some(function) = find_function(self.live, object) else {
             return;
         };
-        if self.kept_domain_uses(object) {
-            self.cannot("drop of a function a domain check uses", object);
-        }
         let sql = format!("DROP {} {}", routine_word(function), routine_name(function));
         let phase = self.drop_phase(object);
         self.push(Role::Drop, phase, object, operation, sql);
-    }
-
-    // A domain that is not changed still calls the function when it is to be
-    // dropped, which the server refuses. One that changes may let go of it.
-    fn kept_domain_uses(&self, function: &ObjectRef) -> bool {
-        let uses = self
-            .live
-            .dependencies
-            .iter()
-            .filter(|edge| edge.referenced == *function);
-        uses.filter(|edge| edge.dependent.kind == ObjectKind::Type).any(|edge| {
-            let domain = |catalog: &ObjectCatalog| {
-                let found = catalog
-                    .types
-                    .iter()
-                    .find(|t| t.schema == edge.dependent.schema && t.name == edge.dependent.name);
-                found.map(|t| t.definition.clone())
-            };
-            !self.rebuild.objects.contains(&edge.dependent) && domain(self.live) == domain(self.desired)
-        })
     }
 
     pub(super) fn create_trigger(&mut self, object: &ObjectRef, operation: Operation) {

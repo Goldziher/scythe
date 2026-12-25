@@ -1088,16 +1088,23 @@ async fn should_not_drop_partitions_of_schemas_that_were_not_selected() {
 async fn should_refuse_to_drop_a_function_an_unchanged_domain_check_calls() {
     let suite = suite().await;
     let old = "CREATE FUNCTION f(a integer) RETURNS integer IMMUTABLE LANGUAGE sql AS 'SELECT a'; \
-               CREATE DOMAIN d AS integer CHECK (f(VALUE) > 0); CREATE TABLE t (x d)";
+               CREATE DOMAIN d AS integer CHECK (f(VALUE) > 0)";
     // The added argument is a new function, and the check's text stays.
     let new = "CREATE FUNCTION f(a integer, b integer DEFAULT 0) RETURNS integer IMMUTABLE LANGUAGE sql AS 'SELECT a'; \
-               CREATE DOMAIN d AS integer CHECK (f(VALUE) > 0); CREATE TABLE t (x d);";
-    let (target, client) = suite.target("plan_domain_function", old).await;
+               CREATE DOMAIN d AS integer CHECK (f(VALUE) > 0);";
+    let (target, client) = suite
+        .target("plan_domain_function", &format!("{old}; CREATE TABLE t (x d)"))
+        .await;
 
-    let comparison = compare(&target, new, &defaults()).await.expect("compare");
-    let plan = Plan::new(&comparison, &defaults());
+    let used = compare(&target, &format!("{new} CREATE TABLE t (x d);"), &defaults())
+        .await
+        .expect("compare");
+    let plan = Plan::new(&used, &defaults());
 
-    suite.drop("plan_domain_function", client).await;
     let kinds: Vec<&str> = plan.unsupported.iter().map(|u| u.kind.as_str()).collect();
-    assert_eq!(kinds, ["drop of a function a domain check uses"], "{plan}");
+    assert_eq!(kinds, ["replacement of an object a table is built on"], "{plan}");
+    // A domain no column has is made again instead.
+    execute(&client, "DROP TABLE t").await;
+    converge(&target, &client, new, &defaults()).await;
+    suite.drop("plan_domain_function", client).await;
 }
