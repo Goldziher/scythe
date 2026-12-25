@@ -35,8 +35,8 @@ use scythe_lint::{
 use self::query_text::{AuditText, expand_for_audit};
 use super::shared::{
     BlockSources, LoadedCatalog, MigrationFormat, ParseSeverities, QueryFileText, ResolvedSchema, SchemaBlock,
-    SchemaSource, collect_explicit_fragments, config_dir, load_block_sources, read_up_sql, resolve_and_load_schema,
-    resolve_schema_globs, validate_schema_source,
+    SchemaSource, collect_explicit_fragments, config_dir, load_block_sources, read_up_sql,
+    report_unknown_lint_rule_ids, resolve_and_load_schema, resolve_schema_globs, validate_schema_source,
 };
 
 const TOOL_NAME: &str = "scythe-audit";
@@ -129,6 +129,8 @@ pub fn run_audit(opts: RunAuditOpts) -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
     }
+
+    report_unknown_lint_rule_ids("audit", &opts.config_path, false)?;
 
     let mut findings: Vec<Finding> = Vec::new();
 
@@ -438,10 +440,9 @@ fn load_registry(config: Option<&toml::Value>, config_path: &str) -> Result<Rule
     let Some(parsed) = config else {
         return Ok(registry);
     };
+    let mut user_specs: Vec<(RuleSpec, String)> = Vec::new();
     if let Some(audit_section) = parsed.get("audit") {
         let base_dir = config_dir(config_path);
-        let matcher_registry = MatcherRegistry::canonical();
-        let mut user_specs: Vec<(RuleSpec, String)> = Vec::new();
         if let Some(rules) = audit_section.get("rule").and_then(|v| v.as_array()) {
             for (index, rule) in rules.iter().enumerate() {
                 let spec = rule
@@ -468,10 +469,10 @@ fn load_registry(config: Option<&toml::Value>, config_path: &str) -> Result<Rule
                 }
             }
         }
-        if !user_specs.is_empty() {
-            register_user_rules(&mut registry, &matcher_registry, &user_specs)
-                .map_err(|e: AuditConfigError| e.to_string())?;
-        }
+    }
+    if !user_specs.is_empty() {
+        register_user_rules(&mut registry, &MatcherRegistry::canonical(), &user_specs)
+            .map_err(|e: AuditConfigError| e.to_string())?;
     }
     Ok(registry)
 }
